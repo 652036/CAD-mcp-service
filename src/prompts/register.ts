@@ -6,7 +6,7 @@ export function registerPrompts(server: McpServer): void {
     "cad-session-intro",
     {
       description:
-        "Starter context for working with the CAD MCP server (placeholder).",
+        "Overview of cad-mcp-server capabilities, tool families, and MCP resources.",
     },
     async () => ({
       messages: [
@@ -14,7 +14,19 @@ export function registerPrompts(server: McpServer): void {
           role: "user" as const,
           content: {
             type: "text" as const,
-            text: "You are connected to the cad-mcp-server. Tools and resources will be added in later iterations.",
+            text: [
+              "You are connected to cad-mcp-server, a full-featured CAD/GIS MCP service.",
+              "",
+              "Available capabilities include:",
+              "- 2D drafting, layer management, editing (trim, extend, fillet, chamfer, mirror, offset, arrays), parametric constraints, blocks, groups, and transactions.",
+              "- 3D solid modeling, boolean operations, features, topology queries, assemblies, and mass/interference analysis.",
+              "- Engineering annotations (dimensions, text/mtext, leaders, tables, GD&T/weld/surface symbols), multi-view drawings, SVG/PNG previews, and PDF export.",
+              "- File I/O for DXF, DWG (via LibreDWG), STEP, IGES, STL, OBJ, glTF, 3MF, SVG, and PDF underlays.",
+              "- GIS & terrain workflows: CRS reprojection, GeoJSON/Shapefile/CSV (`import_csv_points`), GeoTIFF rasters, cut/fill & section analysis, and thesis map layouts.",
+              "- Live AutoCAD COM bridge (`autocad_*`) on Windows.",
+              "",
+              "Inspect live session state with resources such as `cad://project/current`, `cad://entities/list`, `cad://layers/list`, `cad://preview/current`, and `cad://templates/list`.",
+            ].join("\n"),
           },
         },
       ],
@@ -328,7 +340,7 @@ export function registerPrompts(server: McpServer): void {
               "",
               "Required steps (call the matching MCP tool at each step):",
               "1. `set_project_crs` with the target CRS metadata.",
-              "2. `import_sampling_points_csv` (or generic CSV import) to add points.",
+              "2. `import_csv_points` (or generic CSV import) to add points.",
               "3. If source CRS differs from target CRS, call `reproject_points` and update entity coordinates.",
               "4. If a boundary is provided, `import_geojson` / `import_shapefile`, then clip points by boundary polygon and report inside/outside counts.",
               "5. `measure_area` for the boundary polygon (m² and km²).",
@@ -378,7 +390,7 @@ export function registerPrompts(server: McpServer): void {
               "",
               "Steps:",
               "1. Import the profile line as a polyline entity (use `import_geojson` / `import_shapefile` / `import_dxf` as appropriate).",
-              "2. Load the elevation source: CSV via `import_sampling_points_csv`, or GeoTIFF via `attach_raster_layer` + `render_raster_layer_png` for visual context.",
+              "2. Load the elevation source: CSV via `import_csv_points`, or GeoTIFF via `attach_raster_layer` + `render_raster_layer_png` for visual context.",
               "3. Call `compute_section_area` / terrain helpers to sample elevations along the profile at the requested density.",
               "4. Compute total length (`get_curve_length`), elevation range, slope statistics.",
               "5. Build a 2D section figure: polyline of (chainage, elevation) on an A4 layout via `apply_thesis_template` with `thesis-a4-figure`.",
@@ -476,7 +488,7 @@ export function registerPrompts(server: McpServer): void {
               "3. `attach_raster_layer` to bind it to the session. Note the assigned id.",
               "4. `set_project_crs` and `set_map_extent` so vector layers align with the raster.",
               "5. `render_raster_layer_png` to verify the basemap renders.",
-              "6. Suggest concrete vector tools the user can run next (e.g. `import_sampling_points_csv`, `import_geojson`).",
+              "6. Suggest concrete vector tools the user can run next (e.g. `import_csv_points`, `import_geojson`).",
               "",
               "Deliverable: confirmed raster id, project CRS, map extent, basemap PNG path, and an annotated step list for the next analysis stage.",
             ].join("\n"),

@@ -24,12 +24,55 @@ function ensureLayer(session: CadSession, layer?: string): string {
 
 function domainProperties(
   kind: string,
-  patch?: Record<string, unknown>,
+  base: Record<string, unknown>,
+  attributes?: Record<string, unknown>,
 ): Record<string, unknown> {
-  return {
-    kind,
-    ...(patch ?? {}),
+  const result: Record<string, unknown> = {
+    ...(attributes ?? {}),
   };
+  for (const [key, value] of Object.entries(base)) {
+    if (value !== undefined) {
+      result[key] = value;
+    }
+  }
+  // Always enforce domain kind so user attributes cannot overwrite it.
+  result.kind = kind;
+  return result;
+}
+
+function validateWellDepthAndScreen(args: {
+  depth?: number;
+  screen_from?: number;
+  screen_to?: number;
+}): void {
+  if (args.depth !== undefined) {
+    if (!Number.isFinite(args.depth) || args.depth < 0) {
+      throw new Error("Monitoring well depth must be a non-negative finite number");
+    }
+  }
+  if (args.screen_from !== undefined) {
+    if (!Number.isFinite(args.screen_from) || args.screen_from < 0) {
+      throw new Error("Monitoring well screen_from must be a non-negative finite number");
+    }
+  }
+  if (args.screen_to !== undefined) {
+    if (!Number.isFinite(args.screen_to) || args.screen_to < 0) {
+      throw new Error("Monitoring well screen_to must be a non-negative finite number");
+    }
+  }
+  if (args.screen_from !== undefined && args.screen_to !== undefined) {
+    if (args.screen_from >= args.screen_to) {
+      throw new Error("Monitoring well screen_from must be strictly less than screen_to");
+    }
+  }
+  if (args.depth !== undefined) {
+    if (args.screen_from !== undefined && args.screen_from > args.depth) {
+      throw new Error("Monitoring well screen_from cannot exceed well depth");
+    }
+    if (args.screen_to !== undefined && args.screen_to > args.depth) {
+      throw new Error("Monitoring well screen_to cannot exceed well depth");
+    }
+  }
 }
 
 export const FIELD_SURVEY_TOOL_NAMES = [
@@ -67,11 +110,15 @@ export function registerFieldSurveyTools(
           [toMillimetres(args.x, unit), toMillimetres(args.y, unit)],
           {
             layer,
-            properties: domainProperties("sampling_point", {
-              label: args.label,
-              elevation: args.elevation,
-              ...(args.attributes ?? {}),
-            }),
+            properties: domainProperties(
+              "sampling_point",
+              {
+                label: args.label,
+                elevation: args.elevation,
+                sourceUnit: args.unit !== undefined ? unit : undefined,
+              },
+              args.attributes,
+            ),
           },
         );
         return mcpJson({ success: true, entity_ids: [id] });
@@ -100,19 +147,24 @@ export function registerFieldSurveyTools(
     },
     async (args) => {
       try {
+        validateWellDepthAndScreen(args);
         const unit = normalizeLengthUnit(args.unit);
         const layer = ensureLayer(session, args.layer);
         const id = session.sceneGraph.createPoint(
           [toMillimetres(args.x, unit), toMillimetres(args.y, unit)],
           {
             layer,
-            properties: domainProperties("monitoring_well", {
-              wellId: args.well_id,
-              depth: args.depth,
-              screenFrom: args.screen_from,
-              screenTo: args.screen_to,
-              ...(args.attributes ?? {}),
-            }),
+            properties: domainProperties(
+              "monitoring_well",
+              {
+                wellId: args.well_id,
+                depth: args.depth,
+                screenFrom: args.screen_from,
+                screenTo: args.screen_to,
+                sourceUnit: args.unit !== undefined ? unit : undefined,
+              },
+              args.attributes,
+            ),
           },
         );
         return mcpJson({ success: true, entity_ids: [id] });
@@ -146,10 +198,14 @@ export function registerFieldSurveyTools(
         const id = session.sceneGraph.createPolyline(coords, {
           layer,
           closed: false,
-          properties: domainProperties("profile_line", {
-            name: args.name,
-            ...(args.attributes ?? {}),
-          }),
+          properties: domainProperties(
+            "profile_line",
+            {
+              name: args.name,
+              sourceUnit: args.unit !== undefined ? unit : undefined,
+            },
+            args.attributes,
+          ),
         });
         return mcpJson({ success: true, entity_ids: [id] });
       } catch (err) {
@@ -181,11 +237,15 @@ export function registerFieldSurveyTools(
         ]);
         const id = session.sceneGraph.createPolygon(coords, {
           layer,
-          properties: domainProperties("boundary_polygon", {
-            name: args.name,
-            closed: true,
-            ...(args.attributes ?? {}),
-          }),
+          properties: domainProperties(
+            "boundary_polygon",
+            {
+              name: args.name,
+              closed: true,
+              sourceUnit: args.unit !== undefined ? unit : undefined,
+            },
+            args.attributes,
+          ),
         });
         return mcpJson({ success: true, entity_ids: [id] });
       } catch (err) {

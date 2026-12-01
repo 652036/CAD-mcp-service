@@ -47,7 +47,8 @@ export function registerGeometry3dTools(
     async (args) => {
       try {
         const unit = normalizeLengthUnit(args.unit);
-        const id = geometry.createSolid({
+        const layer = geometry.ensureLayerForCreate(args.layer);
+        const id = await geometry.createSolidAsync({
           type: "box",
           coords: [
             toMillimetres(args.x ?? 0, unit),
@@ -57,7 +58,7 @@ export function registerGeometry3dTools(
             toMillimetres(args.height, unit),
             toMillimetres(args.depth, unit),
           ],
-          layer: args.layer,
+          layer,
         });
         return mcpJson({ success: true, entity_ids: [id] });
       } catch (err) {
@@ -83,7 +84,8 @@ export function registerGeometry3dTools(
     async (args) => {
       try {
         const unit = normalizeLengthUnit(args.unit);
-        const id = geometry.createSolid({
+        const layer = geometry.ensureLayerForCreate(args.layer);
+        const id = await geometry.createSolidAsync({
           type: "sphere",
           coords: [
             toMillimetres(args.cx ?? 0, unit),
@@ -91,7 +93,7 @@ export function registerGeometry3dTools(
             toMillimetres(args.cz ?? 0, unit),
             toMillimetres(args.radius, unit),
           ],
-          layer: args.layer,
+          layer,
           properties: { segments: args.segments ?? 24 },
         });
         return mcpJson({ success: true, entity_ids: [id] });
@@ -119,7 +121,8 @@ export function registerGeometry3dTools(
     async (args) => {
       try {
         const unit = normalizeLengthUnit(args.unit);
-        const id = geometry.createSolid({
+        const layer = geometry.ensureLayerForCreate(args.layer);
+        const id = await geometry.createSolidAsync({
           type: "cylinder",
           coords: [
             toMillimetres(args.cx ?? 0, unit),
@@ -128,7 +131,7 @@ export function registerGeometry3dTools(
             toMillimetres(args.radius, unit),
             toMillimetres(args.height, unit),
           ],
-          layer: args.layer,
+          layer,
           properties: { segments: args.segments ?? 24 },
         });
         return mcpJson({ success: true, entity_ids: [id] });
@@ -156,10 +159,14 @@ export function registerGeometry3dTools(
     async (args) => {
       try {
         if (args.bottomRadius === 0 && args.topRadius === 0) {
-          return mcpJson({ success: false, error: "At least one cone radius must be positive" });
+          return mcpJson({
+            success: false,
+            error: "At least one cone radius must be positive",
+          });
         }
         const unit = normalizeLengthUnit(args.unit);
-        const id = geometry.createSolid({
+        const layer = geometry.ensureLayerForCreate(args.layer);
+        const id = await geometry.createSolidAsync({
           type: "cone",
           coords: [
             toMillimetres(args.cx ?? 0, unit),
@@ -169,7 +176,7 @@ export function registerGeometry3dTools(
             toMillimetres(args.topRadius, unit),
             toMillimetres(args.height, unit),
           ],
-          layer: args.layer,
+          layer,
         });
         return mcpJson({ success: true, entity_ids: [id] });
       } catch (err) {
@@ -181,7 +188,7 @@ export function registerGeometry3dTools(
   server.registerTool(
     "create_torus",
     {
-      description: "Create a torus solid.",
+      description: "Create a torus solid (requires minorRadius < majorRadius).",
       inputSchema: {
         majorRadius: z.number().positive(),
         minorRadius: z.number().positive(),
@@ -194,8 +201,15 @@ export function registerGeometry3dTools(
     },
     async (args) => {
       try {
+        if (args.minorRadius >= args.majorRadius) {
+          return mcpJson({
+            success: false,
+            error: `Invalid torus dimensions: minorRadius (${args.minorRadius}) must be strictly less than majorRadius (${args.majorRadius}) to avoid self-intersection`,
+          });
+        }
         const unit = normalizeLengthUnit(args.unit);
-        const id = geometry.createSolid({
+        const layer = geometry.ensureLayerForCreate(args.layer);
+        const id = await geometry.createSolidAsync({
           type: "torus",
           coords: [
             toMillimetres(args.cx ?? 0, unit),
@@ -204,7 +218,7 @@ export function registerGeometry3dTools(
             toMillimetres(args.majorRadius, unit),
             toMillimetres(args.minorRadius, unit),
           ],
-          layer: args.layer,
+          layer,
         });
         return mcpJson({ success: true, entity_ids: [id] });
       } catch (err) {
@@ -216,7 +230,7 @@ export function registerGeometry3dTools(
   server.registerTool(
     "create_prism",
     {
-      description: "Create a prism from a 2D profile entity and height.",
+      description: "Create an extruded 3D prism solid from a 2D profile entity and height.",
       inputSchema: {
         profile_id: z.string().min(1),
         height: z.number().positive(),
@@ -226,24 +240,13 @@ export function registerGeometry3dTools(
     },
     async (args) => {
       try {
-        const profile = session.sceneGraph.getEntity(args.profile_id);
-        if (!profile) {
-          return mcpJson({ success: false, error: `Profile not found: ${args.profile_id}` });
-        }
-        const bbox = session.geometryEngine.measureBoundingBox(profile);
         const unit = normalizeLengthUnit(args.unit);
-        const id = geometry.createSolid({
-          type: "prism",
-          coords: [
-            bbox.min[0],
-            bbox.min[1],
-            bbox.max[0] - bbox.min[0],
-            bbox.max[1] - bbox.min[1],
-            toMillimetres(args.height, unit),
-          ],
-          layer: args.layer ?? profile.layer,
-          properties: { profileId: args.profile_id },
-        });
+        const heightMm = toMillimetres(args.height, unit);
+        const id = await geometry.createPrismAsync(
+          args.profile_id,
+          heightMm,
+          args.layer,
+        );
         return mcpJson({ success: true, entity_ids: [id] });
       } catch (err) {
         return toolError(err);
@@ -254,7 +257,7 @@ export function registerGeometry3dTools(
   server.registerTool(
     "create_revolution",
     {
-      description: "Create a simplified revolved solid from a 2D profile around an axis.",
+      description: "Create a 3D revolved solid from a 2D profile around a 2D axis line.",
       inputSchema: {
         profile_id: z.string().min(1),
         axis: z.object({
@@ -270,29 +273,19 @@ export function registerGeometry3dTools(
     },
     async (args) => {
       try {
-        const profile = session.sceneGraph.getEntity(args.profile_id);
-        if (!profile) {
-          return mcpJson({ success: false, error: `Profile not found: ${args.profile_id}` });
-        }
-        const bbox = session.geometryEngine.measureBoundingBox(profile);
-        const radius = Math.max(
-          Math.abs(bbox.max[0] - args.axis.x1),
-          Math.abs(bbox.min[0] - args.axis.x1),
-          Math.abs(bbox.max[1] - args.axis.y1),
-          Math.abs(bbox.min[1] - args.axis.y1),
+        const unit = normalizeLengthUnit(args.unit);
+        const axisMm = {
+          x1: toMillimetres(args.axis.x1, unit),
+          y1: toMillimetres(args.axis.y1, unit),
+          x2: toMillimetres(args.axis.x2, unit),
+          y2: toMillimetres(args.axis.y2, unit),
+        };
+        const id = await geometry.createRevolutionAsync(
+          args.profile_id,
+          axisMm,
+          args.angle ?? Math.PI * 2,
+          args.layer,
         );
-        const id = geometry.createSolid({
-          type: "revolution",
-          coords: [
-            args.axis.x1,
-            args.axis.y1,
-            radius,
-            bbox.max[1] - bbox.min[1],
-            args.angle ?? Math.PI * 2,
-          ],
-          layer: args.layer ?? profile.layer,
-          properties: { profileId: args.profile_id, axis: args.axis },
-        });
         return mcpJson({ success: true, entity_ids: [id] });
       } catch (err) {
         return toolError(err);

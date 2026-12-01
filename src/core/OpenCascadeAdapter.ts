@@ -3,13 +3,15 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { Script } from "node:vm";
 
-type OpenCascadeModule = Record<string, unknown>;
+export type OpenCascadeModule = Record<string, unknown>;
 type OpenCascadePackage = {
   initOpenCascade?: () => Promise<OpenCascadeModule>;
 };
 type OpenCascadeFactory = new (options?: {
   locateFile?: (file: string, prefix?: string) => string;
   wasmBinary?: Uint8Array;
+  print?: (text: string) => void;
+  printErr?: (text: string) => void;
 }) => Promise<OpenCascadeModule>;
 type CommonJsWrapper = (
   exports: unknown,
@@ -32,14 +34,75 @@ export type OpenCascadeStatus =
   | { backend: "occt"; available: true; version?: string }
   | { backend: "occt-error"; available: false; reason: string };
 
+let sharedInitPromise: Promise<OpenCascadeStatus> | null = null;
+let sharedModule: OpenCascadeModule | null = null;
+let sharedAdapterInstance: OpenCascadeAdapter | null = null;
+
+export function getSharedOpenCascadeAdapter(): OpenCascadeAdapter {
+  if (!sharedAdapterInstance) {
+    sharedAdapterInstance = new OpenCascadeAdapter();
+  }
+  return sharedAdapterInstance;
+}
+
+export function getLoadedOcctModuleSync(): OpenCascadeModule | null {
+  return sharedModule;
+}
+
+export function resetSharedOpenCascadeAdapter(): void {
+  sharedInitPromise = null;
+  sharedModule = null;
+  sharedAdapterInstance?.reset();
+}
+
+export function isOcctWasmFatalError(err: unknown): boolean {
+  if (typeof err === "number") {
+    return true;
+  }
+  if (err instanceof WebAssembly.RuntimeError) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes("memory access out of bounds") ||
+    msg.includes("___cxa_") ||
+    msg.includes("unreachable") ||
+    msg.includes("RuntimeError") ||
+    msg.includes("Aborted(") ||
+    msg.includes("wasm-function")
+  );
+}
+
 export class OpenCascadeAdapter {
   private readonly require = createRequire(import.meta.url);
+  private readonly useSharedCache: boolean;
   private initPromise: Promise<OpenCascadeStatus> | null = null;
   private module: OpenCascadeModule | null = null;
 
-  constructor(private readonly deps: OpenCascadeAdapterDependencies = {}) {}
+  constructor(private readonly deps: OpenCascadeAdapterDependencies = {}) {
+    this.useSharedCache = Object.keys(deps).length === 0;
+    if (this.useSharedCache && sharedModule) {
+      this.module = sharedModule;
+    }
+  }
 
   async getStatus(): Promise<OpenCascadeStatus> {
+    if (this.useSharedCache) {
+      if (!sharedInitPromise) {
+        sharedInitPromise = this.initialize().then((status) => {
+          if (status.available && this.module) {
+            sharedModule = this.module;
+          }
+          return status;
+        });
+      }
+      const status = await sharedInitPromise;
+      if (sharedModule) {
+        this.module = sharedModule;
+      }
+      return status;
+    }
+
     if (!this.initPromise) {
       this.initPromise = this.initialize();
     }
@@ -47,7 +110,23 @@ export class OpenCascadeAdapter {
   }
 
   getLoadedModule(): OpenCascadeModule | null {
-    return this.module;
+    if (this.module) {
+      return this.module;
+    }
+    if (this.useSharedCache && sharedModule) {
+      this.module = sharedModule;
+      return sharedModule;
+    }
+    return null;
+  }
+
+  reset(): void {
+    this.initPromise = null;
+    this.module = null;
+    if (this.useSharedCache) {
+      sharedInitPromise = null;
+      sharedModule = null;
+    }
   }
 
   private async initialize(): Promise<OpenCascadeStatus> {
@@ -90,6 +169,8 @@ export class OpenCascadeAdapter {
 
     return new factory({
       wasmBinary,
+      print: () => undefined,
+      printErr: () => undefined,
       locateFile(file) {
         if (file.endsWith(".wasm")) {
           return wasmPath;
@@ -100,10 +181,22 @@ export class OpenCascadeAdapter {
   }
 
   private loadLegacyFactory(source: string, filename: string): OpenCascadeFactory {
-    const patched = source.replace(
+    let patched = source.replace(
       /export default opencascade;\s*$/m,
       "module.exports = opencascade;",
     );
+    // opencascade.js@1.1.1 (Emscripten 1.39) references ___cxa_can_catch in
+    // ___cxa_find_matching_catch_* without defining it, causing C++ catch blocks
+    // (e.g. tangent BRepAlgoAPI booleans) to throw ReferenceError and skip stackRestore.
+    if (
+      patched.includes("___cxa_can_catch") &&
+      !/function\s+___cxa_can_catch\b/.test(patched) &&
+      !/var\s+___cxa_can_catch\b/.test(patched)
+    ) {
+      patched =
+        "var ___cxa_can_catch = function(caughtType, thrownType) { return (caughtType === 0 || caughtType === thrownType) ? 1 : 0; };\n" +
+        patched;
+    }
     const evaluate = this.deps.evaluateCommonJs ?? this.defaultEvaluateCommonJs;
     const wrapper = evaluate(patched, filename);
     const module = { exports: {} as unknown };
@@ -122,6 +215,9 @@ export class OpenCascadeAdapter {
 
   private setLoadedModule(oc: OpenCascadeModule): OpenCascadeStatus {
     this.module = oc;
+    if (this.useSharedCache) {
+      sharedModule = oc;
+    }
     const version =
       typeof (oc as { OCC_VERSION_COMPLETE?: string }).OCC_VERSION_COMPLETE === "string"
         ? (oc as { OCC_VERSION_COMPLETE?: string }).OCC_VERSION_COMPLETE

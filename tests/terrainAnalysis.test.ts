@@ -96,6 +96,6 @@ test("terrain helpers compute grid surface volume from sample elevations", () =>
   assert.equal(result.sampleCount, 3);
   assert.equal(result.averageElevation, 10);
   assert.equal(result.volume, 75);
-  assert.equal(result.cutVolume, 75);
-  assert.equal(result.fillVolume, 0);
+  assert.equal(result.cutVolume, 100);
+  assert.equal(result.fillVolume, 25);
 });

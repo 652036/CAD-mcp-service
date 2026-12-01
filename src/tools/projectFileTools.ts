@@ -62,7 +62,7 @@ export function registerProjectFileTools(
     {
       description:
         "Save the current scene to a project JSON file on disk (cad-mcp-project v1).",
-      inputSchema: { path: z.string() },
+      inputSchema: { path: z.string().trim().min(1) },
     },
     async (args) => {
       try {
@@ -81,7 +81,7 @@ export function registerProjectFileTools(
     {
       description:
         "Load a project JSON file from disk and replace the current scene (undo/redo cleared).",
-      inputSchema: { path: z.string() },
+      inputSchema: { path: z.string().trim().min(1) },
     },
     async (args) => {
       try {
@@ -99,7 +99,7 @@ export function registerProjectFileTools(
     {
       description:
         "Alias for load_project: load a project JSON file from disk and replace the current scene.",
-      inputSchema: { path: z.string() },
+      inputSchema: { path: z.string().trim().min(1) },
     },
     async (args) => {
       try {

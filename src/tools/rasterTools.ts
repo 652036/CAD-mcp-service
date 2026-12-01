@@ -19,11 +19,54 @@ type GeoTiffSummary = {
   samplesPerPixel: number;
   bitsPerSample?: number;
   sampleFormat?: number;
+  noData?: number | null;
   bbox: { minX: number; minY: number; maxX: number; maxY: number };
   origin?: [number, number];
   resolution?: [number, number];
   crs?: { code?: string; epsg?: number; description?: string };
 };
+
+function readGdalNoData(image: {
+  getGDALNoData?: () => number | null;
+  fileDirectory?: unknown;
+}): number | null {
+  try {
+    if (typeof image.getGDALNoData === "function") {
+      const val = image.getGDALNoData();
+      if (typeof val === "number" && Number.isFinite(val)) {
+        return val;
+      }
+    }
+  } catch {
+    // ignore and inspect fileDirectory
+  }
+  const fd = image.fileDirectory as Record<string, unknown> | undefined;
+  const raw = fd?.GDAL_NODATA;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw;
+  }
+  if (typeof raw === "string") {
+    const cleaned = raw.replace(/\0+$/g, "").trim();
+    if (cleaned !== "") {
+      const parsed = Number(cleaned);
+      if (Number.isFinite(parsed)) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+function isNoDataValue(v: number, noData: number | null): boolean {
+  if (!Number.isFinite(v)) {
+    return true;
+  }
+  if (noData === null || !Number.isFinite(noData)) {
+    return false;
+  }
+  const tol = Math.max(1e-6, Math.abs(noData) * 1e-6);
+  return Math.abs(v - noData) <= tol;
+}
 
 async function loadGeoTiffSummary(filePath: string): Promise<GeoTiffSummary> {
   const stats = await stat(filePath).catch(() => null);
@@ -83,6 +126,8 @@ async function loadGeoTiffSummary(filePath: string): Promise<GeoTiffSummary> {
     }
   }
 
+  const noData = readGdalNoData(image);
+
   return {
     path: filePath,
     width,
@@ -90,6 +135,7 @@ async function loadGeoTiffSummary(filePath: string): Promise<GeoTiffSummary> {
     samplesPerPixel,
     bitsPerSample,
     sampleFormat,
+    noData,
     bbox,
     origin,
     resolution,
@@ -100,7 +146,13 @@ async function loadGeoTiffSummary(filePath: string): Promise<GeoTiffSummary> {
 async function decodeGeoTiffToPng(
   filePath: string,
   options: { maxWidth?: number; maxHeight?: number } = {},
-): Promise<{ pngBuffer: Buffer; width: number; height: number }> {
+): Promise<{
+  pngBuffer: Buffer;
+  width: number;
+  height: number;
+  noData: number | null;
+  noDataPixelCount: number;
+}> {
   const buf = await readFile(filePath);
   const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
   const tiff = await fromArrayBuffer(ab as ArrayBuffer);
@@ -112,60 +164,98 @@ async function decodeGeoTiffToPng(
   const scale = Math.min(maxW / fullW, maxH / fullH, 1);
   const outW = Math.max(1, Math.floor(fullW * scale));
   const outH = Math.max(1, Math.floor(fullH * scale));
+  const noData = readGdalNoData(image);
 
   const raster = (await image.readRasters({
     width: outW,
     height: outH,
     interleave: false,
+    resampleMethod: noData !== null ? "nearest" : undefined,
   })) as unknown as ArrayLike<number>[] & { width: number; height: number };
 
   const samplesPerPixel = image.getSamplesPerPixel();
   const pixelCount = outW * outH;
-  // Normalise to 8-bit RGB by stretching min/max per channel (works for both 8-bit
-  // colour imagery and single-band DEMs/indices).
-  const rgb = new Uint8Array(pixelCount * 3);
+  // Use RGBA so NoData pixels are rendered transparent (alpha=0) and excluded
+  // from min/max contrast stretching.
+  const rgba = new Uint8Array(pixelCount * 4);
   const channelCount = Math.min(samplesPerPixel, 3);
+  let noDataPixelCount = 0;
 
   const stretch = (band: ArrayLike<number>) => {
     let min = Infinity;
     let max = -Infinity;
     for (let i = 0; i < band.length; i += 1) {
       const v = band[i];
-      if (Number.isFinite(v)) {
+      if (!isNoDataValue(v, noData)) {
         if (v < min) min = v;
         if (v > max) max = v;
       }
     }
-    if (!Number.isFinite(min) || !Number.isFinite(max) || max === min) {
-      return (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+    if (!Number.isFinite(min) || !Number.isFinite(max)) {
+      return () => 0;
+    }
+    if (max === min) {
+      const constant = min >= 0 && min <= 255 ? Math.round(min) : 128;
+      return () => constant;
     }
     const range = max - min;
-    return (v: number) => Math.max(0, Math.min(255, Math.round(((v - min) / range) * 255)));
+    return (v: number) =>
+      Math.max(0, Math.min(255, Math.round(((v - min) / range) * 255)));
   };
 
   if (channelCount >= 3) {
     const stretches = [0, 1, 2].map((c) => stretch(raster[c]));
     for (let i = 0; i < pixelCount; i += 1) {
-      rgb[i * 3 + 0] = stretches[0](raster[0][i]);
-      rgb[i * 3 + 1] = stretches[1](raster[1][i]);
-      rgb[i * 3 + 2] = stretches[2](raster[2][i]);
+      const v0 = raster[0][i];
+      const v1 = raster[1][i];
+      const v2 = raster[2][i];
+      const isInvalid =
+        !Number.isFinite(v0) ||
+        !Number.isFinite(v1) ||
+        !Number.isFinite(v2) ||
+        (noData !== null &&
+          isNoDataValue(v0, noData) &&
+          isNoDataValue(v1, noData) &&
+          isNoDataValue(v2, noData));
+      if (isInvalid) {
+        noDataPixelCount += 1;
+        rgba[i * 4 + 0] = 0;
+        rgba[i * 4 + 1] = 0;
+        rgba[i * 4 + 2] = 0;
+        rgba[i * 4 + 3] = 0;
+      } else {
+        rgba[i * 4 + 0] = stretches[0](v0);
+        rgba[i * 4 + 1] = stretches[1](v1);
+        rgba[i * 4 + 2] = stretches[2](v2);
+        rgba[i * 4 + 3] = 255;
+      }
     }
   } else {
     const single = stretch(raster[0]);
     for (let i = 0; i < pixelCount; i += 1) {
-      const v = single(raster[0][i]);
-      rgb[i * 3 + 0] = v;
-      rgb[i * 3 + 1] = v;
-      rgb[i * 3 + 2] = v;
+      const raw = raster[0][i];
+      if (isNoDataValue(raw, noData)) {
+        noDataPixelCount += 1;
+        rgba[i * 4 + 0] = 0;
+        rgba[i * 4 + 1] = 0;
+        rgba[i * 4 + 2] = 0;
+        rgba[i * 4 + 3] = 0;
+      } else {
+        const v = single(raw);
+        rgba[i * 4 + 0] = v;
+        rgba[i * 4 + 1] = v;
+        rgba[i * 4 + 2] = v;
+        rgba[i * 4 + 3] = 255;
+      }
     }
   }
 
-  const pngBuffer = await sharp(rgb, {
-    raw: { width: outW, height: outH, channels: 3 },
+  const pngBuffer = await sharp(rgba, {
+    raw: { width: outW, height: outH, channels: 4 },
   })
     .png()
     .toBuffer();
-  return { pngBuffer, width: outW, height: outH };
+  return { pngBuffer, width: outW, height: outH, noData, noDataPixelCount };
 }
 
 export const RASTER_TOOL_NAMES = [
@@ -345,10 +435,11 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
         if (!filePath) {
           return mcpJson({ success: false, error: "Either `id` or `path` is required" });
         }
-        const { pngBuffer, width, height } = await decodeGeoTiffToPng(filePath, {
-          maxWidth: args.max_width,
-          maxHeight: args.max_height,
-        });
+        const { pngBuffer, width, height, noData, noDataPixelCount } =
+          await decodeGeoTiffToPng(filePath, {
+            maxWidth: args.max_width,
+            maxHeight: args.max_height,
+          });
         if (args.output_path) {
           await writeFile(args.output_path, pngBuffer);
         }
@@ -360,6 +451,8 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
             byte_length: pngBuffer.byteLength,
             width,
             height,
+            no_data: noData,
+            nodata_pixel_count: noDataPixelCount,
             output_path: args.output_path,
           },
         });

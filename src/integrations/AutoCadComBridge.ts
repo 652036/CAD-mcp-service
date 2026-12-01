@@ -15,7 +15,7 @@ export type AutoCadStatus = {
   windowHandle: string;
   processId: number;
   processStartTime: string;
-  documentWindowHandle?: string;
+  documentWindowHandle?: string | null;
   documentCount: number;
   hasDocument: boolean;
   documentName: string;
@@ -32,7 +32,14 @@ export type AutoCadStatus = {
 export type AutoCadTarget = Pick<AutoCadStatus,
   "windowHandle" | "processId" | "processStartTime" | "documentWindowHandle" | "documentName" | "documentPath">;
 export type AutoCadAttachOptions = { windowHandle?: string; document?: string; activate?: boolean };
-export type AutoCadCommandOptions = { waitForIdle?: boolean; timeoutMs?: number };
+export type AutoCadCommandOptions = {
+  waitForIdle?: boolean;
+  timeoutMs?: number;
+  document?: string;
+  allowUnbound?: boolean;
+  cancelActive?: boolean;
+  cancel_active?: boolean;
+};
 export type AutoCadLayerInfo = { name: string; frozen: boolean; on: boolean; locked: boolean; color: number | null };
 export type AutoCadEntityInfo = { handle: string; objectName: string; layer: string };
 export type AutoCadListEntitiesFilter = { limit?: number; layer?: string; objectName?: string };
@@ -51,6 +58,24 @@ export type AutoCadCommandResult = {
 };
 export type PowerShellRunner = (script: string) => Promise<string>;
 
+export function decodeProcessOutput(raw: Buffer | Uint8Array | string | undefined): string {
+  if (raw === undefined) return "";
+  if (typeof raw === "string") return raw;
+  if (raw.byteLength === 0) return "";
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  } catch {
+    for (const encoding of ["gb18030", "windows-1252"]) {
+      try {
+        return new TextDecoder(encoding, { fatal: true }).decode(raw);
+      } catch {
+        // Try next fallback encoding.
+      }
+    }
+    return new TextDecoder("utf-8", { fatal: false }).decode(raw);
+  }
+}
+
 async function defaultRunner(script: string): Promise<string> {
   if (process.platform !== "win32") throw new Error("WINDOWS_REQUIRED: AutoCAD COM requires Windows.");
   // A private temporary script avoids Windows command-line length limits and shell quoting.
@@ -60,14 +85,15 @@ async function defaultRunner(script: string): Promise<string> {
     await writeFile(file, "\uFEFF" + script, "utf8");
     const { stdout } = await execFileAsync("powershell.exe", [
       "-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-File", file,
-    ], { windowsHide: true, timeout: 45000, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" });
-    return stdout;
+    ], { windowsHide: true, timeout: 45000, maxBuffer: 4 * 1024 * 1024, encoding: "buffer" });
+    return decodeProcessOutput(stdout);
   } catch (error) {
-    const failure = error as { killed?: boolean; stderr?: string; message?: string };
+    const failure = error as { killed?: boolean; stderr?: Buffer | string; message?: string };
     if (failure.killed) {
       throw new Error("BRIDGE_TIMEOUT: AutoCAD did not respond within 45 seconds. A submitted command may still be running; inspect its result before retrying.");
     }
-    throw new Error(`POWERSHELL_FAILED: ${failure.stderr?.trim() || failure.message || String(error)}`);
+    const stderrText = decodeProcessOutput(failure.stderr).trim();
+    throw new Error(`POWERSHELL_FAILED: ${stderrText || failure.message || String(error)}`);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -124,7 +150,7 @@ export class AutoCadComBridge {
 
   getVariables(names: string[]): Promise<Record<string, unknown>> {
     return this.enqueue(() => {
-      if (!names.length || names.length > 50 || names.some(name => !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name))) {
+      if (!names.length || names.length > 50 || names.some(name => !/^[A-Za-z0-9_]{1,64}$/.test(name))) {
         throw new Error("INVALID_ARGUMENT: Supply 1..50 valid AutoCAD system variable names.");
       }
       return this.runJson("variables", { names });
@@ -151,11 +177,21 @@ export class AutoCadComBridge {
   sendCommand(command: string, options: AutoCadCommandOptions = {}): Promise<AutoCadCommandResult> {
     return this.enqueue(() => {
       nonempty(command, "command", 16000);
+      nonempty(options.document, "document", 4096);
       const timeoutMs = options.timeoutMs ?? 10000;
       if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 30000) {
         throw new Error("INVALID_ARGUMENT: timeoutMs must be 1000..30000.");
       }
-      return this.runJson("command", { command, waitForIdle: options.waitForIdle ?? false, timeoutMs });
+      const params: Record<string, unknown> = {
+        command,
+        waitForIdle: options.waitForIdle ?? false,
+        timeoutMs,
+      };
+      if (options.document !== undefined) params.document = options.document;
+      if (options.allowUnbound !== undefined) params.allowUnbound = options.allowUnbound;
+      const cancelActive = options.cancelActive ?? options.cancel_active;
+      if (cancelActive !== undefined) params.cancelActive = cancelActive;
+      return this.runJson("command", params);
     });
   }
 

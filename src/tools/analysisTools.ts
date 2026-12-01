@@ -3,10 +3,25 @@ import { z } from "zod";
 import type { Entity, Entity3D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
 import { is3dEntity } from "../utils/entityKinds.js";
-import { getBoundingBox3D, getCentroid, getSurfaceArea, getVolume } from "../utils/solidMetrics.js";
-import { listAssemblyCollisions, measureBoundingBoxDistance, resolveAnalysisTarget } from "../utils/assemblyAnalysis.js";
-import { buildMaterialPropertiesPatch, cubicMillimetresToCubicMetres, resolveMaterialDensityKgM3 } from "../utils/materials.js";
-import { computeBBox } from "./preview/svgPreview.js";
+import {
+  getBoundingBox3D,
+  getCentroid,
+  getInertiaTensorSI,
+  getSurfaceArea,
+  getVolume,
+  projectInertiaTensor,
+  type InertiaTensor,
+} from "../utils/solidMetrics.js";
+import {
+  listAssemblyCollisionsAsync,
+  measureExactTargetDistanceAsync,
+  resolveAnalysisTarget,
+} from "../utils/assemblyAnalysis.js";
+import {
+  applyMaterialProperties,
+  cubicMillimetresToCubicMetres,
+  resolveMaterialInfo,
+} from "../utils/materials.js";
 import { getCurveLengthValue } from "./queryTools.js";
 import { mcpJson } from "./mcpJson.js";
 
@@ -23,26 +38,65 @@ function getEntity(session: CadSession, id: string): Entity {
   return entity;
 }
 
+function isPolylineClosed(entity: Entity): boolean {
+  if (entity.type !== "polyline") return false;
+  if (entity.closed === true || entity.properties?.closed === true) {
+    return true;
+  }
+  const c = entity.coords ?? [];
+  if (c.length < 6) return false;
+  const dx = c[0] - c[c.length - 2];
+  const dy = c[1] - c[c.length - 1];
+  return Math.hypot(dx, dy) <= 1e-9;
+}
+
+function shoelaceArea(coords: number[]): number {
+  let sum = 0;
+  for (let i = 0; i + 3 < coords.length; i += 2) {
+    sum += coords[i] * coords[i + 3] - coords[i + 2] * coords[i + 1];
+  }
+  if (coords.length >= 4) {
+    const last = coords.length - 2;
+    sum += coords[last] * coords[1] - coords[0] * coords[last + 1];
+  }
+  return Math.abs(sum / 2);
+}
+
 function planarArea(entity: Entity): number {
-  if (entity.type === "circle") {
-    return Math.PI * entity.coords[2] ** 2;
+  if (is3dEntity(entity)) {
+    throw new Error(
+      `measure_area requires a closed 2D entity, got 3D "${entity.type}". Use measure_surface_area for 3D solids.`,
+    );
   }
-  if (entity.type === "rectangle") {
-    return Math.abs(entity.coords[2] * entity.coords[3]);
-  }
-  if (entity.type === "polygon" || entity.type === "polyline") {
-    let sum = 0;
-    for (let i = 0; i + 3 < entity.coords.length; i += 2) {
-      sum += entity.coords[i] * entity.coords[i + 3] - entity.coords[i + 2] * entity.coords[i + 1];
+  switch (entity.type) {
+    case "circle":
+      return Math.PI * (entity.coords[2] ?? 0) ** 2;
+    case "ellipse":
+      return Math.PI * Math.abs((entity.coords[2] ?? 0) * (entity.coords[3] ?? 0));
+    case "rectangle":
+      return Math.abs((entity.coords[2] ?? 0) * (entity.coords[3] ?? 0));
+    case "polygon": {
+      if ((entity.coords?.length ?? 0) < 6) {
+        throw new Error("Polygon must have at least 3 vertices to compute area");
+      }
+      return shoelaceArea(entity.coords);
     }
-    if (entity.coords.length >= 4) {
-      const last = entity.coords.length - 2;
-      sum += entity.coords[last] * entity.coords[1] - entity.coords[0] * entity.coords[last + 1];
+    case "polyline": {
+      if (!isPolylineClosed(entity)) {
+        throw new Error(
+          "Cannot measure planar area of an open polyline. Close the polyline first.",
+        );
+      }
+      if ((entity.coords?.length ?? 0) < 6) {
+        throw new Error("Closed polyline must have at least 3 vertices to compute area");
+      }
+      return shoelaceArea(entity.coords);
     }
-    return Math.abs(sum / 2);
+    default:
+      throw new Error(
+        `Cannot measure planar area of open/1D entity type "${entity.type}".`,
+      );
   }
-  const bbox = computeBBox([entity as never]);
-  return bbox ? Math.abs((bbox.maxX - bbox.minX) * (bbox.maxY - bbox.minY)) : 0;
 }
 
 export function getMassPropertiesData(entity: Entity3D): {
@@ -53,12 +107,24 @@ export function getMassPropertiesData(entity: Entity3D): {
   centroid: [number, number, number];
   inertia: {
     centroidal: true;
+    units: "kg·m²";
     value: number;
+    Ixx: number;
+    Iyy: number;
+    Izz: number;
+    Ixy: number;
+    Ixz: number;
+    Iyz: number;
+    tensor: InertiaTensor;
   };
+  warning?: string;
 } {
   const volume = getVolume(entity);
   const volumeM3 = cubicMillimetresToCubicMetres(volume);
-  const density = resolveMaterialDensityKgM3(entity);
+  const matInfo = resolveMaterialInfo(entity);
+  const density = matInfo.densityKgM3;
+  const tensor = getInertiaTensorSI(entity, density);
+  const scalarMean = (tensor.Ixx + tensor.Iyy + tensor.Izz) / 3;
   return {
     mass: volumeM3 * density,
     volume,
@@ -67,8 +133,17 @@ export function getMassPropertiesData(entity: Entity3D): {
     centroid: getCentroid(entity),
     inertia: {
       centroidal: true,
-      value: (volumeM3 * density) / 12,
+      units: "kg·m²",
+      value: scalarMean,
+      Ixx: tensor.Ixx,
+      Iyy: tensor.Iyy,
+      Izz: tensor.Izz,
+      Ixy: tensor.Ixy,
+      Ixz: tensor.Ixz,
+      Iyz: tensor.Iyz,
+      tensor,
     },
+    ...(matInfo.warning ? { warning: matInfo.warning } : {}),
   };
 }
 
@@ -113,21 +188,32 @@ export function registerAnalysisTools(
   server.registerTool(
     "measure_angle",
     {
-      description: "Measure angle between two lines.",
-      inputSchema: { line_a: z.string(), line_b: z.string() },
+      description: "Measure angle (in radians) between two non-degenerate lines.",
+      inputSchema: { line_a: z.string().min(1), line_b: z.string().min(1) },
     },
     async (args) => {
       try {
         const a = getEntity(session, args.line_a);
         const b = getEntity(session, args.line_b);
         if (a.type !== "line" || b.type !== "line") {
-          return mcpJson({ success: false, error: "measure_angle requires line entities" });
+          return mcpJson({
+            success: false,
+            error: "measure_angle requires line entities",
+          });
         }
         const av = [a.coords[2] - a.coords[0], a.coords[3] - a.coords[1]];
         const bv = [b.coords[2] - b.coords[0], b.coords[3] - b.coords[1]];
+        const magA = Math.hypot(av[0], av[1]);
+        const magB = Math.hypot(bv[0], bv[1]);
+        if (magA <= 1e-12 || magB <= 1e-12) {
+          return mcpJson({
+            success: false,
+            error: "Cannot measure angle for a zero-length line",
+          });
+        }
         const dot = av[0] * bv[0] + av[1] * bv[1];
-        const mag = Math.hypot(av[0], av[1]) * Math.hypot(bv[0], bv[1]);
-        return mcpJson({ success: true, data: { angle: Math.acos(Math.max(-1, Math.min(1, dot / mag))) } });
+        const cosAngle = Math.max(-1, Math.min(1, dot / (magA * magB)));
+        return mcpJson({ success: true, data: { angle: Math.acos(cosAngle) } });
       } catch (err) {
         return toolError(err);
       }
@@ -137,12 +223,21 @@ export function registerAnalysisTools(
   server.registerTool(
     "measure_area",
     {
-      description: "Measure planar area from an entity.",
-      inputSchema: { entity_id: z.string().optional(), points: z.array(z.object({ x: z.number(), y: z.number() })).optional() },
+      description: "Measure planar area from a closed 2D entity or polygon points.",
+      inputSchema: {
+        entity_id: z.string().optional(),
+        points: z.array(z.object({ x: z.number(), y: z.number() })).optional(),
+      },
     },
     async (args) => {
       try {
-        if (args.points?.length) {
+        if (args.points) {
+          if (args.points.length < 3) {
+            return mcpJson({
+              success: false,
+              error: "At least 3 points are required to measure planar area",
+            });
+          }
           let sum = 0;
           for (let i = 0; i < args.points.length; i++) {
             const a = args.points[i];
@@ -152,9 +247,15 @@ export function registerAnalysisTools(
           return mcpJson({ success: true, data: { area: Math.abs(sum / 2) } });
         }
         if (!args.entity_id) {
-          return mcpJson({ success: false, error: "entity_id or points is required" });
+          return mcpJson({
+            success: false,
+            error: "entity_id or points is required",
+          });
         }
-        return mcpJson({ success: true, data: { area: planarArea(getEntity(session, args.entity_id)) } });
+        return mcpJson({
+          success: true,
+          data: { area: planarArea(getEntity(session, args.entity_id)) },
+        });
       } catch (err) {
         return toolError(err);
       }
@@ -164,15 +265,21 @@ export function registerAnalysisTools(
   server.registerTool(
     "measure_perimeter",
     {
-      description: "Measure perimeter or curve length for an entity.",
+      description: "Measure perimeter or curve length for a 2D entity.",
       inputSchema: { entity_id: z.string().min(1) },
     },
     async (args) => {
       try {
         const entity = getEntity(session, args.entity_id);
+        if (is3dEntity(entity)) {
+          return mcpJson({
+            success: false,
+            error: `measure_perimeter requires a 2D entity, got 3D "${entity.type}". Use measure_surface_area or get_edge_list for 3D solids.`,
+          });
+        }
         return mcpJson({
           success: true,
-          data: { perimeter: is3dEntity(entity) ? 0 : getCurveLengthValue(entity) },
+          data: { perimeter: getCurveLengthValue(entity) },
         });
       } catch (err) {
         return toolError(err);
@@ -183,18 +290,30 @@ export function registerAnalysisTools(
   const registerSolidMeasure = (
     name: string,
     description: string,
-    getter: (entity: Entity3D) => number | [number, number, number] | Record<string, unknown>,
+    getter: (
+      entity: Entity3D,
+      args: { solid_id: string; axis?: number[] },
+    ) => number | [number, number, number] | Record<string, unknown>,
   ) => {
     server.registerTool(
       name,
-      { description, inputSchema: { solid_id: z.string().min(1), axis: z.array(z.number()).optional() } },
+      {
+        description,
+        inputSchema: {
+          solid_id: z.string().min(1),
+          axis: z.array(z.number()).optional(),
+        },
+      },
       async (args) => {
         try {
           const entity = getEntity(session, args.solid_id);
           if (!is3dEntity(entity)) {
-            return mcpJson({ success: false, error: `${name} requires a 3D solid` });
+            return mcpJson({
+              success: false,
+              error: `${name} requires a 3D solid`,
+            });
           }
-          return mcpJson({ success: true, data: { value: getter(entity) } });
+          return mcpJson({ success: true, data: { value: getter(entity, args) } });
         } catch (err) {
           return toolError(err);
         }
@@ -202,21 +321,75 @@ export function registerAnalysisTools(
     );
   };
 
-  registerSolidMeasure("measure_volume", "Measure solid volume.", (entity) => getVolume(entity));
-  registerSolidMeasure("measure_surface_area", "Measure solid surface area.", (entity) => getSurfaceArea(entity));
-  registerSolidMeasure("measure_centroid", "Measure solid centroid.", (entity) => getCentroid(entity));
-  registerSolidMeasure("measure_moment_of_inertia", "Measure simplified moment of inertia from bbox.", (entity) => {
-    const bbox = getBoundingBox3D(entity);
-    const w = bbox.max[0] - bbox.min[0];
-    const h = bbox.max[1] - bbox.min[1];
-    const d = bbox.max[2] - bbox.min[2];
-    const mass = getVolume(entity);
-    return {
-      Ix: (mass * (h * h + d * d)) / 12,
-      Iy: (mass * (w * w + d * d)) / 12,
-      Iz: (mass * (w * w + h * h)) / 12,
-    };
-  });
+  registerSolidMeasure("measure_volume", "Measure solid volume (mm³).", (entity) =>
+    getVolume(entity),
+  );
+  registerSolidMeasure(
+    "measure_surface_area",
+    "Measure solid surface area (mm²).",
+    (entity) => getSurfaceArea(entity),
+  );
+  registerSolidMeasure(
+    "measure_centroid",
+    "Measure solid centroid (mm).",
+    (entity) => getCentroid(entity),
+  );
+
+  server.registerTool(
+    "measure_moment_of_inertia",
+    {
+      description:
+        "Measure centroidal moment of inertia tensor (SI kg·m²) using material density and exact/OCCT solid geometry, with optional axis projection.",
+      inputSchema: {
+        solid_id: z.string().min(1),
+        axis: z.array(z.number()).length(3).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const entity = getEntity(session, args.solid_id);
+        if (!is3dEntity(entity)) {
+          return mcpJson({
+            success: false,
+            error: "measure_moment_of_inertia requires a 3D solid",
+          });
+        }
+        const matInfo = resolveMaterialInfo(entity);
+        const tensor = getInertiaTensorSI(entity, matInfo.densityKgM3);
+        let axisInertia: number | undefined;
+        let normalizedAxis: [number, number, number] | undefined;
+        if (args.axis) {
+          axisInertia = projectInertiaTensor(tensor, args.axis);
+          const len = Math.hypot(args.axis[0], args.axis[1], args.axis[2]);
+          normalizedAxis = [
+            args.axis[0] / len,
+            args.axis[1] / len,
+            args.axis[2] / len,
+          ];
+        }
+        const value: Record<string, unknown> = {
+          Ix: tensor.Ixx,
+          Iy: tensor.Iyy,
+          Iz: tensor.Izz,
+          Ixy: tensor.Ixy,
+          Ixz: tensor.Ixz,
+          Iyz: tensor.Iyz,
+          units: "kg·m²",
+          densityKgM3: matInfo.densityKgM3,
+          ...(axisInertia !== undefined
+            ? { axis_inertia: axisInertia, axis: normalizedAxis }
+            : {}),
+        };
+        return mcpJson({
+          success: true,
+          warnings: matInfo.warning ? [matInfo.warning] : undefined,
+          data: { value },
+        });
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
 
   server.registerTool(
     "measure_bounding_box",
@@ -226,7 +399,9 @@ export function registerAnalysisTools(
     },
     async (args) => {
       try {
-        const boxes = args.entity_ids.map((id) => getBoundingBox3D(getEntity(session, id)));
+        const boxes = args.entity_ids.map((id) =>
+          getBoundingBox3D(getEntity(session, id)),
+        );
         const min = [
           Math.min(...boxes.map((b) => b.min[0])),
           Math.min(...boxes.map((b) => b.min[1])),
@@ -247,17 +422,28 @@ export function registerAnalysisTools(
   server.registerTool(
     "measure_minimum_distance",
     {
-      description: "Approximate minimum distance between two solids via bounding boxes.",
+      description:
+        "Measure exact minimum surface distance between two solids using OCCT BRepExtrema / exact analytical geometry.",
       inputSchema: { solid_a: z.string().min(1), solid_b: z.string().min(1) },
     },
     async (args) => {
       try {
-        const a = getBoundingBox3D(getEntity(session, args.solid_a));
-        const b = getBoundingBox3D(getEntity(session, args.solid_b));
-        const dx = Math.max(0, a.min[0] - b.max[0], b.min[0] - a.max[0]);
-        const dy = Math.max(0, a.min[1] - b.max[1], b.min[1] - a.max[1]);
-        const dz = Math.max(0, a.min[2] - b.max[2], b.min[2] - a.max[2]);
-        return mcpJson({ success: true, data: { distance: Math.hypot(dx, dy, dz) } });
+        const left = resolveAnalysisTarget(session, args.solid_a);
+        const right = resolveAnalysisTarget(session, args.solid_b);
+        if (!left) {
+          return mcpJson({
+            success: false,
+            error: `Entity or component not found: ${args.solid_a}`,
+          });
+        }
+        if (!right) {
+          return mcpJson({
+            success: false,
+            error: `Entity or component not found: ${args.solid_b}`,
+          });
+        }
+        const distance = await measureExactTargetDistanceAsync(session, left, right);
+        return mcpJson({ success: true, data: { distance } });
       } catch (err) {
         return toolError(err);
       }
@@ -268,17 +454,23 @@ export function registerAnalysisTools(
     "check_interference",
     {
       description:
-        "Check component interference using transformed component bounding boxes.",
-      inputSchema: { assembly_id: z.string().min(1), tolerance: z.number().optional() },
+        "Check component interference in an assembly using exact Sphere/OBB SAT and OCCT BRepExtrema.",
+      inputSchema: {
+        assembly_id: z.string().min(1),
+        tolerance: z.number().optional(),
+      },
     },
     async (args) => {
       try {
-        const collisions = listAssemblyCollisions(
+        const collisions = await listAssemblyCollisionsAsync(
           session,
           args.assembly_id,
           args.tolerance ?? 0,
         );
-        return mcpJson({ success: true, data: { collisions, count: collisions.length } });
+        return mcpJson({
+          success: true,
+          data: { collisions, count: collisions.length },
+        });
       } catch (err) {
         return toolError(err);
       }
@@ -289,7 +481,7 @@ export function registerAnalysisTools(
     "check_clearance",
     {
       description:
-        "Check if minimum distance meets a clearance threshold. Accepts entity ids or assembly component ids; use assembly_id to scope component lookup.",
+        "Check if exact minimum distance meets a clearance threshold. Accepts entity IDs or assembly component IDs; use assembly_id to scope component lookup.",
       inputSchema: {
         component_a: z.string().min(1),
         component_b: z.string().min(1),
@@ -310,12 +502,22 @@ export function registerAnalysisTools(
           args.assembly_id,
         );
         if (!left) {
-          return mcpJson({ success: false, error: `Component or entity not found: ${args.component_a}` });
+          return mcpJson({
+            success: false,
+            error: `Component or entity not found: ${args.component_a}`,
+          });
         }
         if (!right) {
-          return mcpJson({ success: false, error: `Component or entity not found: ${args.component_b}` });
+          return mcpJson({
+            success: false,
+            error: `Component or entity not found: ${args.component_b}`,
+          });
         }
-        const clearance = measureBoundingBoxDistance(left.bbox, right.bbox);
+        const clearance = await measureExactTargetDistanceAsync(
+          session,
+          left,
+          right,
+        );
         return mcpJson({
           success: true,
           data: {
@@ -334,20 +536,38 @@ export function registerAnalysisTools(
   server.registerTool(
     "set_material",
     {
-      description: "Attach material metadata to a solid.",
-      inputSchema: { solid_id: z.string().min(1), material_name: z.string().min(1) },
+      description:
+        "Attach material metadata to a solid. Clears previous material density when switching to an unknown material unless density_kg_m3 is supplied.",
+      inputSchema: {
+        solid_id: z.string().min(1),
+        material_name: z.string().min(1),
+        density_kg_m3: z.number().positive().optional(),
+      },
     },
     async (args) => {
       try {
         const entity = getEntity(session, args.solid_id);
+        const applied = applyMaterialProperties(
+          entity.properties,
+          args.material_name,
+          args.density_kg_m3,
+        );
         session.sceneGraph.replaceEntity({
           ...entity,
-          properties: {
-            ...(entity.properties ?? {}),
-            ...buildMaterialPropertiesPatch(args.material_name),
+          properties: applied.properties,
+        });
+        return mcpJson({
+          success: true,
+          entity_ids: [args.solid_id],
+          warnings: applied.warning ? [applied.warning] : undefined,
+          data: {
+            material: applied.properties.material,
+            materialId: applied.properties.materialId ?? null,
+            densityKgM3: applied.densityKgM3 ?? null,
+            known: applied.known,
+            ...(applied.warning ? { warning: applied.warning } : {}),
           },
         });
-        return mcpJson({ success: true, entity_ids: [args.solid_id] });
       } catch (err) {
         return toolError(err);
       }
@@ -357,18 +577,24 @@ export function registerAnalysisTools(
   server.registerTool(
     "get_mass_properties",
     {
-      description: "Return mass properties based on simplified volume and material density.",
+      description:
+        "Return SI mass properties (mass in kg, volume in mm³/m³, centroid in mm, centroidal inertia tensor in kg·m²).",
       inputSchema: { solid_id: z.string().min(1) },
     },
     async (args) => {
       try {
         const entity = getEntity(session, args.solid_id);
         if (!is3dEntity(entity)) {
-          return mcpJson({ success: false, error: "get_mass_properties requires a 3D solid" });
+          return mcpJson({
+            success: false,
+            error: "get_mass_properties requires a 3D solid",
+          });
         }
+        const data = getMassPropertiesData(entity);
         return mcpJson({
           success: true,
-          data: getMassPropertiesData(entity),
+          warnings: data.warning ? [data.warning] : undefined,
+          data,
         });
       } catch (err) {
         return toolError(err);

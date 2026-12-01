@@ -1,4 +1,5 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import { parseProjectFileJson } from "./codec.js";
 import type { CadProjectFileV1 } from "./format.js";
 
@@ -11,5 +12,9 @@ export async function writeProjectFile(
   path: string,
   file: CadProjectFileV1,
 ): Promise<void> {
+  const dir = dirname(path);
+  if (dir && dir !== ".") {
+    await mkdir(dir, { recursive: true });
+  }
   await writeFile(path, JSON.stringify(file, null, 2), "utf8");
 }

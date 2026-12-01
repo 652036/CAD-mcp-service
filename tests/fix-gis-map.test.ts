@@ -1,0 +1,1116 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import sharp from "sharp";
+import shpwrite from "shp-write";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { CadSession } from "../src/session/CadSession.js";
+import { buildEsriWktForCrs } from "../src/parsers/ShapefileParser.js";
+import { registerGisTools } from "../src/tools/gisTools.js";
+import { registerGisIoTools } from "../src/tools/gisIoTools.js";
+import { registerFieldSurveyTools } from "../src/tools/fieldSurveyTools.js";
+import { registerTerrainAnalysisTools } from "../src/tools/terrainAnalysisTools.js";
+import { registerRasterTools } from "../src/tools/rasterTools.js";
+import { registerMapDrawingTools } from "../src/tools/mapDrawingTools.js";
+
+type ToolHandler = (args: Record<string, unknown>) => Promise<{
+  content: Array<{ type: string; text: string }>;
+}>;
+
+function createToolHarness() {
+  const session = new CadSession();
+  const tools = new Map<string, ToolHandler>();
+  const mockServer = {
+    registerTool(
+      name: string,
+      _meta: unknown,
+      handler: ToolHandler,
+    ) {
+      tools.set(name, handler);
+    },
+  } as unknown as McpServer;
+
+  registerGisTools(mockServer, session);
+  registerGisIoTools(mockServer, session);
+  registerFieldSurveyTools(mockServer, session);
+  registerTerrainAnalysisTools(mockServer, session);
+  registerRasterTools(mockServer, session);
+  registerMapDrawingTools(mockServer, session);
+
+  async function call<T = Record<string, unknown>>(
+    name: string,
+    args: Record<string, unknown> = {},
+  ): Promise<{
+    success: boolean;
+    error?: string;
+    entity_ids?: string[];
+    data?: T;
+  }> {
+    const handler = tools.get(name);
+    assert.ok(handler, `Tool not registered: ${name}`);
+    const res = await handler(args);
+    return JSON.parse(res.content[0].text);
+  }
+
+  return { session, call };
+}
+
+/** Parse a STORE ZIP archive into a map of entry name -> Buffer. */
+function parseStoreZip(zipBytes: Uint8Array): Map<string, Buffer> {
+  const buf = Buffer.from(zipBytes);
+  const files = new Map<string, Buffer>();
+  let offset = 0;
+  while (offset + 30 <= buf.byteLength) {
+    const sig = buf.readUInt32LE(offset);
+    if (sig !== 0x04034b50) break;
+    const compSize = buf.readUInt32LE(offset + 18);
+    const nameLen = buf.readUInt16LE(offset + 26);
+    const extraLen = buf.readUInt16LE(offset + 28);
+    const name = buf.subarray(offset + 30, offset + 30 + nameLen).toString("utf8");
+    const dataStart = offset + 30 + nameLen + extraLen;
+    const dataEnd = dataStart + compSize;
+    files.set(name, buf.subarray(dataStart, dataEnd));
+    offset = dataEnd;
+  }
+  return files;
+}
+
+/** Build a minimal uncompressed 8x8 Float32 GeoTIFF with GDAL_NODATA tag (42113). */
+function buildFloat32DemGeoTiff(
+  width: number,
+  height: number,
+  values: number[],
+  noDataStr: string,
+): Buffer {
+  const pixelBytes = width * height * 4;
+  const noDataBuf = Buffer.from(`${noDataStr}\0`, "ascii");
+
+  // Tags (sorted ascending by tag ID):
+  // 256 ImageWidth (LONG)
+  // 257 ImageLength (LONG)
+  // 258 BitsPerSample (SHORT = 32)
+  // 259 Compression (SHORT = 1)
+  // 262 PhotometricInterpretation (SHORT = 1)
+  // 273 StripOffsets (LONG)
+  // 277 SamplesPerPixel (SHORT = 1)
+  // 278 RowsPerStrip (LONG = height)
+  // 279 StripByteCounts (LONG = pixelBytes)
+  // 339 SampleFormat (SHORT = 3 IEEE float)
+  // 42113 GDAL_NODATA (ASCII)
+  const tagCount = 11;
+  const ifdOffset = 8;
+  const ifdSize = 2 + tagCount * 12 + 4;
+  const noDataOffset = ifdOffset + ifdSize;
+  const dataOffset = noDataOffset + ((noDataBuf.length + 3) & ~3);
+  const totalSize = dataOffset + pixelBytes;
+
+  const buf = Buffer.alloc(totalSize, 0);
+  // Header: II 42 ifdOffset
+  buf.write("II", 0, "ascii");
+  buf.writeUInt16LE(42, 2);
+  buf.writeUInt32LE(ifdOffset, 4);
+
+  let pos = ifdOffset;
+  buf.writeUInt16LE(tagCount, pos);
+  pos += 2;
+
+  const writeTag = (tag: number, type: number, count: number, valueOrOffset: number) => {
+    buf.writeUInt16LE(tag, pos);
+    buf.writeUInt16LE(type, pos + 2);
+    buf.writeUInt32LE(count, pos + 4);
+    if (type === 3 && count === 1) {
+      buf.writeUInt16LE(valueOrOffset, pos + 8);
+    } else {
+      buf.writeUInt32LE(valueOrOffset, pos + 8);
+    }
+    pos += 12;
+  };
+
+  writeTag(256, 4, 1, width);
+  writeTag(257, 4, 1, height);
+  writeTag(258, 3, 1, 32);
+  writeTag(259, 3, 1, 1);
+  writeTag(262, 3, 1, 1);
+  writeTag(273, 4, 1, dataOffset);
+  writeTag(277, 3, 1, 1);
+  writeTag(278, 4, 1, height);
+  writeTag(279, 4, 1, pixelBytes);
+  writeTag(339, 3, 1, 3);
+  writeTag(42113, 2, noDataBuf.length, noDataOffset);
+  buf.writeUInt32LE(0, pos); // next IFD = 0
+
+  noDataBuf.copy(buf, noDataOffset);
+  for (let i = 0; i < values.length; i++) {
+    buf.writeFloatLE(values[i], dataOffset + i * 4);
+  }
+  return buf;
+}
+
+test("CRIT-15: CGCS2000 3-deg GK EPSG:4513-4533 have zone-prefixed easting and EPSG:4534-4554 have 500000 easting", async () => {
+  const { call } = createToolHarness();
+
+  // EPSG:4527 is Zone 39 (CM 117E) with zone prefix -> false easting 39,500,000
+  const r4527 = await call<{ point: { x: number; y: number } }>("reproject_point", {
+    from: "EPSG:4326",
+    to: "EPSG:4527",
+    point: { x: 117.0, y: 40.0 },
+  });
+  assert.equal(r4527.success, true);
+  assert.ok(Math.abs(r4527.data!.point.x - 39_500_000) < 0.01, `Expected ~39500000, got ${r4527.data!.point.x}`);
+  assert.ok(r4527.data!.point.y > 4_400_000 && r4527.data!.point.y < 4_500_000);
+
+  // EPSG:4513 is Zone 25 (CM 75E) -> 25,500,000
+  const r4513 = await call<{ point: { x: number; y: number } }>("reproject_point", {
+    from: "EPSG:4326",
+    to: "EPSG:4513",
+    point: { x: 75.0, y: 40.0 },
+  });
+  assert.equal(r4513.success, true);
+  assert.ok(Math.abs(r4513.data!.point.x - 25_500_000) < 0.01);
+
+  // EPSG:4548 is Zone 39 (CM 117E) WITHOUT zone prefix -> 500,000
+  const r4548 = await call<{ point: { x: number; y: number } }>("reproject_point", {
+    from: "EPSG:4326",
+    to: "EPSG:4548",
+    point: { x: 117.0, y: 40.0 },
+  });
+  assert.equal(r4548.success, true);
+  assert.ok(Math.abs(r4548.data!.point.x - 500_000) < 0.01);
+
+  // Verify EPSG:4534-4554 appear in list_known_crs
+  const known = await call<{ codes: string[] }>("list_known_crs");
+  assert.equal(known.success, true);
+  assert.ok(known.data!.codes.includes("EPSG:4534"));
+  assert.ok(known.data!.codes.includes("EPSG:4548"));
+  assert.ok(known.data!.codes.includes("EPSG:4554"));
+});
+
+test("HIGH-28 & MED-23: 3D reprojection preserves transformed Z (EPSG:4479) and rejects non-finite pole projection", async () => {
+  const { call } = createToolHarness();
+
+  const r4479 = await call<{ point: { x: number; y: number; z?: number } }>("reproject_point", {
+    from: "EPSG:4326",
+    to: "EPSG:4479",
+    point: { x: 116.4, y: 39.9, z: 100 },
+  });
+  assert.equal(r4479.success, true);
+  assert.ok(
+    typeof r4479.data!.point.z === "number" && Math.abs(r4479.data!.point.z - 4_069_800) < 500,
+    `Expected geocentric Z ~4069800, got ${r4479.data!.point.z}`,
+  );
+
+  const batch = await call<{ points: Array<{ x: number; y: number; z?: number }> }>("reproject_points", {
+    from: "EPSG:4326",
+    to: "EPSG:4479",
+    points: [{ x: 116.4, y: 39.9, z: 100 }],
+  });
+  assert.equal(batch.success, true);
+  assert.ok(Math.abs((batch.data!.points[0].z ?? 0) - 4_069_800) < 500);
+
+  // Pole in Web Mercator (y=90 -> Infinity/NaN) must fail instead of returning null coords
+  const pole = await call("reproject_point", {
+    from: "EPSG:4326",
+    to: "EPSG:3857",
+    point: { x: 0, y: 90 },
+  });
+  assert.equal(pole.success, false);
+});
+
+test("CRIT-16: grid volume and cut/fill volume accumulate cut and fill separately and guard 0-sample polygons", async () => {
+  const { session, call } = createToolHarness();
+
+  // Grid surface volume: [15, 15, 5, 5], cell_area=10, base=10 -> cut=100, fill=100, net=0
+  const gridIds = [15, 15, 5, 5].map((elev, idx) =>
+    session.sceneGraph.createPoint([idx * 10, 0], {
+      properties: { kind: "sampling_point", elevation: elev },
+    }),
+  );
+  const gridRes = await call<{
+    cutVolume: number;
+    fillVolume: number;
+    volume: number;
+    sampleCount: number;
+  }>("compute_grid_surface_volume", {
+    sample_point_ids: gridIds,
+    cell_area: 10,
+    base_elevation: 10,
+  });
+  assert.equal(gridRes.success, true);
+  assert.equal(gridRes.data!.cutVolume, 100);
+  assert.equal(gridRes.data!.fillVolume, 100);
+  assert.equal(gridRes.data!.volume, 0);
+
+  // Empty polygon (0 sample points) must NOT report fillVolume=10000
+  const emptyPolyId = session.sceneGraph.createPolygon([100, 100, 110, 100, 110, 110, 100, 110], {
+    properties: { closed: true },
+  });
+  const emptyRes = await call<{ cutVolume: number; fillVolume: number; sample_count: number }>(
+    "compute_cut_fill_volume",
+    {
+      boundary_id: emptyPolyId,
+      base_elevation: 100,
+    },
+  );
+  assert.equal(emptyRes.success, false);
+  assert.equal(emptyRes.data?.sample_count, 0);
+  assert.equal(emptyRes.data?.fillVolume, 0);
+  assert.equal(emptyRes.data?.cutVolume, 0);
+
+  // Mixed cut/fill inside 10x10 polygon: z=20 and z=0 vs base=10 -> cut=500, fill=500, net=0
+  const mixPolyId = session.sceneGraph.createPolygon([0, 0, 10, 0, 10, 10, 0, 10], {
+    properties: { closed: true },
+  });
+  const pHigh = session.sceneGraph.createPoint([2, 2], { properties: { elevation: 20 } });
+  const pLow = session.sceneGraph.createPoint([8, 8], { properties: { elevation: 0 } });
+  const mixRes = await call<{ cutVolume: number; fillVolume: number; volume: number }>(
+    "compute_cut_fill_volume",
+    {
+      boundary_id: mixPolyId,
+      sample_point_ids: [pHigh, pLow],
+      base_elevation: 10,
+    },
+  );
+  assert.equal(mixRes.success, true);
+  assert.equal(mixRes.data!.cutVolume, 500);
+  assert.equal(mixRes.data!.fillVolume, 500);
+  assert.equal(mixRes.data!.volume, 0);
+});
+
+test("HIGH-25 & MED-22: GeoJSON Multi* IDs, atomic conflict rollback, holes area, closed polyline, layer, skipped_ids", async () => {
+  const { session, call } = createToolHarness();
+
+  const multiGeoJson = JSON.stringify({
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        id: "mp_feat",
+        properties: { layer: "zones" },
+        geometry: {
+          type: "MultiPolygon",
+          coordinates: [
+            [[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]],
+            [[[20, 0], [30, 0], [30, 10], [20, 10], [20, 0]]],
+          ],
+        },
+      },
+      {
+        type: "Feature",
+        id: "mls_1",
+        properties: { layer: "lines" },
+        geometry: {
+          type: "MultiLineString",
+          coordinates: [
+            [[0, 0], [5, 5]],
+            [[10, 0], [15, 5], [20, 5]],
+          ],
+        },
+      },
+      {
+        type: "Feature",
+        properties: {},
+        geometry: {
+          type: "MultiPolygon",
+          coordinates: [[[[40, 0], [50, 0], [50, 10], [40, 10], [40, 0]]]],
+        },
+      },
+      {
+        type: "Feature",
+        properties: {},
+        geometry: {
+          type: "MultiPolygon",
+          coordinates: [[[[60, 0], [70, 0], [70, 10], [60, 10], [60, 0]]]],
+        },
+      },
+    ],
+  });
+
+  const imp = await call("import_geojson", { content: multiGeoJson });
+  assert.equal(imp.success, true);
+  assert.equal(imp.entity_ids?.length, 6);
+  assert.ok(imp.entity_ids?.includes("mp_feat:1"));
+  assert.ok(imp.entity_ids?.includes("mp_feat:2"));
+  assert.ok(imp.entity_ids?.includes("mls_1:1"));
+  assert.ok(imp.entity_ids?.includes("mls_1:2"));
+  assert.equal(session.sceneGraph.getEntity("mp_feat:1")?.layer, "zones");
+
+  // Atomic conflict check: second feature conflicts with existing "mp_feat:1" -> first must NOT remain
+  const countBefore = session.sceneGraph.listEntities().length;
+  const conflict = await call("import_geojson", {
+    content: JSON.stringify({
+      type: "FeatureCollection",
+      features: [
+        { type: "Feature", id: "should_not_leak", properties: {}, geometry: { type: "Point", coordinates: [1, 1] } },
+        { type: "Feature", id: "mp_feat:1", properties: {}, geometry: { type: "Point", coordinates: [2, 2] } },
+      ],
+    }),
+  });
+  assert.equal(conflict.success, false);
+  assert.equal(session.sceneGraph.listEntities().length, countBefore);
+  assert.equal(session.sceneGraph.getEntity("should_not_leak"), undefined);
+
+  // Polygon with hole: 100x100 outer minus 20x20 hole = 9600
+  const holeImp = await call("import_geojson", {
+    content: JSON.stringify({
+      type: "Feature",
+      id: "holed_poly",
+      properties: { layer: "study_area" },
+      geometry: {
+        type: "Polygon",
+        coordinates: [
+          [[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]],
+          [[40, 40], [60, 40], [60, 60], [40, 60], [40, 40]],
+        ],
+      },
+    }),
+  });
+  assert.equal(holeImp.success, true);
+  const areaRes = await call<{ total_area: number }>("measure_polygon_area_stats", {
+    entity_ids: ["holed_poly"],
+  });
+  assert.equal(areaRes.success, true);
+  assert.equal(areaRes.data!.total_area, 9600);
+
+  // Export GeoJSON: closed polyline, holed polygon, unsupported circle -> skipped_ids
+  session.sceneGraph.createLayer("closed_layer", {});
+  const closedPl = session.sceneGraph.createPolyline([0, 0, 10, 0, 10, 10, 0, 10], {
+    closed: true,
+    layer: "closed_layer",
+  });
+  const circleId = session.sceneGraph.createCircle([5, 5, 3], { layer: "0" });
+  const exp = await call<{ content: string; skipped_ids: string[] }>("export_geojson", {
+    entity_ids: ["holed_poly", closedPl, circleId],
+  });
+  assert.equal(exp.success, true);
+  assert.deepEqual(exp.entity_ids, ["holed_poly", closedPl]);
+  assert.deepEqual(exp.data!.skipped_ids, [circleId]);
+  const parsed = JSON.parse(exp.data!.content);
+  assert.equal(parsed.features.length, 2);
+  assert.equal(parsed.features[0].geometry.coordinates.length, 2); // outer + hole ring
+  assert.equal(parsed.features[1].properties.closed, true);
+  assert.equal(parsed.features[1].properties.layer, "closed_layer");
+  assert.equal(parsed.features[1].geometry.coordinates.length, 5); // closed vertex appended
+});
+
+test("HIGH-26 & MED-23: CSV empty cells, multiline quoted fields, and atomic duplicate ID rollback", async () => {
+  const { session, call } = createToolHarness();
+
+  const csv = [
+    "id,x,y,z,note",
+    "EMPTY-XY,,,,no coords",
+    "EMPTY-X,,50,10,missing x",
+    "EMPTY-Z,10,20,,missing z",
+    'ML1,30,40,12.5,"line1\nline2"',
+  ].join("\n");
+
+  const imp = await call<{ imported: number; skipped: number }>("import_csv_points", {
+    content: csv,
+    id_column: "id",
+    x_column: "x",
+    y_column: "y",
+    z_column: "z",
+  });
+  assert.equal(imp.success, true);
+  assert.equal(imp.data!.imported, 2);
+  assert.equal(imp.data!.skipped, 2);
+  assert.deepEqual(imp.entity_ids, ["EMPTY-Z", "ML1"]);
+
+  const emptyZ = session.sceneGraph.getEntity("EMPTY-Z");
+  assert.ok(emptyZ);
+  assert.equal(emptyZ.properties?.elevation, undefined);
+
+  const ml1 = session.sceneGraph.getEntity("ML1");
+  assert.ok(ml1);
+  assert.equal(ml1.properties?.elevation, 12.5);
+  assert.equal(ml1.properties?.note, "line1\nline2");
+
+  // Atomic rollback on duplicate ID inside CSV
+  const countBefore = session.sceneGraph.listEntities().length;
+  const dup = await call("import_csv_points", {
+    content: "id,x,y\nNEW_OK,1,2\nNEW_OK,3,4",
+    id_column: "id",
+  });
+  assert.equal(dup.success, false);
+  assert.equal(session.sceneGraph.listEntities().length, countBefore);
+  assert.equal(session.sceneGraph.getEntity("NEW_OK"), undefined);
+});
+
+test("HIGH-27 & LOW-09: Shapefile UTF-8 Chinese roundtrip, .cpg, real CRS .prj, lines filename, elevation & source='shapefile'", async () => {
+  const { session, call } = createToolHarness();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-fix-shp-"));
+
+  try {
+    await call("set_project_crs", { code: "EPSG:4527", name: "CGCS2000 Zone 39", units: "m" });
+    const ptId = session.sceneGraph.createPoint([39500100, 4429500], {
+      properties: { name: "北京点", elevation: 43.5 },
+    });
+    const lnId = session.sceneGraph.createPolyline([39500000, 4429000, 39500200, 4429200, 39500400, 4429400], {
+      properties: { name: "剖面1" },
+    });
+    const polyId = session.sceneGraph.createPolygon(
+      [39500000, 4429000, 39500500, 4429000, 39500500, 4429500, 39500000, 4429500],
+      { properties: { name: "研究区" } },
+    );
+
+    const zipPath = path.join(dir, "export.zip");
+    const exp = await call<{ zip_base64: string }>("export_shapefile", {
+      entity_ids: [ptId, lnId, polyId],
+      path: zipPath,
+    });
+    assert.equal(exp.success, true);
+
+    const entries = parseStoreZip(Buffer.from(exp.data!.zip_base64, "base64"));
+    // Verify polyline layer uses `lines.*` instead of `POLYLINE.*`
+    assert.ok(entries.has("cad-mcp-shapefile/points.shp"));
+    assert.ok(entries.has("cad-mcp-shapefile/lines.shp"));
+    assert.ok(entries.has("cad-mcp-shapefile/polygons.shp"));
+    assert.ok(entries.has("cad-mcp-shapefile/points.cpg"));
+    assert.equal(entries.get("cad-mcp-shapefile/points.cpg")!.toString("utf8").trim(), "UTF-8");
+
+    // Verify .prj matches EPSG:4527 (not hardcoded WGS84)
+    const prjText = entries.get("cad-mcp-shapefile/points.prj")!.toString("utf8");
+    assert.ok(prjText.includes("CGCS2000"), `Expected CGCS2000 in PRJ, got: ${prjText}`);
+    assert.ok(prjText.includes("39500000"), `Expected False_Easting 39500000 in PRJ, got: ${prjText}`);
+
+    // Extract to disk and re-import via import_shapefile
+    for (const [entryName, content] of entries) {
+      const outPath = path.join(dir, path.basename(entryName));
+      await writeFile(outPath, content);
+    }
+
+    const h2 = createToolHarness();
+    const impPts = await h2.call("import_shapefile", { shp_path: path.join(dir, "points.shp") });
+    const impLines = await h2.call("import_shapefile", { shp_path: path.join(dir, "lines.shp") });
+    const impPolys = await h2.call("import_shapefile", { shp_path: path.join(dir, "polygons.shp") });
+
+    assert.equal(impPts.success, true);
+    assert.equal(impLines.success, true);
+    assert.equal(impPolys.success, true);
+
+    const pt = h2.session.sceneGraph.getEntity(impPts.entity_ids![0])!;
+    const ln = h2.session.sceneGraph.getEntity(impLines.entity_ids![0])!;
+    const pl = h2.session.sceneGraph.getEntity(impPolys.entity_ids![0])!;
+
+    assert.equal(pt.properties?.name, "北京点");
+    assert.equal(pt.properties?.elevation, 43.5);
+    assert.equal(pt.properties?.source, "shapefile");
+    assert.equal(ln.properties?.name, "剖面1");
+    assert.equal(ln.properties?.source, "shapefile");
+    assert.equal(pl.properties?.name, "研究区");
+    assert.equal(pl.properties?.source, "shapefile");
+
+    // Also verify external legacy DBF with truncated `elevatio` field maps back to `elevation`
+    const legacyShape = await new Promise<{ shp: DataView; shx: DataView; dbf: DataView }>((resolve, reject) => {
+      shpwrite.write([{ elevation: 88.5, label: "legacy" }], "POINT", [[10, 20]], (err: unknown, res: { shp: DataView; shx: DataView; dbf: DataView }) => {
+        if (err) reject(err);
+        else resolve(res);
+      });
+    });
+    const legacyShp = path.join(dir, "legacy.shp");
+    const legacyDbf = path.join(dir, "legacy.dbf");
+    await writeFile(legacyShp, Buffer.from(legacyShape.shp.buffer));
+    await writeFile(path.join(dir, "legacy.shx"), Buffer.from(legacyShape.shx.buffer));
+    await writeFile(legacyDbf, Buffer.from(legacyShape.dbf.buffer));
+
+    const legacyImp = await h2.call("import_shapefile", { shp_path: legacyShp, dbf_path: legacyDbf });
+    assert.equal(legacyImp.success, true);
+    const legacyPt = h2.session.sceneGraph.getEntity(legacyImp.entity_ids![0])!;
+    assert.equal(legacyPt.properties?.elevation, 88.5);
+    assert.equal(legacyPt.properties?.source, "shapefile");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("HIGH-29, MED-22, LOW-08 & LOW-09: section crossing baseline, unit:'m' volume, rect/circle boundaries, closed polygon perimeter, bowtie area+warning, kind protection, well validation", async () => {
+  const { session, call } = createToolHarness();
+
+  // 1. Section area crossing baseline: 20 -> 10 -> 0 over [0, 5, 10], baseline=10
+  const profId = session.sceneGraph.createPolyline([0, 0, 10, 0]);
+  const s1 = session.sceneGraph.createPoint([0, 0], { properties: { elevation: 20 } });
+  const s2 = session.sceneGraph.createPoint([5, 0], { properties: { elevation: 10 } });
+  const s3 = session.sceneGraph.createPoint([10, 0], { properties: { elevation: 0 } });
+  const secRes = await call<{
+    area: number;
+    totalArea: number;
+    cutArea: number;
+    fillArea: number;
+    signedArea: number;
+  }>("compute_section_area", {
+    profile_line_id: profId,
+    sample_point_ids: [s1, s2, s3],
+    baseline_elevation: 10,
+  });
+  assert.equal(secRes.success, true);
+  assert.equal(secRes.data!.totalArea, 50);
+  assert.equal(secRes.data!.area, 50);
+  assert.equal(secRes.data!.cutArea, 25);
+  assert.equal(secRes.data!.fillArea, 25);
+  assert.equal(secRes.data!.signedArea, 0);
+
+  // Direct crossing without midpoint sample: (0, z=20) -> (10, z=0), baseline=10
+  const directSec = await call<{ totalArea: number; cutArea: number; fillArea: number }>(
+    "compute_section_area",
+    {
+      profile_line_id: profId,
+      sample_point_ids: [s1, s3],
+      baseline_elevation: 10,
+    },
+  );
+  assert.equal(directSec.success, true);
+  assert.equal(directSec.data!.cutArea, 25);
+  assert.equal(directSec.data!.fillArea, 25);
+  assert.equal(directSec.data!.totalArea, 50);
+
+  // 2. unit:"m" consistency: 10m x 10m boundary + elevation 15 vs base 10 -> area=100 m^2, cutVolume=500 m^3
+  const mPoly = await call("create_boundary_polygon", {
+    points: [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 10, y: 10 },
+      { x: 0, y: 10 },
+    ],
+    unit: "m",
+    name: "StudyM",
+  });
+  const mPt = await call("create_sampling_point", {
+    x: 5,
+    y: 5,
+    elevation: 15,
+    unit: "m",
+    attributes: { kind: "hacked_kind", ph: 7.2 },
+  });
+  assert.equal(mPoly.success, true);
+  assert.equal(mPt.success, true);
+
+  // Verify `kind` protection (LOW-08)
+  const spList = await call("list_entities_by_domain_kind", { kind: "sampling_point" });
+  assert.ok(spList.entity_ids?.includes(mPt.entity_ids![0]));
+
+  const mVol = await call<{
+    area: number;
+    cutVolume: number;
+    fillVolume: number;
+    unit: string;
+    volume_unit: string;
+  }>("compute_cut_fill_volume", {
+    boundary_id: mPoly.entity_ids![0],
+    sample_point_ids: [mPt.entity_ids![0]],
+    base_elevation: 10,
+  });
+  assert.equal(mVol.success, true);
+  assert.equal(mVol.data!.area, 100);
+  assert.equal(mVol.data!.cutVolume, 500);
+  assert.equal(mVol.data!.fillVolume, 0);
+  assert.equal(mVol.data!.unit, "m");
+  assert.equal(mVol.data!.volume_unit, "m^3");
+
+  // 3. rectangle and circle boundaries in compute_cut_fill_volume (MED-22)
+  const rectId = session.sceneGraph.createRectangle([200, 200, 10, 20]);
+  const rPt = session.sceneGraph.createPoint([205, 210], { properties: { elevation: 14 } });
+  const rectVol = await call<{ area: number; cutVolume: number }>("compute_cut_fill_volume", {
+    boundary_id: rectId,
+    sample_point_ids: [rPt],
+    base_elevation: 10,
+  });
+  assert.equal(rectVol.success, true);
+  assert.equal(rectVol.data!.area, 200);
+  assert.equal(rectVol.data!.cutVolume, 800);
+
+  const circId = session.sceneGraph.createCircle([300, 300, 10]);
+  const cPt = session.sceneGraph.createPoint([303, 304], { properties: { elevation: 12 } });
+  const circVol = await call<{ area: number; cutVolume: number }>("compute_cut_fill_volume", {
+    boundary_id: circId,
+    sample_point_ids: [cPt],
+    base_elevation: 10,
+  });
+  assert.equal(circVol.success, true);
+  assert.ok(Math.abs(circVol.data!.area - Math.PI * 100) < 1e-6);
+  assert.ok(Math.abs(circVol.data!.cutVolume - Math.PI * 200) < 1e-6);
+
+  // 4. measure_profile_length on polygon includes closing edge
+  const sqPoly = session.sceneGraph.createPolygon([0, 0, 10, 0, 10, 10, 0, 10]);
+  const perim = await call<{ length: number }>("measure_profile_length", {
+    profile_line_id: sqPoly,
+  });
+  assert.equal(perim.success, true);
+  assert.equal(perim.data!.length, 40);
+
+  // 5. Self-intersecting bowtie polygon area = 50 + warning
+  const bowtie = session.sceneGraph.createPolygon([0, 0, 10, 10, 10, 0, 0, 10]);
+  const bowtieRes = await call<{ total_area: number; warnings: string[] }>(
+    "measure_polygon_area_stats",
+    { entity_ids: [bowtie] },
+  );
+  assert.equal(bowtieRes.success, true);
+  assert.ok(Math.abs(bowtieRes.data!.total_area - 50) < 1e-6);
+  assert.ok(bowtieRes.data!.warnings.length >= 1);
+
+  // 6. create_monitoring_well depth & screen validation (LOW-08)
+  const negDepth = await call("create_monitoring_well", { x: 0, y: 0, depth: -5 });
+  assert.equal(negDepth.success, false);
+
+  const invertedScreen = await call("create_monitoring_well", {
+    x: 0,
+    y: 0,
+    depth: 50,
+    screen_from: 30,
+    screen_to: 10,
+  });
+  assert.equal(invertedScreen.success, false);
+
+  const screenExceedsDepth = await call("create_monitoring_well", {
+    x: 0,
+    y: 0,
+    depth: 20,
+    screen_from: 10,
+    screen_to: 25,
+  });
+  assert.equal(screenExceedsDepth.success, false);
+
+  const validWell = await call("create_monitoring_well", {
+    x: 0,
+    y: 0,
+    depth: 50,
+    screen_from: 10,
+    screen_to: 30,
+    attributes: { kind: "hacked" },
+  });
+  assert.equal(validWell.success, true);
+  assert.equal(session.sceneGraph.getEntity(validWell.entity_ids![0])?.properties?.kind, "monitoring_well");
+});
+
+test("HIGH-30 (Raster): render_raster_layer_png excludes GDAL_NODATA from stretch and renders NoData as transparent", async () => {
+  const { call } = createToolHarness();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-dem-"));
+  try {
+    const values: number[] = [];
+    // 8 NoData pixels (-9999) + 56 valid elevation pixels spanning 100..200
+    for (let i = 0; i < 64; i++) {
+      if (i < 8) {
+        values.push(-9999);
+      } else {
+        values.push(100 + ((i - 8) / 55) * 100);
+      }
+    }
+    const tiffPath = path.join(dir, "dem_nodata.tif");
+    await writeFile(tiffPath, buildFloat32DemGeoTiff(8, 8, values, "-9999"));
+
+    const res = await call<{
+      png_base64: string;
+      no_data: number | null;
+      nodata_pixel_count: number;
+    }>("render_raster_layer_png", { path: tiffPath });
+    assert.equal(res.success, true);
+    assert.equal(res.data!.no_data, -9999);
+    assert.equal(res.data!.nodata_pixel_count, 8);
+
+    const pngBuf = Buffer.from(res.data!.png_base64, "base64");
+    const decoded = await sharp(pngBuf)
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    let transparentCount = 0;
+    let minValid = 255;
+    let maxValid = 0;
+    for (let i = 0; i < decoded.info.width * decoded.info.height; i++) {
+      const r = decoded.data[i * 4];
+      const a = decoded.data[i * 4 + 3];
+      if (a === 0) {
+        transparentCount++;
+      } else {
+        assert.equal(a, 255);
+        if (r < minValid) minValid = r;
+        if (r > maxValid) maxValid = r;
+      }
+    }
+    assert.equal(transparentCount, 8);
+    assert.equal(minValid, 0, `Expected full stretch min=0, got ${minValid}`);
+    assert.equal(maxValid, 255, `Expected full stretch max=255, got ${maxValid}`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("HIGH-30, CRIT-12, CRIT-14, CRIT-17, MED-23, MED-24: map drawing layouts, templates, atomic annotations, coordinate grid, Chinese SVG & PDF batch export", async () => {
+  const { session, call } = createToolHarness();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-map-"));
+
+  try {
+    await call("set_map_extent", { minX: 1000, minY: 500, maxX: 1100, maxY: 600 });
+    session.sceneGraph.createLayer("study", {});
+    session.sceneGraph.createLayer("remote", {});
+    session.sceneGraph.createPolygon([1010, 510, 1090, 510, 1090, 590, 1010, 590], {
+      layer: "study",
+    });
+    // Out-of-extent entity in a different area
+    session.sceneGraph.createPolygon([2000, 2000, 2100, 2000, 2100, 2100, 2000, 2100], {
+      layer: "remote",
+    });
+
+    // create_map_layout returns latest drawing with views populated (M8)
+    const layout1 = await call<{ drawing: { id: string; views: unknown[]; sheetSize: string } }>(
+      "create_map_layout",
+      { name: "研究区分布图", sheet_size: "A3" },
+    );
+    assert.equal(layout1.success, true);
+    assert.equal(layout1.data!.drawing.views.length, 1);
+    const d1 = layout1.data!.drawing.id;
+
+    // apply_thesis_template: rejects path traversal (CRIT-17)
+    const traversal = await call("apply_thesis_template", {
+      drawing_id: d1,
+      template_name: "../../package.json",
+    });
+    assert.equal(traversal.success, false);
+
+    // apply_thesis_template: auto-appends .json and syncs sheetSize (M5)
+    const applied = await call<{ drawing: { sheetSize: string; template: string } }>(
+      "apply_thesis_template",
+      {
+        drawing_id: d1,
+        template_name: "thesis-a4-figure",
+        title: "图1 研究区",
+      },
+    );
+    assert.equal(applied.success, true);
+    assert.equal(applied.data!.drawing.sheetSize, "A4");
+    assert.equal(applied.data!.drawing.template, "thesis-a4-figure.json");
+
+    // Atomic pre-validation for nonexistent drawing_id leaves zero orphan entities (M3)
+    const countBeforeInvalid = session.sceneGraph.listEntities().length;
+    const badArrow = await call("add_north_arrow", {
+      drawing_id: "nonexistent-drawing",
+      position: { x: 1080, y: 580 },
+    });
+    assert.equal(badArrow.success, false);
+    assert.equal(session.sceneGraph.listEntities().length, countBeforeInvalid);
+
+    // Add valid annotations to d1
+    const arrow = await call("add_north_arrow", { drawing_id: d1, position: { x: 1085, y: 580 }, size: 8 });
+    const bar = await call("add_scale_bar", {
+      drawing_id: d1,
+      position: { x: 1010, y: 505 },
+      segment_length: 10,
+      segments: 4,
+      label: "40 km",
+    });
+    const legend = await call("add_legend", {
+      drawing_id: d1,
+      position: { x: 1070, y: 530 },
+      title: "图例",
+      items: ["采样点", "研究区"],
+    });
+    assert.equal(arrow.success, true);
+    assert.equal(bar.success, true);
+    assert.equal(legend.success, true);
+
+    // Reversed extent in add_coordinate_grid is normalized and generates lines + tick labels (M9)
+    const grid = await call<{ count: number; line_count: number; label_count: number }>(
+      "add_coordinate_grid",
+      {
+        drawing_id: d1,
+        extent: { minX: 1100, minY: 600, maxX: 1000, maxY: 500 },
+        spacing: 50,
+      },
+    );
+    assert.equal(grid.success, true);
+    assert.equal(grid.data!.line_count, 6); // 3 x-lines + 3 y-lines
+    assert.equal(grid.data!.label_count, 6);
+
+    // Excessive grid line count is rejected cleanly without orphans
+    const beforeHugeGrid = session.sceneGraph.listEntities().length;
+    const hugeGrid = await call("add_coordinate_grid", {
+      drawing_id: d1,
+      extent: { minX: 0, minY: 0, maxX: 100000, maxY: 100000 },
+      spacing: 1,
+    });
+    assert.equal(hugeGrid.success, false);
+    assert.equal(session.sceneGraph.listEntities().length, beforeHugeGrid);
+
+    // Create two more drawings with Chinese name & XML special chars
+    await call("set_map_extent", { minX: 1950, minY: 1950, maxX: 2150, maxY: 2150 });
+    const layout2 = await call<{ drawing: { id: string } }>("create_map_layout", {
+      name: "剖面示意图",
+      sheet_size: "A3",
+    });
+    const d2 = layout2.data!.drawing.id;
+    await call("add_legend", {
+      drawing_id: d2,
+      position: { x: 2050, y: 2050 },
+      title: "Drawing2Only",
+      items: ["OnlyInD2"],
+    });
+
+    const layout3 = await call<{ drawing: { id: string } }>("create_map_layout", {
+      name: "Map A & B <Test>",
+      sheet_size: "A3",
+    });
+    const d3 = layout3.data!.drawing.id;
+
+    // Batch SVG export: 3 distinct non-colliding files, XML-escaped summary inside viewBox, per-drawing filtering
+    const svgOut = await call<{ files: string[]; count: number }>("batch_generate_svg", {
+      drawing_ids: [d1, d2, d3],
+      output_dir: dir,
+    });
+    assert.equal(svgOut.success, true);
+    assert.equal(svgOut.data!.count, 3);
+    assert.equal(new Set(svgOut.data!.files).size, 3);
+    assert.ok(path.basename(svgOut.data!.files[0]).includes("研究区分布图"));
+    assert.ok(path.basename(svgOut.data!.files[1]).includes("剖面示意图"));
+
+    const svg1 = await readFile(svgOut.data!.files[0], "utf8");
+    const svg3 = await readFile(svgOut.data!.files[2], "utf8");
+    // Per-drawing filter: d1 must NOT include d2's legend text
+    assert.ok(!svg1.includes("Drawing2Only"), "Drawing 1 SVG should not contain Drawing 2's annotations");
+    // Summary positioned inside viewBox (not hardcoded x="4" y="12")
+    const vb = /viewBox="([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)"/.exec(svg1);
+    assert.ok(vb, "SVG must have viewBox");
+    const ox = Number(vb[1]);
+    const oy = Number(vb[2]);
+    const summaryText = /<text x="([+-]?[\d.eE+-]+)" y="([+-]?[\d.eE+-]+)"[^>]*>Drawing:/.exec(svg1);
+    assert.ok(summaryText, "SVG must include summary text");
+    assert.ok(Number(summaryText[1]) >= ox, "Summary x must be inside viewBox");
+    assert.ok(Number(summaryText[2]) >= oy, "Summary y must be inside viewBox");
+    // XML escaping for & and <
+    assert.ok(svg3.includes("Map A &amp; B &lt;Test&gt;"));
+
+    // Batch PDF export: 3 distinct non-colliding valid PDFs with accurate xref/startxref
+    const pdfOut = await call<{ files: string[]; count: number }>("batch_generate_pdf", {
+      drawing_ids: [d1, d2, d3],
+      output_dir: dir,
+    });
+    assert.equal(pdfOut.success, true);
+    assert.equal(pdfOut.data!.count, 3);
+    assert.equal(new Set(pdfOut.data!.files).size, 3);
+
+    for (const pdfFile of pdfOut.data!.files) {
+      const pdfBuf = await readFile(pdfFile);
+      const pdfLatin1 = pdfBuf.toString("latin1");
+      assert.ok(pdfLatin1.startsWith("%PDF-1.4"), "PDF must start with %PDF-1.4");
+      assert.ok(pdfLatin1.includes("/Im1 Do"), "PDF must embed rendered graphic XObject");
+      const startxrefMatch = /startxref\s+(\d+)\s+%%EOF/.exec(pdfLatin1);
+      assert.ok(startxrefMatch, "PDF must contain startxref");
+      const declaredXrefOffset = Number(startxrefMatch[1]);
+      assert.equal(
+        pdfBuf.subarray(declaredXrefOffset, declaredXrefOffset + 4).toString("ascii"),
+        "xref",
+        "startxref offset must point exactly to xref keyword",
+      );
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-2: export_shapefile applies project georeference local_to_world transform matching transform_coords", async () => {
+  const { session, call } = createToolHarness();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-p1-2-shp-"));
+
+  try {
+    await call("set_project_crs", {
+      code: "EPSG:3857",
+      origin: { x: 10000, y: 20000 },
+    });
+    await call("set_drawing_scale", { scale: 0.001 });
+
+    // Confirm transform_coords baseline: (1000, 2000) -> (10001, 20002)
+    const tx = await call<{ point: { x: number; y: number } }>("transform_coords", {
+      point: { x: 1000, y: 2000 },
+      direction: "local_to_world",
+    });
+    assert.equal(tx.success, true);
+    assert.equal(tx.data!.point.x, 10001);
+    assert.equal(tx.data!.point.y, 20002);
+
+    const ptId = session.sceneGraph.createPoint([1000, 2000], {
+      properties: { name: "local_pt" },
+    });
+    const lnId = session.sceneGraph.createLine([0, 0, 1000, 2000], {
+      properties: { name: "local_line" },
+    });
+    const polyId = session.sceneGraph.createPolygon(
+      [0, 0, 1000, 0, 1000, 2000, 0, 2000],
+      {
+        properties: {
+          name: "local_poly",
+          holes: [[200, 200, 800, 200, 800, 800, 200, 800]],
+        },
+      },
+    );
+    const rectId = session.sceneGraph.createRectangle([1000, 2000, 500, 1000], {
+      properties: { name: "local_rect" },
+    });
+
+    const exp = await call<{ zip_base64: string }>("export_shapefile", {
+      entity_ids: [ptId, lnId, polyId, rectId],
+    });
+    assert.equal(exp.success, true);
+
+    // Original local entities in SceneGraph must remain untouched
+    assert.deepEqual(session.sceneGraph.getEntity(ptId)?.coords, [1000, 2000]);
+    assert.deepEqual(session.sceneGraph.getEntity(rectId)?.coords, [1000, 2000, 500, 1000]);
+
+    const entries = parseStoreZip(Buffer.from(exp.data!.zip_base64, "base64"));
+    const prjText = entries.get("cad-mcp-shapefile/points.prj")!.toString("utf8");
+    assert.ok(prjText.includes("Mercator_Auxiliary_Sphere"), `Expected EPSG:3857 PRJ, got: ${prjText}`);
+
+    for (const [entryName, content] of entries) {
+      await writeFile(path.join(dir, path.basename(entryName)), content);
+    }
+
+    const h2 = createToolHarness();
+    const impPts = await h2.call("import_shapefile", { shp_path: path.join(dir, "points.shp") });
+    const impLines = await h2.call("import_shapefile", { shp_path: path.join(dir, "lines.shp") });
+    const impPolys = await h2.call("import_shapefile", { shp_path: path.join(dir, "polygons.shp") });
+    assert.equal(impPts.success, true);
+    assert.equal(impLines.success, true);
+    assert.equal(impPolys.success, true);
+
+    const exportedPt = h2.session.sceneGraph.getEntity(impPts.entity_ids![0])!;
+    assert.ok(Math.abs(exportedPt.coords[0] - 10001) < 1e-9, `Expected x=10001, got ${exportedPt.coords[0]}`);
+    assert.ok(Math.abs(exportedPt.coords[1] - 20002) < 1e-9, `Expected y=20002, got ${exportedPt.coords[1]}`);
+
+    const exportedLine = h2.session.sceneGraph.getEntity(impLines.entity_ids![0])!;
+    assert.deepEqual(
+      exportedLine.coords.map((v) => Number(v.toFixed(6))),
+      [10000, 20000, 10001, 20002],
+    );
+
+    const exportedPolys = impPolys.entity_ids!.map((id) => h2.session.sceneGraph.getEntity(id)!);
+    const polyOut = exportedPolys.find((e) => e.properties?.name === "local_poly")!;
+    const rectOut = exportedPolys.find((e) => e.properties?.name === "local_rect")!;
+    assert.ok(polyOut, "Expected exported polygon");
+    assert.ok(rectOut, "Expected exported rectangle polygon");
+
+    // Polygon outer ring bbox: [10000..10001, 20000..20002], hole bbox: [10000.2..10000.8, 20000.2..20000.8]
+    const xs = polyOut.coords.filter((_, i) => i % 2 === 0);
+    const ys = polyOut.coords.filter((_, i) => i % 2 === 1);
+    assert.ok(Math.abs(Math.min(...xs) - 10000) < 1e-9);
+    assert.ok(Math.abs(Math.max(...xs) - 10001) < 1e-9);
+    assert.ok(Math.abs(Math.min(...ys) - 20000) < 1e-9);
+    assert.ok(Math.abs(Math.max(...ys) - 20002) < 1e-9);
+    const holes = polyOut.properties?.holes as number[][];
+    assert.equal(holes.length, 1);
+    const hxs = holes[0].filter((_, i) => i % 2 === 0);
+    const hys = holes[0].filter((_, i) => i % 2 === 1);
+    assert.ok(Math.abs(Math.min(...hxs) - 10000.2) < 1e-9);
+    assert.ok(Math.abs(Math.max(...hxs) - 10000.8) < 1e-9);
+    assert.ok(Math.abs(Math.min(...hys) - 20000.2) < 1e-9);
+    assert.ok(Math.abs(Math.max(...hys) - 20000.8) < 1e-9);
+
+    // Rectangle [1000, 2000, 500, 1000] * 0.001 + (10000, 20000) -> [10001..10001.5, 20002..20003]
+    const rxs = rectOut.coords.filter((_, i) => i % 2 === 0);
+    const rys = rectOut.coords.filter((_, i) => i % 2 === 1);
+    assert.ok(Math.abs(Math.min(...rxs) - 10001) < 1e-9);
+    assert.ok(Math.abs(Math.max(...rxs) - 10001.5) < 1e-9);
+    assert.ok(Math.abs(Math.min(...rys) - 20002) < 1e-9);
+    assert.ok(Math.abs(Math.max(...rys) - 20003) < 1e-9);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("P2-7: buildEsriWktForCrs and export_shapefile preserve accurate datums and reject unrepresentable CRSes", async () => {
+  const { session, call } = createToolHarness();
+  const ptId = session.sceneGraph.createPoint([-75.0, 40.0], { properties: { name: "pt" } });
+
+  // 1. EPSG:4269 (NAD83) must emit NAD83 / GRS_1980, NEVER CGCS2000 or WGS_1984
+  await call("set_project_crs", { code: "EPSG:4269" });
+  const exp4269 = await call<{ zip_base64: string }>("export_shapefile", { entity_ids: [ptId] });
+  assert.equal(exp4269.success, true);
+  const prj4269 = parseStoreZip(Buffer.from(exp4269.data!.zip_base64, "base64"))
+    .get("cad-mcp-shapefile/points.prj")!
+    .toString("utf8");
+  assert.ok(prj4269.includes("NAD83"), `Expected NAD83 in EPSG:4269 PRJ, got: ${prj4269}`);
+  assert.ok(prj4269.includes("GRS_1980"), `Expected GRS_1980 in EPSG:4269 PRJ, got: ${prj4269}`);
+  assert.ok(!prj4269.includes("CGCS2000"), `EPSG:4269 PRJ must not mention CGCS2000: ${prj4269}`);
+  assert.ok(!prj4269.includes("WGS_1984"), `EPSG:4269 PRJ must not mention WGS_1984: ${prj4269}`);
+
+  // 2. Standard NAD27 (EPSG:4267) and ETRS89 (EPSG:4258)
+  const wkt4267 = buildEsriWktForCrs({ code: "EPSG:4267" });
+  assert.ok(wkt4267.includes("NAD27") && wkt4267.includes("Clarke_1866"));
+  assert.ok(!wkt4267.includes("CGCS2000") && !wkt4267.includes("WGS_1984"));
+
+  const wkt4258 = buildEsriWktForCrs({ code: "EPSG:4258" });
+  assert.ok(wkt4258.includes("ETRS89") && wkt4258.includes("GRS_1980"));
+  assert.ok(!wkt4258.includes("CGCS2000") && !wkt4258.includes("WGS_1984"));
+
+  // 3. Registered custom tmerc on Krasovsky 1940 ellipsoid must NOT hardcode WGS84 datum
+  await call("register_crs_definition", {
+    code: "CUSTOM:KRASS_TMERC",
+    definition: "+proj=tmerc +lat_0=0 +lon_0=117 +k=1 +x_0=500000 +y_0=0 +ellps=krass +units=m +no_defs",
+  });
+  const wktKrass = buildEsriWktForCrs({ code: "CUSTOM:KRASS_TMERC", name: "Krass_TM_117E" });
+  assert.ok(wktKrass.includes("Krasovsky_1940"), `Expected Krasovsky_1940, got: ${wktKrass}`);
+  assert.ok(wktKrass.includes("6378245") && wktKrass.includes("298.3"));
+  assert.ok(!wktKrass.includes("WGS_1984"), `Custom Krasovsky tmerc must not use WGS_1984: ${wktKrass}`);
+  assert.ok(!wktKrass.includes("CGCS2000"), `Custom Krasovsky tmerc must not use CGCS2000: ${wktKrass}`);
+
+  // 4. Registered custom UTM on NAD83 datum must NOT hardcode WGS84 datum
+  await call("register_crs_definition", {
+    code: "CUSTOM:NAD83_UTM18N",
+    definition: "+proj=utm +zone=18 +datum=NAD83 +units=m +no_defs",
+  });
+  const wktUtmNad83 = buildEsriWktForCrs({ code: "CUSTOM:NAD83_UTM18N" });
+  assert.ok(wktUtmNad83.includes("NAD83") && wktUtmNad83.includes("GRS_1980"));
+  assert.ok(wktUtmNad83.includes('PARAMETER["Central_Meridian",-75]'));
+  assert.ok(!wktUtmNad83.includes("WGS_1984"), `NAD83 UTM must not use WGS_1984: ${wktUtmNad83}`);
+
+  // 5. Registered custom a/rf geographic CRS must NOT get mislabeled as WGS84 or CGCS2000
+  await call("register_crs_definition", {
+    code: "CUSTOM:XIAN80_GEOG",
+    definition: "+proj=longlat +a=6378140 +rf=298.257 +no_defs",
+  });
+  const wktXian = buildEsriWktForCrs({ code: "CUSTOM:XIAN80_GEOG" });
+  assert.ok(wktXian.includes("6378140") && wktXian.includes("298.257"));
+  assert.ok(!wktXian.includes("WGS_1984") && !wktXian.includes("CGCS2000"), `Unexpected datum label: ${wktXian}`);
+
+  // 6. Registered CRS lacking explicit datum/ellipsoid must throw (even after proj4 touches it)
+  await call("register_crs_definition", {
+    code: "CUSTOM:BARE_NO_DATUM",
+    definition: "+proj=tmerc +lon_0=117 +x_0=500000 +y_0=0 +no_defs",
+  });
+  await call("reproject_point", {
+    from: "EPSG:4326",
+    to: "CUSTOM:BARE_NO_DATUM",
+    point: { x: 117, y: 40 },
+  });
+  assert.throws(
+    () => buildEsriWktForCrs({ code: "CUSTOM:BARE_NO_DATUM" }),
+    /set_project_crs|crs\.wkt/i,
+  );
+
+  // 7. Unregistered CRS must fail explicitly instead of silently writing WGS84
+  await call("set_project_crs", { code: "EPSG:999999" });
+  const expUnknown = await call("export_shapefile", { entity_ids: [ptId] });
+  assert.equal(expUnknown.success, false);
+  assert.match(expUnknown.error ?? "", /EPSG:999999/);
+  assert.match(expUnknown.error ?? "", /crs\.wkt|set_project_crs/i);
+
+  // 8. Unsupported projection (geocentric EPSG:4479) must throw rather than silently writing WGS84
+  assert.throws(
+    () => buildEsriWktForCrs({ code: "EPSG:4479" }),
+    /crs\.wkt|set_project_crs/i,
+  );
+
+  // 9. Explicit crs.wkt always works even for custom/unregistered CRS codes
+  const customWkt =
+    'GEOGCS["Custom_Local",DATUM["D_Custom",SPHEROID["Custom",6378140.0,298.257]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]';
+  await call("set_project_crs", { code: "EPSG:999999", wkt: customWkt });
+  const expCustomWkt = await call<{ zip_base64: string }>("export_shapefile", { entity_ids: [ptId] });
+  assert.equal(expCustomWkt.success, true);
+  const prjCustom = parseStoreZip(Buffer.from(expCustomWkt.data!.zip_base64, "base64"))
+    .get("cad-mcp-shapefile/points.prj")!
+    .toString("utf8");
+  assert.equal(prjCustom, customWkt);
+
+  // 10. Undefined CRS maintains backward-compatible WGS84 default
+  assert.ok(buildEsriWktForCrs(undefined).includes("GCS_WGS_1984"));
+});
+

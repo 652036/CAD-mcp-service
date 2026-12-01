@@ -48,6 +48,25 @@ export function registerResources(server: McpServer, session: CadSession): void 
   );
 
   server.registerResource(
+    "cad-templates-a3-landscape",
+    "cad://templates/a3-landscape",
+    {
+      title: "A3 landscape template",
+      description: "A3 landscape engineering drawing layout template (JSON)",
+      mimeType: "application/json",
+    },
+    async (uri) => ({
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: "application/json",
+          text: jsonResourceBody(await readDrawingTemplate("a3-landscape.json")),
+        },
+      ],
+    }),
+  );
+
+  server.registerResource(
     "cad-templates-thesis-a3-map",
     "cad://templates/thesis-a3-map",
     {
@@ -144,7 +163,7 @@ export function registerResources(server: McpServer, session: CadSession): void 
           uri: uri.href,
           mimeType: "application/json",
           text: jsonResourceBody({
-            extent: sceneGraph.getGeoReference().extent,
+            extent: sceneGraph.getGeoReference().extent ?? null,
           }),
         },
       ],
@@ -164,7 +183,7 @@ export function registerResources(server: McpServer, session: CadSession): void 
         {
           uri: uri.href,
           mimeType: "application/json",
-          text: jsonResourceBody(visibleEntities(session)),
+          text: jsonResourceBody(sceneGraph.listEntities()),
         },
       ],
     }),
@@ -243,15 +262,35 @@ export function registerResources(server: McpServer, session: CadSession): void 
       description: "Current SVG preview for the active scene",
       mimeType: "image/svg+xml",
     },
-    async (uri) => ({
-      contents: [
-        {
-          uri: uri.href,
-          mimeType: "image/svg+xml",
-          text: session.renderer.renderSvg(visibleEntities(session)),
-        },
-      ],
-    }),
+    async (uri) => {
+      const layerColors = new Map<string, string>();
+      for (const layer of sceneGraph.listLayers()) {
+        if (typeof layer.color === "string" && layer.color.trim().length > 0) {
+          layerColors.set(layer.name, layer.color);
+        }
+      }
+      const visualStyleParam = session.parametricEngine.getParameter("visual_style");
+      const viewStandardParam = session.parametricEngine.getParameter("view_standard");
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "image/svg+xml",
+            text: session.renderer.renderSvg(visibleEntities(session), {
+              layerColors,
+              visualStyle:
+                typeof visualStyleParam?.value === "string"
+                  ? visualStyleParam.value
+                  : undefined,
+              viewStandard:
+                typeof viewStandardParam?.value === "string"
+                  ? viewStandardParam.value
+                  : undefined,
+            }),
+          },
+        ],
+      };
+    },
   );
 
   server.registerResource(

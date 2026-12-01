@@ -17,36 +17,73 @@ function toolError(err: unknown): ReturnType<typeof mcpJson> {
 
 // Pre-register a few CRSes commonly used in resource/environment workflows in CN
 // (proj4js ships EPSG:4326 and EPSG:3857 by default; the ones below cover
-//  CGCS2000, Beijing 1954, Xian 1980 and the Mercator variants used for tiles).
+//  CGCS2000 geodetic/geocentric, 3-degree Gauss-Kruger zones 25..45 with zone
+//  prefix EPSG:4513-4533 and without zone prefix EPSG:4534-4554, and Web Mercator).
+const CGCS2000_3DEG_WITH_ZONE: Array<[string, string]> = Array.from(
+  { length: 21 },
+  (_, i) => {
+    const zone = 25 + i;
+    const epsg = 4513 + i;
+    const lon0 = zone * 3;
+    const x0 = zone * 1_000_000 + 500_000;
+    return [
+      `EPSG:${epsg}`,
+      `+proj=tmerc +lat_0=0 +lon_0=${lon0} +k=1 +x_0=${x0} +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs`,
+    ];
+  },
+);
+
+const CGCS2000_3DEG_NO_ZONE: Array<[string, string]> = Array.from(
+  { length: 21 },
+  (_, i) => {
+    const zone = 25 + i;
+    const epsg = 4534 + i;
+    const lon0 = zone * 3;
+    return [
+      `EPSG:${epsg}`,
+      `+proj=tmerc +lat_0=0 +lon_0=${lon0} +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs`,
+    ];
+  },
+);
+
 proj4.defs([
-  // CGCS2000 (geodetic and Mercator-tile compatible)
+  // CGCS2000 (geodetic and geocentric 3D)
   ["EPSG:4490", "+proj=longlat +ellps=GRS80 +no_defs +type=crs"],
   ["EPSG:4479", "+proj=geocent +ellps=GRS80 +units=m +no_defs +type=crs"],
   // Pseudo-Mercator (web tiles)
   ["EPSG:3857", "+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs +type=crs"],
-  // CGCS2000 / 3-degree Gauss-Kruger zones 25..45 (covers mainland CN)
-  ["EPSG:4513", "+proj=tmerc +lat_0=0 +lon_0=75 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4514", "+proj=tmerc +lat_0=0 +lon_0=78 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4515", "+proj=tmerc +lat_0=0 +lon_0=81 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4516", "+proj=tmerc +lat_0=0 +lon_0=84 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4517", "+proj=tmerc +lat_0=0 +lon_0=87 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4518", "+proj=tmerc +lat_0=0 +lon_0=90 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4519", "+proj=tmerc +lat_0=0 +lon_0=93 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4520", "+proj=tmerc +lat_0=0 +lon_0=96 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4521", "+proj=tmerc +lat_0=0 +lon_0=99 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4522", "+proj=tmerc +lat_0=0 +lon_0=102 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4523", "+proj=tmerc +lat_0=0 +lon_0=105 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4524", "+proj=tmerc +lat_0=0 +lon_0=108 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4525", "+proj=tmerc +lat_0=0 +lon_0=111 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4526", "+proj=tmerc +lat_0=0 +lon_0=114 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4527", "+proj=tmerc +lat_0=0 +lon_0=117 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4528", "+proj=tmerc +lat_0=0 +lon_0=120 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4529", "+proj=tmerc +lat_0=0 +lon_0=123 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4530", "+proj=tmerc +lat_0=0 +lon_0=126 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4531", "+proj=tmerc +lat_0=0 +lon_0=129 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4532", "+proj=tmerc +lat_0=0 +lon_0=132 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
-  ["EPSG:4533", "+proj=tmerc +lat_0=0 +lon_0=135 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs"],
+  // CGCS2000 / 3-degree Gauss-Kruger zones 25..45 WITH zone prefix (EPSG:4513..4533)
+  ...CGCS2000_3DEG_WITH_ZONE,
+  // CGCS2000 / 3-degree Gauss-Kruger zones 25..45 WITHOUT zone prefix (EPSG:4534..4554)
+  ...CGCS2000_3DEG_NO_ZONE,
 ]);
+
+function reprojectCoord(
+  from: string,
+  to: string,
+  point: { x: number; y: number; z?: number },
+): { x: number; y: number; z?: number } {
+  if (
+    !Number.isFinite(point.x) ||
+    !Number.isFinite(point.y) ||
+    (point.z !== undefined && !Number.isFinite(point.z))
+  ) {
+    throw new Error(`Input coordinates must be finite numbers`);
+  }
+  const input = point.z !== undefined ? [point.x, point.y, point.z] : [point.x, point.y];
+  const result = proj4(from, to, input);
+  const x = result[0];
+  const y = result[1];
+  const hasZ = result.length >= 3 && result[2] !== undefined;
+  const z = hasZ ? result[2] : point.z;
+
+  if (!Number.isFinite(x) || !Number.isFinite(y) || (z !== undefined && !Number.isFinite(z))) {
+    throw new Error(
+      `Reprojection from ${from} to ${to} produced non-finite coordinates for (${point.x}, ${point.y}${point.z !== undefined ? `, ${point.z}` : ""})`,
+    );
+  }
+  return { x, y, z };
+}
 
 function normalizeCrsKey(input: string): string {
   const trimmed = input.trim();
@@ -213,7 +250,7 @@ export function registerGisTools(server: McpServer, session: CadSession): void {
     "reproject_point",
     {
       description:
-        "Reproject a single point between two CRSes using proj4. `from`/`to` accept EPSG codes (e.g. 'EPSG:4326', '4326') or full proj4 strings. Common CN CRSes (EPSG:4326/3857/4490/4513-4533) are pre-registered.",
+        "Reproject a single point between two CRSes using proj4. `from`/`to` accept EPSG codes (e.g. 'EPSG:4326', '4326') or full proj4 strings. Common CN CRSes (EPSG:4326/3857/4479/4490/4513-4554) are pre-registered.",
       inputSchema: {
         from: z.string().min(1),
         to: z.string().min(1),
@@ -228,11 +265,11 @@ export function registerGisTools(server: McpServer, session: CadSession): void {
       try {
         const from = normalizeCrsKey(args.from);
         const to = normalizeCrsKey(args.to);
-        const [x, y] = proj4(from, to, [args.point.x, args.point.y]);
+        const point = reprojectCoord(from, to, args.point);
         return mcpJson({
           success: true,
           data: {
-            point: { x, y, z: args.point.z },
+            point,
             from,
             to,
           },
@@ -266,10 +303,7 @@ export function registerGisTools(server: McpServer, session: CadSession): void {
       try {
         const from = normalizeCrsKey(args.from);
         const to = normalizeCrsKey(args.to);
-        const out = args.points.map((p) => {
-          const [x, y] = proj4(from, to, [p.x, p.y]);
-          return { x, y, z: p.z };
-        });
+        const out = args.points.map((p) => reprojectCoord(from, to, p));
         return mcpJson({
           success: true,
           data: { points: out, count: out.length, from, to },

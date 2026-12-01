@@ -33,7 +33,7 @@ export function registerBooleanTools(
     server.registerTool(
       name,
       {
-        description: `${operation} two 3D solids and return a simplified composite result.`,
+        description: `Perform OCCT B-Rep boolean ${operation} on two 3D solids.`,
         inputSchema: {
           solid_id_a: z.string().min(1),
           solid_id_b: z.string().min(1),
@@ -41,7 +41,7 @@ export function registerBooleanTools(
       },
       async (args) => {
         try {
-          const id = geometry.createBooleanResult(
+          const id = await geometry.createBooleanResultAsync(
             operation,
             args.solid_id_a,
             args.solid_id_b,
@@ -58,92 +58,139 @@ export function registerBooleanTools(
   registerBoolean("boolean_subtract", "subtract");
   registerBoolean("boolean_intersect", "intersect");
 
-  const registerSolidModifier = (
-    name: string,
-    description: string,
-    buildProperties: (args: Record<string, unknown>) => Record<string, unknown>,
-  ) => {
-    server.registerTool(
-      name,
-      {
-        description,
-        inputSchema: {
-          solid_id: z.string().min(1).optional(),
-          edge_ids: z.array(z.string()).optional(),
-          face_ids: z.array(z.string()).optional(),
-          open_faces: z.array(z.string()).optional(),
-          radius: z.number().optional(),
-          distance: z.number().optional(),
-          thickness: z.number().optional(),
-          angle: z.number().optional(),
-          direction: z.array(z.number()).optional(),
-          profiles: z.array(z.string()).optional(),
-          guides: z.array(z.string()).optional(),
-          profile_id: z.string().optional(),
-          path_id: z.string().optional(),
-        },
-      },
-      async (args) => {
-        try {
-          const baseId =
-            args.solid_id ??
-            args.profile_id ??
-            args.profiles?.[0];
-          if (!baseId) {
-            return mcpJson({ success: false, error: "A source solid or profile is required" });
-          }
-          const source =
-            session.sceneGraph.getEntity(baseId) ??
-            session.geometryEngine.getSolid(baseId);
-          if (!source) {
-            return mcpJson({ success: false, error: `Source not found: ${baseId}` });
-          }
-          const nextId = session.sceneGraph.addEntity({
-            type: "boolean_result",
-            coords: [...(source.coords ?? [0, 0, 0, 1, 1, 1])],
-            layer: source.layer,
-            properties: {
-              sourceId: baseId,
-              operation: name,
-              ...buildProperties(args as Record<string, unknown>),
-            },
-          });
-          return mcpJson({ success: true, entity_ids: [nextId] });
-        } catch (err) {
-          return toolError(err);
-        }
-      },
-    );
-  };
-
-  registerSolidModifier(
+  server.registerTool(
     "fillet_3d",
-    "Create a simplified filleted copy of a solid.",
-    (args) => ({ edgeIds: args.edge_ids, radius: args.radius }),
+    {
+      description: "Apply a 3D B-Rep fillet to selected (or all) sharp edges of a solid.",
+      inputSchema: {
+        solid_id: z.string().min(1),
+        radius: z.number().positive(),
+        edge_ids: z.array(z.string().min(1)).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const id = await geometry.filletSolidAsync(
+          args.solid_id,
+          args.radius,
+          args.edge_ids,
+        );
+        return mcpJson({ success: true, entity_ids: [id] });
+      } catch (err) {
+        return toolError(err);
+      }
+    },
   );
-  registerSolidModifier(
+
+  server.registerTool(
     "chamfer_3d",
-    "Create a simplified chamfered copy of a solid.",
-    (args) => ({ edgeIds: args.edge_ids, distance: args.distance }),
+    {
+      description: "Apply a 3D B-Rep chamfer to selected (or all) sharp edges of a solid.",
+      inputSchema: {
+        solid_id: z.string().min(1),
+        distance: z.number().positive(),
+        edge_ids: z.array(z.string().min(1)).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const id = await geometry.chamferSolidAsync(
+          args.solid_id,
+          args.distance,
+          args.edge_ids,
+        );
+        return mcpJson({ success: true, entity_ids: [id] });
+      } catch (err) {
+        return toolError(err);
+      }
+    },
   );
-  registerSolidModifier(
+
+  server.registerTool(
     "shell",
-    "Create a simplified shelled copy of a solid.",
-    (args) => ({ thickness: args.thickness, openFaces: args.open_faces }),
+    {
+      description: "Hollow out a 3D solid with a specified wall thickness and optional open faces.",
+      inputSchema: {
+        solid_id: z.string().min(1),
+        thickness: z.number().positive(),
+        open_faces: z.array(z.string().min(1)).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const id = await geometry.shellSolidAsync(
+          args.solid_id,
+          args.thickness,
+          args.open_faces,
+        );
+        return mcpJson({ success: true, entity_ids: [id] });
+      } catch (err) {
+        return toolError(err);
+      }
+    },
   );
-  registerSolidModifier(
+
+  server.registerTool(
     "draft_angle",
-    "Create a simplified drafted copy of a solid.",
-    (args) => ({ faceIds: args.face_ids, angle: args.angle, direction: args.direction }),
+    {
+      description: "Apply a B-Rep draft angle (in degrees) to side faces of a 3D solid.",
+      inputSchema: {
+        solid_id: z.string().min(1),
+        angle: z.number().positive(),
+        face_ids: z.array(z.string().min(1)).optional(),
+        direction: z.array(z.number()).length(3).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const id = await geometry.draftAngleSolidAsync(
+          args.solid_id,
+          args.angle,
+          args.face_ids,
+          args.direction,
+        );
+        return mcpJson({ success: true, entity_ids: [id] });
+      } catch (err) {
+        return toolError(err);
+      }
+    },
   );
-  registerSolidModifier(
+
+  server.registerTool(
     "loft",
-    "Create a simplified lofted solid from one or more profiles.",
-    (args) => ({ profiles: args.profiles, guides: args.guides }),
+    {
+      description: "Create a 3D lofted solid through two or more 2D profile entities.",
+      inputSchema: {
+        profiles: z.array(z.string().min(1)).min(2),
+        guides: z.array(z.string().min(1)).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const id = await geometry.loftProfilesAsync(args.profiles, args.guides);
+        return mcpJson({ success: true, entity_ids: [id] });
+      } catch (err) {
+        return toolError(err);
+      }
+    },
   );
-  registerSolidModifier(
+
+  server.registerTool(
     "sweep",
-    "Create a simplified swept solid from a profile and path.",
-    (args) => ({ profileId: args.profile_id, pathId: args.path_id }),
+    {
+      description: "Create a 3D swept solid by sweeping a 2D profile along a 2D path curve.",
+      inputSchema: {
+        profile_id: z.string().min(1),
+        path_id: z.string().min(1),
+      },
+    },
+    async (args) => {
+      try {
+        const id = await geometry.sweepProfileAsync(args.profile_id, args.path_id);
+        return mcpJson({ success: true, entity_ids: [id] });
+      } catch (err) {
+        return toolError(err);
+      }
+    },
   );
 }

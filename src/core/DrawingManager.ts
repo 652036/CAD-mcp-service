@@ -66,10 +66,55 @@ export class DrawingManager {
       viewType,
       scale,
       position,
-      options,
+      options: options ? clone(options) : undefined,
     };
     drawing.views.push(view);
     return clone(view);
+  }
+
+  updateViewOptions(
+    drawingId: string,
+    viewId: string,
+    patch: Record<string, unknown>,
+  ): DrawingViewRecord {
+    const drawing = this.drawings.get(drawingId);
+    if (!drawing) {
+      throw new Error(`Drawing not found: ${drawingId}`);
+    }
+    const view = drawing.views.find((v) => v.id === viewId);
+    if (!view) {
+      throw new Error(`View not found: ${viewId}`);
+    }
+    view.options = {
+      ...(view.options ?? {}),
+      ...clone(patch),
+    };
+    return clone(view);
+  }
+
+  refreshDrawingViews(
+    drawingId: string,
+    computePatch: (view: DrawingViewRecord) => Record<string, unknown>,
+    layoutPatch?: Record<string, unknown>,
+  ): DrawingRecord {
+    const drawing = this.drawings.get(drawingId);
+    if (!drawing) {
+      throw new Error(`Drawing not found: ${drawingId}`);
+    }
+    for (const view of drawing.views) {
+      const patch = computePatch(clone(view));
+      view.options = {
+        ...(view.options ?? {}),
+        ...clone(patch),
+      };
+    }
+    if (layoutPatch) {
+      drawing.layoutOptions = {
+        ...(drawing.layoutOptions ?? {}),
+        ...clone(layoutPatch),
+      };
+    }
+    return clone(drawing);
   }
 
   setSheetSize(drawingId: string, sheetSize: string): DrawingRecord {
