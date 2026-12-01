@@ -1,6 +1,8 @@
+import { existsSync } from "node:fs";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { CadSession } from "../session/index.js";
+import { getBoundingBox3D } from "../utils/solidMetrics.js";
 import { mcpJson } from "./mcpJson.js";
 
 function toolError(err: unknown): ReturnType<typeof mcpJson> {
@@ -29,19 +31,28 @@ export function registerAssemblyTools(
 ): void {
   const assemblies = session.assemblyManager;
 
+  const resolveLocalBBox = (ref: string) => {
+    const entity = session.sceneGraph.getEntity(ref);
+    return entity ? getBoundingBox3D(entity) : undefined;
+  };
+
   server.registerTool(
     "create_assembly",
     {
       description: "Create an empty assembly.",
       inputSchema: { name: z.string().min(1) },
     },
-    async (args) => mcpJson({ success: true, data: { assembly: assemblies.createAssembly(args.name) } }),
+    async (args) =>
+      mcpJson({
+        success: true,
+        data: { assembly: assemblies.createAssembly(args.name) },
+      }),
   );
 
   server.registerTool(
     "add_component",
     {
-      description: "Add a component reference to an assembly.",
+      description: "Add an existing scene entity or file component to an assembly.",
       inputSchema: {
         assembly_id: z.string().min(1),
         file_path_or_id: z.string().min(1),
@@ -51,6 +62,16 @@ export function registerAssemblyTools(
     },
     async (args) => {
       try {
+        const existsInScene = Boolean(
+          session.sceneGraph.getEntity(args.file_path_or_id),
+        );
+        const existsOnDisk = !existsInScene && existsSync(args.file_path_or_id);
+        if (!existsInScene && !existsOnDisk) {
+          return mcpJson({
+            success: false,
+            error: `Component reference not found in scene or filesystem: ${args.file_path_or_id}`,
+          });
+        }
         const component = assemblies.addComponent(
           args.assembly_id,
           args.file_path_or_id,
@@ -67,7 +88,8 @@ export function registerAssemblyTools(
   server.registerTool(
     "remove_component",
     {
-      description: "Remove a component instance from an assembly.",
+      description:
+        "Remove a component instance from an assembly and cascade-clean associated mates and explode steps.",
       inputSchema: {
         assembly_id: z.string().min(1),
         instance_id: z.string().min(1),
@@ -75,8 +97,19 @@ export function registerAssemblyTools(
     },
     async (args) => {
       try {
+        const removed = assemblies.removeComponent(
+          args.assembly_id,
+          args.instance_id,
+        );
+        if (!removed) {
+          return mcpJson({
+            success: false,
+            error: `Component not found in assembly "${args.assembly_id}": ${args.instance_id}`,
+            data: { instance_id: args.instance_id },
+          });
+        }
         return mcpJson({
-          success: assemblies.removeComponent(args.assembly_id, args.instance_id),
+          success: true,
           data: { instance_id: args.instance_id },
         });
       } catch (err) {
@@ -85,20 +118,22 @@ export function registerAssemblyTools(
     },
   );
 
-  const registerMate = (name: string, type: string, valueKey?: string) => {
+  const registerNoValueMate = (
+    name: "mate_coincident" | "mate_concentric" | "mate_parallel",
+    type: "coincident" | "concentric" | "parallel",
+  ) => {
     server.registerTool(
       name,
       {
-        description: `Create a ${type} mate between two references.`,
+        description: `Create and solve a ${type} mate between two component references, updating the driven component pose.`,
         inputSchema: {
           assembly_id: z.string().min(1),
-          a: z.string().optional(),
-          b: z.string().optional(),
-          face_a: z.string().optional(),
-          face_b: z.string().optional(),
-          axis_a: z.string().optional(),
-          axis_b: z.string().optional(),
-          [valueKey ?? "value"]: z.number().optional(),
+          a: z.string().min(1).optional(),
+          b: z.string().min(1).optional(),
+          face_a: z.string().min(1).optional(),
+          face_b: z.string().min(1).optional(),
+          axis_a: z.string().min(1).optional(),
+          axis_b: z.string().min(1).optional(),
         },
       },
       async (args) => {
@@ -106,16 +141,28 @@ export function registerAssemblyTools(
           const left = args.a ?? args.face_a ?? args.axis_a;
           const right = args.b ?? args.face_b ?? args.axis_b;
           if (!left || !right) {
-            return mcpJson({ success: false, error: "Two mate references are required" });
+            return mcpJson({
+              success: false,
+              error: "Two mate references are required",
+            });
           }
           const mate = assemblies.addMate(
             args.assembly_id,
             type,
             left,
             right,
-            valueKey ? (args[valueKey] as number | undefined) : undefined,
+            undefined,
+            resolveLocalBBox,
           );
-          return mcpJson({ success: true, data: { mate } });
+          const drivenId = right.split(":")[0];
+          const updatedComponent = assemblies.getComponent(
+            args.assembly_id,
+            drivenId,
+          );
+          return mcpJson({
+            success: true,
+            data: { mate, updated_component: updatedComponent },
+          });
         } catch (err) {
           return toolError(err);
         }
@@ -123,11 +170,107 @@ export function registerAssemblyTools(
     );
   };
 
-  registerMate("mate_coincident", "coincident");
-  registerMate("mate_concentric", "concentric");
-  registerMate("mate_distance", "distance", "distance");
-  registerMate("mate_angle", "angle", "angle");
-  registerMate("mate_parallel", "parallel");
+  registerNoValueMate("mate_coincident", "coincident");
+  registerNoValueMate("mate_concentric", "concentric");
+  registerNoValueMate("mate_parallel", "parallel");
+
+  server.registerTool(
+    "mate_distance",
+    {
+      description:
+        "Create and solve a distance mate between two component faces, updating the driven component position.",
+      inputSchema: {
+        assembly_id: z.string().min(1),
+        a: z.string().min(1).optional(),
+        b: z.string().min(1).optional(),
+        face_a: z.string().min(1).optional(),
+        face_b: z.string().min(1).optional(),
+        axis_a: z.string().min(1).optional(),
+        axis_b: z.string().min(1).optional(),
+        distance: z.number(),
+      },
+    },
+    async (args) => {
+      try {
+        const left = args.a ?? args.face_a ?? args.axis_a;
+        const right = args.b ?? args.face_b ?? args.axis_b;
+        if (!left || !right) {
+          return mcpJson({
+            success: false,
+            error: "Two mate references are required",
+          });
+        }
+        const mate = assemblies.addMate(
+          args.assembly_id,
+          "distance",
+          left,
+          right,
+          args.distance,
+          resolveLocalBBox,
+        );
+        const drivenId = right.split(":")[0];
+        const updatedComponent = assemblies.getComponent(
+          args.assembly_id,
+          drivenId,
+        );
+        return mcpJson({
+          success: true,
+          data: { mate, updated_component: updatedComponent },
+        });
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "mate_angle",
+    {
+      description:
+        "Create and solve an angle mate (in degrees) between two component faces, updating the driven component rotation.",
+      inputSchema: {
+        assembly_id: z.string().min(1),
+        a: z.string().min(1).optional(),
+        b: z.string().min(1).optional(),
+        face_a: z.string().min(1).optional(),
+        face_b: z.string().min(1).optional(),
+        axis_a: z.string().min(1).optional(),
+        axis_b: z.string().min(1).optional(),
+        angle: z.number(),
+      },
+    },
+    async (args) => {
+      try {
+        const left = args.a ?? args.face_a ?? args.axis_a;
+        const right = args.b ?? args.face_b ?? args.axis_b;
+        if (!left || !right) {
+          return mcpJson({
+            success: false,
+            error: "Two mate references are required",
+          });
+        }
+        const mate = assemblies.addMate(
+          args.assembly_id,
+          "angle",
+          left,
+          right,
+          args.angle,
+          resolveLocalBBox,
+        );
+        const drivenId = right.split(":")[0];
+        const updatedComponent = assemblies.getComponent(
+          args.assembly_id,
+          drivenId,
+        );
+        return mcpJson({
+          success: true,
+          data: { mate, updated_component: updatedComponent },
+        });
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
 
   server.registerTool(
     "set_component_flexible",
@@ -178,7 +321,7 @@ export function registerAssemblyTools(
       inputSchema: {
         assembly_id: z.string().min(1),
         view_id: z.string().min(1),
-        component_ids: z.array(z.string()).min(1),
+        component_ids: z.array(z.string().min(1)).min(1),
         direction: z.tuple([z.number(), z.number(), z.number()]),
         distance: z.number().positive(),
       },
@@ -217,11 +360,17 @@ export function registerAssemblyTools(
       try {
         const assembly = assemblies.getAssembly(args.assembly_id);
         if (!assembly) {
-          return mcpJson({ success: false, error: `Assembly not found: ${args.assembly_id}` });
+          return mcpJson({
+            success: false,
+            error: `Assembly not found: ${args.assembly_id}`,
+          });
         }
         const view = assembly.explodedViews.find((item) => item.id === args.view_id);
         if (!view) {
-          return mcpJson({ success: false, error: `Exploded view not found: ${args.view_id}` });
+          return mcpJson({
+            success: false,
+            error: `Exploded view not found: ${args.view_id}`,
+          });
         }
         return mcpJson({
           success: true,

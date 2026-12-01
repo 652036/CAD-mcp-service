@@ -176,6 +176,12 @@ export class SceneGraph {
       throw new Error(`Unknown layer "${name}"`);
     }
     this.assertLayerUnlocked(name);
+    const hasEntities = Array.from(this.entities.values()).some(
+      (entity) => entity.layer === name,
+    );
+    if (hasEntities) {
+      this.assertLayerUnlocked(DEFAULT_LAYER);
+    }
     for (const entity of this.entities.values()) {
       if (entity.layer === name) {
         entity.layer = DEFAULT_LAYER;
@@ -186,9 +192,6 @@ export class SceneGraph {
   }
 
   renameLayer(oldName: string, newName: string): void {
-    if (oldName === newName) {
-      return;
-    }
     if (oldName === DEFAULT_LAYER) {
       throw new Error(`Cannot rename default layer "${DEFAULT_LAYER}"`);
     }
@@ -197,6 +200,9 @@ export class SceneGraph {
       throw new Error(`Unknown layer "${oldName}"`);
     }
     this.assertLayerUnlocked(oldName);
+    if (oldName === newName) {
+      return;
+    }
     if (this.layers.has(newName)) {
       throw new Error(`Layer "${newName}" already exists`);
     }
@@ -246,15 +252,15 @@ export class SceneGraph {
   }
 
   addEntity(input: NewEntity): EntityId {
-    const layerName = this.resolveLayerName(input.layer);
-    if (layerName !== undefined) {
-      this.assertLayerUnlocked(layerName);
-    }
+    const targetLayer =
+      input.layer === undefined || input.layer === "" ? DEFAULT_LAYER : input.layer;
+    const layerName = this.resolveLayerName(targetLayer)!;
+    this.assertLayerUnlocked(layerName);
     const id = input.id ?? uuidv4();
     if (this.entities.has(id)) {
       throw new Error(`Entity "${id}" already exists`);
     }
-    const entity = { ...input, id } as Entity;
+    const entity = { ...input, id, layer: layerName } as Entity;
     this.entities.set(id, cloneEntity(entity));
     this.touch();
     return id;
@@ -385,9 +391,7 @@ export class SceneGraph {
     if (!existing) {
       throw new Error(`Entity "${entity.id}" not found`);
     }
-    if (existing.layer !== undefined) {
-      this.assertLayerUnlocked(existing.layer);
-    }
+    this.assertLayerUnlocked(existing.layer ?? DEFAULT_LAYER);
     const layerName = entity.layer ?? DEFAULT_LAYER;
     this.resolveLayerName(layerName);
     this.assertLayerUnlocked(layerName);
@@ -401,9 +405,7 @@ export class SceneGraph {
       if (!existing) {
         throw new Error(`Entity "${entity.id}" not found`);
       }
-      if (existing.layer !== undefined) {
-        this.assertLayerUnlocked(existing.layer);
-      }
+      this.assertLayerUnlocked(existing.layer ?? DEFAULT_LAYER);
       const layerName = entity.layer ?? DEFAULT_LAYER;
       this.resolveLayerName(layerName);
       this.assertLayerUnlocked(layerName);
@@ -420,9 +422,7 @@ export class SceneGraph {
     if (!entity) {
       return false;
     }
-    if (entity.layer !== undefined) {
-      this.assertLayerUnlocked(entity.layer);
-    }
+    this.assertLayerUnlocked(entity.layer ?? DEFAULT_LAYER);
     this.entities.delete(id);
     this.touch();
     return true;
@@ -430,6 +430,7 @@ export class SceneGraph {
 
   /**
    * Assign entities to a layer by name (MCP tools). Respects layer lock on source and target.
+   * Atomic: validates all source entities and layers before mutating any entity.
    */
   setEntityLayer(
     entityIds: string[],
@@ -439,7 +440,7 @@ export class SceneGraph {
       return { updated: [], notFound: entityIds, missingLayer: true };
     }
     this.assertLayerUnlocked(layerName);
-    const updated: string[] = [];
+    const toUpdate: Entity[] = [];
     const notFound: string[] = [];
     for (const id of entityIds) {
       const e = this.entities.get(id);
@@ -447,15 +448,19 @@ export class SceneGraph {
         notFound.push(id);
         continue;
       }
-      if (e.layer !== undefined) {
-        this.assertLayerUnlocked(e.layer);
-      }
+      this.assertLayerUnlocked(e.layer ?? DEFAULT_LAYER);
+      toUpdate.push(e);
+    }
+    const updated: string[] = [];
+    for (const e of toUpdate) {
       const next = cloneEntity(e);
       next.layer = layerName;
-      this.entities.set(id, next);
-      updated.push(id);
+      this.entities.set(e.id, next);
+      updated.push(e.id);
     }
-    this.touch();
+    if (updated.length > 0) {
+      this.touch();
+    }
     return { updated, notFound, missingLayer: false };
   }
 

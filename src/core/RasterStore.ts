@@ -69,4 +69,25 @@ export class RasterStore {
     layer.name = name;
     return layer;
   }
+
+  exportSnapshot(): RasterLayerMetadata[] {
+    return Array.from(this.layers.values()).map(
+      (layer) => JSON.parse(JSON.stringify(layer)) as RasterLayerMetadata,
+    );
+  }
+
+  restoreSnapshot(layers?: readonly RasterLayerMetadata[]): void {
+    this.layers.clear();
+    if (!layers) {
+      return;
+    }
+    for (const layer of layers) {
+      const cloned = JSON.parse(JSON.stringify(layer)) as RasterLayerMetadata;
+      this.layers.set(cloned.id, cloned);
+    }
+  }
+
+  clear(): void {
+    this.layers.clear();
+  }
 }

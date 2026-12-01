@@ -34,23 +34,31 @@ export function registerTopologyTools(
   server.registerTool(
     "get_face_normal",
     {
-      description: "Return a simplified face normal for an axis-aligned face id.",
-      inputSchema: { solid_id: z.string(), face_id: z.string() },
+      description: "Return the outward unit normal vector for a valid face ID on a 3D solid.",
+      inputSchema: { solid_id: z.string().min(1), face_id: z.string().min(1) },
     },
     async (args) => {
       try {
         const solid = getSolid(session, args.solid_id);
-        const normals: Record<string, [number, number, number]> = {
-          left: [-1, 0, 0],
-          right: [1, 0, 0],
-          front: [0, -1, 0],
-          back: [0, 1, 0],
-          bottom: [0, 0, -1],
-          top: [0, 0, 1],
-        };
+        const topo = await session.geometryEngine.getTopologyAsync(solid);
+        const face = topo.faces.find((item) => item.id === args.face_id);
+        if (!face) {
+          const validFaces = topo.faces.map((item) => item.id).join(", ");
+          return mcpJson({
+            success: false,
+            error: `Face "${args.face_id}" not found on solid "${solid.id}". Valid faces: [${validFaces}]`,
+          });
+        }
         return mcpJson({
           success: true,
-          data: { solid_id: solid.id, face_id: args.face_id, normal: normals[args.face_id] ?? [0, 0, 1] },
+          data: {
+            solid_id: solid.id,
+            face_id: face.id,
+            normal: face.normal,
+            center: face.center,
+            area: face.area,
+            surface_type: face.surfaceType,
+          },
         });
       } catch (err) {
         return toolError(err);
@@ -61,15 +69,20 @@ export function registerTopologyTools(
   server.registerTool(
     "get_edge_list",
     {
-      description: "Return simplified edge ids for a solid.",
-      inputSchema: { solid_id: z.string() },
+      description: "Return B-Rep edge IDs and details for a 3D solid.",
+      inputSchema: { solid_id: z.string().min(1) },
     },
     async (args) => {
       try {
-        getSolid(session, args.solid_id);
+        const solid = getSolid(session, args.solid_id);
+        const topo = await session.geometryEngine.getTopologyAsync(solid);
         return mcpJson({
           success: true,
-          data: { edges: Array.from({ length: 12 }, (_, index) => `edge_${index + 1}`) },
+          data: {
+            edges: topo.edges.map((edge) => edge.id),
+            edge_count: topo.edges.length,
+            edge_details: topo.edges,
+          },
         });
       } catch (err) {
         return toolError(err);
@@ -80,15 +93,20 @@ export function registerTopologyTools(
   server.registerTool(
     "get_face_list",
     {
-      description: "Return simplified face ids for a solid.",
-      inputSchema: { solid_id: z.string() },
+      description: "Return B-Rep face IDs and details for a 3D solid.",
+      inputSchema: { solid_id: z.string().min(1) },
     },
     async (args) => {
       try {
-        getSolid(session, args.solid_id);
+        const solid = getSolid(session, args.solid_id);
+        const topo = await session.geometryEngine.getTopologyAsync(solid);
         return mcpJson({
           success: true,
-          data: { faces: ["left", "right", "front", "back", "bottom", "top"] },
+          data: {
+            faces: topo.faces.map((face) => face.id),
+            face_count: topo.faces.length,
+            face_details: topo.faces,
+          },
         });
       } catch (err) {
         return toolError(err);
@@ -99,23 +117,20 @@ export function registerTopologyTools(
   server.registerTool(
     "get_vertex_list",
     {
-      description: "Return solid bbox corner vertices.",
-      inputSchema: { solid_id: z.string() },
+      description: "Return B-Rep vertices for a 3D solid.",
+      inputSchema: { solid_id: z.string().min(1) },
     },
     async (args) => {
       try {
-        const bbox = getBoundingBox3D(getSolid(session, args.solid_id));
-        const vertices = [
-          [bbox.min[0], bbox.min[1], bbox.min[2]],
-          [bbox.max[0], bbox.min[1], bbox.min[2]],
-          [bbox.max[0], bbox.max[1], bbox.min[2]],
-          [bbox.min[0], bbox.max[1], bbox.min[2]],
-          [bbox.min[0], bbox.min[1], bbox.max[2]],
-          [bbox.max[0], bbox.min[1], bbox.max[2]],
-          [bbox.max[0], bbox.max[1], bbox.max[2]],
-          [bbox.min[0], bbox.max[1], bbox.max[2]],
-        ];
-        return mcpJson({ success: true, data: { vertices } });
+        const solid = getSolid(session, args.solid_id);
+        const topo = await session.geometryEngine.getTopologyAsync(solid);
+        return mcpJson({
+          success: true,
+          data: {
+            vertices: topo.vertices,
+            vertex_count: topo.vertices.length,
+          },
+        });
       } catch (err) {
         return toolError(err);
       }
@@ -125,19 +140,25 @@ export function registerTopologyTools(
   server.registerTool(
     "get_topology",
     {
-      description: "Return simplified brep-like topology for a solid.",
-      inputSchema: { solid_id: z.string() },
+      description: "Return B-Rep topology summary (bbox, faces, edges, vertices) for a 3D solid.",
+      inputSchema: { solid_id: z.string().min(1) },
     },
     async (args) => {
       try {
-        const bbox = getBoundingBox3D(getSolid(session, args.solid_id));
+        const solid = getSolid(session, args.solid_id);
+        const bbox = getBoundingBox3D(solid);
+        const topo = await session.geometryEngine.getTopologyAsync(solid);
         return mcpJson({
           success: true,
           data: {
             bbox,
-            faces: ["left", "right", "front", "back", "bottom", "top"],
-            edges: Array.from({ length: 12 }, (_, index) => `edge_${index + 1}`),
-            vertex_count: 8,
+            faces: topo.faces.map((face) => face.id),
+            face_count: topo.faces.length,
+            edges: topo.edges.map((edge) => edge.id),
+            edge_count: topo.edges.length,
+            vertex_count: topo.vertices.length,
+            vertices: topo.vertices,
+            face_details: topo.faces,
           },
         });
       } catch (err) {

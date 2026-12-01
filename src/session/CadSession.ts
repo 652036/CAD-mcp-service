@@ -8,7 +8,7 @@ import {
   Renderer,
   SceneGraph,
 } from "../core/index.js";
-import { RasterStore } from "../core/RasterStore.js";
+import { RasterStore, type RasterLayerMetadata } from "../core/RasterStore.js";
 import type {
   AssemblyState,
   CadSessionSnapshotV1,
@@ -17,6 +17,15 @@ import type {
   ParametricState,
   SceneSnapshotV1,
 } from "../core/types.js";
+
+export type CadSessionSnapshotWithRastersV1 = CadSessionSnapshotV1 & {
+  rasters?: RasterLayerMetadata[];
+};
+
+type TransactionEntry = {
+  snapshot: CadSessionSnapshotWithRastersV1;
+  undoDepth: number;
+};
 
 function emptyParametricState(): ParametricState {
   return { parameters: [], constraints: [] };
@@ -42,18 +51,21 @@ export class CadSession {
   readonly sceneGraph = new SceneGraph();
   readonly geometryEngine = new GeometryEngine(this.sceneGraph);
   readonly parametricEngine = new ParametricEngine();
-  readonly constraintSolver = new ConstraintSolver(this.parametricEngine);
+  readonly constraintSolver = new ConstraintSolver(
+    this.parametricEngine,
+    this.sceneGraph,
+  );
   readonly organizationManager = new OrganizationManager();
   readonly assemblyManager = new AssemblyManager();
   readonly drawingManager = new DrawingManager();
   readonly renderer = new Renderer();
   readonly rasterStore = new RasterStore();
 
-  private readonly txnStack: CadSessionSnapshotV1[] = [];
-  private undoStack: CadSessionSnapshotV1[] = [];
-  private redoStack: CadSessionSnapshotV1[] = [];
+  private readonly txnStack: TransactionEntry[] = [];
+  private undoStack: CadSessionSnapshotWithRastersV1[] = [];
+  private redoStack: CadSessionSnapshotWithRastersV1[] = [];
 
-  exportSnapshot(): CadSessionSnapshotV1 {
+  exportSnapshot(): CadSessionSnapshotWithRastersV1 {
     return {
       version: 1,
       scene: this.sceneGraph.exportSnapshot(),
@@ -61,22 +73,28 @@ export class CadSession {
       organization: this.organizationManager.exportState(),
       assemblies: this.assemblyManager.exportState(),
       drawings: this.drawingManager.exportState(),
+      rasters: this.rasterStore.exportSnapshot(),
     };
   }
 
-  restoreSnapshot(snapshot: CadSessionSnapshotV1): void {
+  restoreSnapshot(snapshot: CadSessionSnapshotWithRastersV1): void {
     if (snapshot.version !== 1) {
       throw new Error(`Unsupported session snapshot version: ${snapshot.version}`);
     }
     this.sceneGraph.restoreSnapshot(snapshot.scene);
+    this.geometryEngine.clearShapeCache();
     this.parametricEngine.restoreState(snapshot.parametrics);
     this.organizationManager.restoreState(snapshot.organization);
     this.assemblyManager.restoreState(snapshot.assemblies);
     this.drawingManager.restoreState(snapshot.drawings);
+    this.rasterStore.restoreSnapshot(snapshot.rasters ?? []);
   }
 
   beginTransaction(): void {
-    this.txnStack.push(this.exportSnapshot());
+    this.txnStack.push({
+      snapshot: this.exportSnapshot(),
+      undoDepth: this.undoStack.length,
+    });
   }
 
   commitTransaction(): void {
@@ -90,8 +108,12 @@ export class CadSession {
     if (this.txnStack.length === 0) {
       throw new Error("No active transaction");
     }
-    const snap = this.txnStack.pop()!;
-    this.restoreSnapshot(snap);
+    const entry = this.txnStack.pop()!;
+    this.restoreSnapshot(entry.snapshot);
+    if (this.undoStack.length > entry.undoDepth) {
+      this.undoStack.length = entry.undoDepth;
+    }
+    this.redoStack = [];
   }
 
   pushUndoCheckpoint(): void {
@@ -124,12 +146,19 @@ export class CadSession {
     this.redoStack = [];
   }
 
-  loadSceneSnapshot(snapshot: SceneSnapshotV1): void {
-    this.sceneGraph.restoreSnapshot(snapshot);
-    this.clearUndoRedo();
+  clearTransactions(): void {
+    this.txnStack.length = 0;
   }
 
-  loadSnapshot(snapshot: SceneSnapshotV1 | CadSessionSnapshotV1): void {
+  loadSceneSnapshot(snapshot: SceneSnapshotV1): void {
+    this.sceneGraph.restoreSnapshot(snapshot);
+    this.geometryEngine.clearShapeCache();
+    this.rasterStore.clear();
+    this.clearUndoRedo();
+    this.clearTransactions();
+  }
+
+  loadSnapshot(snapshot: SceneSnapshotV1 | CadSessionSnapshotWithRastersV1): void {
     if ("scene" in snapshot) {
       this.restoreSnapshot(snapshot);
     } else {
@@ -138,8 +167,11 @@ export class CadSession {
       this.organizationManager.restoreState(emptyOrganizationState());
       this.assemblyManager.restoreState(emptyAssemblyState());
       this.drawingManager.restoreState(emptyDrawingState());
+      this.rasterStore.clear();
     }
+    this.geometryEngine.clearShapeCache();
     this.clearUndoRedo();
+    this.clearTransactions();
   }
 
   newEmptyScene(name?: string): void {
@@ -152,10 +184,13 @@ export class CadSession {
       entities: [],
     };
     this.sceneGraph.restoreSnapshot(emptyScene);
+    this.geometryEngine.clearShapeCache();
     this.parametricEngine.restoreState(emptyParametricState());
     this.organizationManager.restoreState(emptyOrganizationState());
     this.assemblyManager.restoreState(emptyAssemblyState());
     this.drawingManager.restoreState(emptyDrawingState());
+    this.rasterStore.clear();
     this.clearUndoRedo();
+    this.clearTransactions();
   }
 }

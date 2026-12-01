@@ -65,6 +65,20 @@ export class ParametricEngine {
     return clone(record);
   }
 
+  getConstraint(id: string): ConstraintRecord | undefined {
+    const constraint = this.constraints.get(id);
+    return constraint ? clone(constraint) : undefined;
+  }
+
+  updateConstraint(record: ConstraintRecord): ConstraintRecord {
+    this.constraints.set(record.id, clone(record));
+    return clone(record);
+  }
+
+  deleteConstraint(id: string): boolean {
+    return this.constraints.delete(id);
+  }
+
   listConstraints(): ConstraintRecord[] {
     return Array.from(this.constraints.values()).map(clone);
   }

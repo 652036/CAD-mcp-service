@@ -1,9 +1,11 @@
 import { z } from "zod";
 import type {
-  CadSessionSnapshotV1,
   SceneSnapshotV1,
 } from "../core/types.js";
-import type { CadProjectFileV1 } from "./format.js";
+import type {
+  CadProjectFileV1,
+  CadSessionSnapshotWithRastersV1,
+} from "./format.js";
 
 const entityTypeSchema = z.enum([
   "point",
@@ -116,6 +118,7 @@ const organizationStateSchema = z.object({
     z.object({
       name: z.string(),
       entities: z.array(z.string()),
+      entityTemplates: z.array(entitySchema).optional(),
       basePoint: z.object({
         x: z.number(),
         y: z.number(),
@@ -205,6 +208,29 @@ const drawingStateSchema = z.object({
   ),
 });
 
+const rasterLayerMetadataSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  path: z.string(),
+  width: z.number(),
+  height: z.number(),
+  samplesPerPixel: z.number(),
+  bitsPerSample: z.number().optional(),
+  sampleFormat: z.number().optional(),
+  bbox: extentSchema,
+  origin: z.tuple([z.number(), z.number()]).optional(),
+  resolution: z.tuple([z.number(), z.number()]).optional(),
+  crs: z
+    .object({
+      code: z.string().optional(),
+      epsg: z.number().optional(),
+      description: z.string().optional(),
+    })
+    .optional(),
+  visible: z.boolean(),
+  attachedAt: z.string(),
+});
+
 export const cadSessionSnapshotV1Schema = z.object({
   version: z.literal(1),
   scene: sceneSnapshotV1Schema,
@@ -212,6 +238,7 @@ export const cadSessionSnapshotV1Schema = z.object({
   organization: organizationStateSchema,
   assemblies: assemblyStateSchema,
   drawings: drawingStateSchema,
+  rasters: z.array(rasterLayerMetadataSchema).optional(),
 });
 
 export const cadProjectFileV1Schema = z.object({
@@ -226,12 +253,12 @@ export function parseProjectFileJson(text: string): CadProjectFileV1 {
   const parsed = cadProjectFileV1Schema.parse(raw);
   return {
     ...parsed,
-    snapshot: parsed.snapshot as SceneSnapshotV1 | CadSessionSnapshotV1,
+    snapshot: parsed.snapshot as SceneSnapshotV1 | CadSessionSnapshotWithRastersV1,
   };
 }
 
 export function serializeProjectFile(
-  snapshot: SceneSnapshotV1 | CadSessionSnapshotV1,
+  snapshot: SceneSnapshotV1 | CadSessionSnapshotWithRastersV1,
   savedAt?: Date,
 ): string {
   const file: CadProjectFileV1 = {

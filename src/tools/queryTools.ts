@@ -3,8 +3,11 @@ import { z } from "zod";
 import type { Entity, Entity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
 import {
+  arcSweepAngle,
   distance,
+  ellipsePerimeter,
   pointsFromCoords,
+  splineArcLength,
 } from "../utils/math2d.js";
 import { computeBBox } from "./preview/svgPreview.js";
 import { mcpJson } from "./mcpJson.js";
@@ -53,16 +56,19 @@ export function getCurveLengthValue(entity: Entity2D): number {
           )
         : 0;
     case "circle":
-      return entity.coords.length >= 3 ? 2 * Math.PI * entity.coords[2] : 0;
+      return entity.coords.length >= 3 ? 2 * Math.PI * Math.abs(entity.coords[2]) : 0;
     case "arc": {
       if (entity.coords.length < 5) {
         return 0;
       }
-      let delta = entity.coords[4] - entity.coords[3];
-      while (delta <= 0) {
-        delta += Math.PI * 2;
+      const delta = arcSweepAngle(entity.coords[3], entity.coords[4]);
+      return Math.abs(entity.coords[2]) * delta;
+    }
+    case "ellipse": {
+      if (entity.coords.length < 4) {
+        return 0;
       }
-      return entity.coords[2] * delta;
+      return ellipsePerimeter(entity.coords[2], entity.coords[3]);
     }
     case "rectangle":
       return entity.coords.length >= 4
@@ -80,8 +86,85 @@ export function getCurveLengthValue(entity: Entity2D): number {
       }
       return sum;
     }
+    case "spline": {
+      const points = pointsFromCoords(entity.coords);
+      const degree =
+        typeof entity.properties?.degree === "number"
+          ? entity.properties.degree
+          : 3;
+      return splineArcLength(points, degree);
+    }
     default:
       return 0;
+  }
+}
+
+function validateEntityCoords(entity: Entity, coords: number[]): string | null {
+  if (coords.length === 0 || coords.some((v) => typeof v !== "number" || !Number.isFinite(v))) {
+    return "coords must be a non-empty array of finite numbers";
+  }
+  switch (entity.type) {
+    case "point":
+    case "text":
+    case "mtext":
+      return coords.length === 2 ? null : `${entity.type} coords must have exactly 2 values [x, y]`;
+    case "line":
+      return coords.length === 4 ? null : "line coords must have exactly 4 values [x1, y1, x2, y2]";
+    case "circle":
+      if (coords.length !== 3) return "circle coords must have exactly 3 values [cx, cy, r]";
+      if (coords[2] <= 0) return "circle radius must be positive";
+      return null;
+    case "arc":
+      if (coords.length !== 5) return "arc coords must have exactly 5 values [cx, cy, r, startAngle, endAngle]";
+      if (coords[2] <= 0) return "arc radius must be positive";
+      return null;
+    case "ellipse":
+      if (coords.length !== 5 && coords.length !== 4) {
+        return "ellipse coords must have 4 or 5 values [cx, cy, rx, ry, rotation]";
+      }
+      if (coords[2] <= 0 || coords[3] <= 0) return "ellipse radii rx and ry must be positive";
+      return null;
+    case "rectangle":
+      if (coords.length !== 4) return "rectangle coords must have exactly 4 values [x, y, width, height]";
+      if (coords[2] <= 0 || coords[3] <= 0) return "rectangle width and height must be positive";
+      return null;
+    case "polygon":
+      if (coords.length < 6 || coords.length % 2 !== 0) {
+        return "polygon coords must contain at least 3 (x, y) vertices";
+      }
+      return null;
+    case "polyline":
+    case "spline":
+      if (coords.length < 4 || coords.length % 2 !== 0) {
+        return `${entity.type} coords must contain at least 2 (x, y) points`;
+      }
+      return null;
+    case "box":
+      if (coords.length !== 6) return "box coords must have 6 values [x, y, z, width, height, depth]";
+      if (coords[3] <= 0 || coords[4] <= 0 || coords[5] <= 0) return "box dimensions must be positive";
+      return null;
+    case "sphere":
+      if (coords.length !== 4) return "sphere coords must have 4 values [cx, cy, cz, radius]";
+      if (coords[3] <= 0) return "sphere radius must be positive";
+      return null;
+    case "cylinder":
+      if (coords.length !== 5) return "cylinder coords must have 5 values [cx, cy, cz, radius, height]";
+      if (coords[3] <= 0 || coords[4] <= 0) return "cylinder radius and height must be positive";
+      return null;
+    case "cone":
+      if (coords.length !== 6) return "cone coords must have 6 values [cx, cy, cz, bottomRadius, topRadius, height]";
+      if (coords[3] < 0 || coords[4] < 0 || (coords[3] === 0 && coords[4] === 0) || coords[5] <= 0) {
+        return "cone radii must be non-negative (at least one positive) and height must be positive";
+      }
+      return null;
+    case "torus":
+      if (coords.length !== 5) return "torus coords must have 5 values [cx, cy, cz, majorRadius, minorRadius]";
+      if (coords[3] <= 0 || coords[4] <= 0 || coords[4] >= coords[3]) {
+        return "torus requires positive radii with minorRadius < majorRadius";
+      }
+      return null;
+    default:
+      return coords.length >= 2 ? null : "coords must contain at least 2 values";
   }
 }
 
@@ -143,18 +226,29 @@ export function registerQueryTools(
     },
   );
 
+  const isVisible = (entity: Entity): boolean => {
+    const layerName = entity.layer ?? "0";
+    return sceneGraph.getLayers().get(layerName)?.visible !== false;
+  };
+
   server.registerTool(
     "find_entities_by_layer",
     {
-      description: "Return entities assigned to a specific layer name.",
+      description: "Return entities assigned to a specific layer name. Hidden layers are excluded unless include_hidden is true.",
       inputSchema: {
         layer_name: z.string().min(1),
+        include_hidden: z.boolean().optional(),
       },
     },
     async (args) => {
+      const includeHidden = args.include_hidden === true;
       const entities = sceneGraph
         .listEntities()
-        .filter((entity) => entity.layer === args.layer_name);
+        .filter(
+          (entity) =>
+            (entity.layer ?? "0") === args.layer_name &&
+            (includeHidden || isVisible(entity)),
+        );
       return mcpJson({
         success: true,
         entity_ids: entities.map((entity) => entity.id),
@@ -171,12 +265,13 @@ export function registerQueryTools(
     "find_entities_in_region",
     {
       description:
-        "Find entities whose bounding boxes intersect the given region.",
+        "Find entities whose bounding boxes intersect the given region. Hidden layers are excluded unless include_hidden is true.",
       inputSchema: {
         x1: z.number(),
         y1: z.number(),
         x2: z.number(),
         y2: z.number(),
+        include_hidden: z.boolean().optional(),
       },
     },
     async (args) => {
@@ -184,8 +279,12 @@ export function registerQueryTools(
       const minY = Math.min(args.y1, args.y2);
       const maxX = Math.max(args.x1, args.x2);
       const maxY = Math.max(args.y1, args.y2);
+      const includeHidden = args.include_hidden === true;
       const entities = sceneGraph.listEntities().filter((entity) => {
         if (!is2dEntity(entity)) {
+          return false;
+        }
+        if (!includeHidden && !isVisible(entity)) {
           return false;
         }
         const bbox = computeBBox([entity]);
@@ -215,15 +314,19 @@ export function registerQueryTools(
     "find_entities_by_property",
     {
       description:
-        "Find entities by direct field or property-bag value using exact matching.",
+        "Find entities by direct field or property-bag value using exact matching. Hidden layers are excluded unless include_hidden is true.",
       inputSchema: {
         property: z.string().min(1),
         value: z.unknown(),
+        include_hidden: z.boolean().optional(),
       },
     },
     async (args) => {
-      const entities = sceneGraph.listEntities().filter((entity) =>
-        valuesMatch(getEntityPropertyValue(entity, args.property), args.value),
+      const includeHidden = args.include_hidden === true;
+      const entities = sceneGraph.listEntities().filter(
+        (entity) =>
+          (includeHidden || isVisible(entity)) &&
+          valuesMatch(getEntityPropertyValue(entity, args.property), args.value),
       );
       return mcpJson({
         success: true,
@@ -242,13 +345,18 @@ export function registerQueryTools(
     "get_bounding_box",
     {
       description:
-        "Compute a bounding box for all entities or a selected subset.",
+        "Compute a bounding box for all visible entities or a selected subset. Hidden layers are excluded unless include_hidden is true.",
       inputSchema: {
         entity_ids: z.array(z.string()).optional(),
+        include_hidden: z.boolean().optional(),
       },
     },
     async (args) => {
-      let entities = sceneGraph.listEntities().filter(is2dEntity);
+      const includeHidden = args.include_hidden === true;
+      let entities = sceneGraph
+        .listEntities()
+        .filter(is2dEntity)
+        .filter((entity) => includeHidden || isVisible(entity));
       if (args.entity_ids?.length) {
         const selected = new Set(args.entity_ids);
         entities = entities.filter((entity) => selected.has(entity.id));
@@ -339,25 +447,29 @@ export function registerQueryTools(
           }
           next = sceneGraph.getEntity(args.entity_id)!;
         } else if (args.property === "coords") {
-          if (
-            !Array.isArray(args.value) ||
-            args.value.some((value) => typeof value !== "number")
-          ) {
+          if (!Array.isArray(args.value)) {
             return mcpJson({
               success: false,
-              error: "coords must be an array of numbers",
+              error: "coords must be an array of finite numbers",
+            });
+          }
+          const validationError = validateEntityCoords(entity, args.value as number[]);
+          if (validationError) {
+            return mcpJson({
+              success: false,
+              error: validationError,
             });
           }
           next = {
             ...entity,
-            coords: [...args.value],
+            coords: [...(args.value as number[])],
           };
           sceneGraph.replaceEntity(next);
         } else if (args.property === "closed") {
-          if (entity.type !== "polyline") {
+          if (entity.type !== "polyline" && entity.type !== "polygon") {
             return mcpJson({
               success: false,
-              error: "closed can only be set on polyline entities",
+              error: "closed can only be set on polyline or polygon entities",
             });
           }
           if (typeof args.value !== "boolean") {
@@ -366,10 +478,10 @@ export function registerQueryTools(
               error: "closed must be a boolean value",
             });
           }
-          next = {
-            ...entity,
-            closed: args.value,
-          };
+          next =
+            entity.type === "polyline"
+              ? { ...entity, closed: args.value }
+              : patchEntityProperties(entity, { closed: args.value });
           sceneGraph.replaceEntity(next);
         } else if (args.property === "properties") {
           if (
@@ -413,7 +525,9 @@ export function registerQueryTools(
         inputSchema: {
           entity_ids: z.array(z.string()).min(1),
           [property]:
-            property === "lineweight" ? z.number() : z.string().min(1),
+            property === "lineweight"
+              ? z.number().nonnegative()
+              : z.string().min(1),
         },
       },
       async (args) => {
@@ -430,9 +544,17 @@ export function registerQueryTools(
               patchEntityProperties(entity, { [property]: args[property] }),
             );
           }
-          if (updated.length) {
-            sceneGraph.replaceEntities(updated);
+          if (updated.length === 0) {
+            return mcpJson({
+              success: false,
+              error: `No matching entities found: ${notFound.join(", ")}`,
+              data: {
+                updated: [],
+                not_found: notFound,
+              },
+            });
           }
+          sceneGraph.replaceEntities(updated);
           return mcpJson({
             success: true,
             entity_ids: updated.map((entity) => entity.id),

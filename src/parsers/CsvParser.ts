@@ -1,32 +1,70 @@
 import type { NewEntity2D } from "../core/types.js";
 
-function parseCsvLine(line: string): string[] {
-  const cells: string[] = [];
-  let current = "";
+function parseCsvMatrix(text: string): string[][] {
+  const input = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
   let inQuotes = false;
 
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    const next = line[i + 1];
-    if (ch === '"') {
-      if (inQuotes && next === '"') {
-        current += '"';
-        i++;
+  const pushRow = () => {
+    row.push(cell);
+    const isCompletelyEmpty =
+      row.length === 1 && row[0].trim() === "";
+    if (!isCompletelyEmpty) {
+      rows.push(row.map((value) => value.trim()));
+    }
+    row = [];
+    cell = "";
+  };
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    const next = input[i + 1];
+
+    if (inQuotes) {
+      if (ch === '"') {
+        if (next === '"') {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
       } else {
-        inQuotes = !inQuotes;
+        cell += ch;
       }
       continue;
     }
-    if (ch === "," && !inQuotes) {
-      cells.push(current);
-      current = "";
+
+    if (ch === '"' && cell.trim() === "") {
+      cell = "";
+      inQuotes = true;
       continue;
     }
-    current += ch;
+    if (ch === ",") {
+      row.push(cell);
+      cell = "";
+      continue;
+    }
+    if (ch === "\r") {
+      if (next === "\n") {
+        i++;
+      }
+      pushRow();
+      continue;
+    }
+    if (ch === "\n") {
+      pushRow();
+      continue;
+    }
+    cell += ch;
   }
 
-  cells.push(current);
-  return cells.map((cell) => cell.trim());
+  if (row.length > 0 || cell.trim() !== "") {
+    pushRow();
+  }
+
+  return rows;
 }
 
 export type CsvPointImportOptions = {
@@ -39,16 +77,12 @@ export type CsvPointImportOptions = {
 };
 
 export function parseCsvRows(text: string): Array<Record<string, string>> {
-  const lines = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length === 0) {
+  const matrix = parseCsvMatrix(text);
+  if (matrix.length === 0) {
     return [];
   }
-  const headers = parseCsvLine(lines[0]);
-  return lines.slice(1).map((line) => {
-    const values = parseCsvLine(line);
+  const headers = matrix[0];
+  return matrix.slice(1).map((values) => {
     const row: Record<string, string> = {};
     headers.forEach((header, index) => {
       row[header] = values[index] ?? "";
@@ -57,10 +91,16 @@ export function parseCsvRows(text: string): Array<Record<string, string>> {
   });
 }
 
-export function parseCsvPointsToEntities(
+export type CsvPointParseResult = {
+  entities: NewEntity2D[];
+  skipped: number;
+  totalRows: number;
+};
+
+export function parseCsvPointsWithStats(
   text: string,
   options: CsvPointImportOptions = {},
-): NewEntity2D[] {
+): CsvPointParseResult {
   const rows = parseCsvRows(text);
   const xColumn = options.xColumn ?? "x";
   const yColumn = options.yColumn ?? "y";
@@ -68,11 +108,26 @@ export function parseCsvPointsToEntities(
   const idColumn = options.idColumn;
   const kind = options.kind ?? "sampling_point";
 
-  return rows.flatMap((row) => {
-    const x = Number(row[xColumn]);
-    const y = Number(row[yColumn]);
+  const entities: NewEntity2D[] = [];
+  let skipped = 0;
+
+  for (const row of rows) {
+    const rawX = row[xColumn];
+    const rawY = row[yColumn];
+    if (
+      rawX === undefined ||
+      rawX.trim() === "" ||
+      rawY === undefined ||
+      rawY.trim() === ""
+    ) {
+      skipped++;
+      continue;
+    }
+    const x = Number(rawX);
+    const y = Number(rawY);
     if (!Number.isFinite(x) || !Number.isFinite(y)) {
-      return [];
+      skipped++;
+      continue;
     }
 
     const properties: Record<string, unknown> = {
@@ -84,25 +139,44 @@ export function parseCsvPointsToEntities(
         return;
       }
       if (zColumn && key === zColumn) {
+        if (value.trim() === "") {
+          return;
+        }
         const z = Number(value);
-        properties.elevation = Number.isFinite(z) ? z : value;
+        if (Number.isFinite(z)) {
+          properties.elevation = z;
+        }
         return;
       }
       if (idColumn && key === idColumn) {
         properties.label = value;
         return;
       }
+      if (key === "kind" && options.kind !== undefined) {
+        return;
+      }
       properties[key] = value;
     });
 
-    return [
-      {
-        id: idColumn ? row[idColumn] || undefined : undefined,
-        type: "point",
-        coords: [x, y],
-        layer: options.layer,
-        properties,
-      } satisfies NewEntity2D,
-    ];
-  });
+    entities.push({
+      id: idColumn ? row[idColumn]?.trim() || undefined : undefined,
+      type: "point",
+      coords: [x, y],
+      layer: options.layer,
+      properties,
+    } satisfies NewEntity2D);
+  }
+
+  return {
+    entities,
+    skipped,
+    totalRows: rows.length,
+  };
+}
+
+export function parseCsvPointsToEntities(
+  text: string,
+  options: CsvPointImportOptions = {},
+): NewEntity2D[] {
+  return parseCsvPointsWithStats(text, options).entities;
 }

@@ -1,9 +1,11 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { SceneGraph } from "../core/SceneGraph.js";
-import type { Entity, Entity2D, EntityType } from "../core/types.js";
+import type { Entity, EntityType } from "../core/types.js";
 import { importDxfToSceneData } from "../parsers/dxfImport.js";
-import { exportDxfFromEntities } from "../parsers/DxfParser.js";
+import { exportDxfSelection } from "../parsers/dxfWriter.js";
 import type { CadSession } from "../session/index.js";
 import { normalizeLengthUnit, toMillimetres } from "./units.js";
 import { mcpJson } from "./mcpJson.js";
@@ -100,9 +102,9 @@ function parseEntityFilter(raw: unknown): EntityListFilter | undefined {
 }
 
 function filterEntities(
-  list: readonly Entity2D[],
+  list: readonly Entity[],
   filter?: EntityListFilter,
-): Entity2D[] {
+): Entity[] {
   let out = [...list];
   if (!filter) {
     return out;
@@ -117,12 +119,31 @@ function filterEntities(
     out = out.filter((e) => kset.has(e.type));
   }
   if (filter.layer !== undefined && filter.layer !== "") {
-    out = out.filter((e) => e.layer === filter.layer);
+    out = out.filter((e) => (e.layer ?? DEFAULT_LAYER) === filter.layer);
   }
   if (filter.color !== undefined && filter.color !== "") {
     out = out.filter((e) => e.properties?.color === filter.color);
   }
   return out;
+}
+
+const ENTITY_3D_TYPES = new Set<string>([
+  "box",
+  "sphere",
+  "cylinder",
+  "cone",
+  "torus",
+  "prism",
+  "revolution",
+  "boolean_result",
+]);
+
+function filterRequests3d(filter?: EntityListFilter): boolean {
+  if (!filter?.kind) {
+    return false;
+  }
+  const kinds = Array.isArray(filter.kind) ? filter.kind : [filter.kind];
+  return kinds.some((k) => ENTITY_3D_TYPES.has(k));
 }
 
 function filterVisibleEntities(
@@ -296,13 +317,29 @@ export function registerTools(server: McpServer, session: CadSession): void {
     },
     async (args) => {
       try {
+        const rawDelta = args.endAngle - args.startAngle;
+        if (Math.abs(rawDelta) <= 1e-12) {
+          return mcpJson({
+            success: false,
+            error: "Arc startAngle and endAngle must differ (non-zero sweep required)",
+          });
+        }
+        let endAngle = args.endAngle;
+        const twoPi = Math.PI * 2;
+        if (Math.abs(rawDelta) > twoPi + 1e-9) {
+          let sweep = ((rawDelta % twoPi) + twoPi) % twoPi;
+          if (sweep <= 1e-12) {
+            sweep = twoPi;
+          }
+          endAngle = args.startAngle + sweep;
+        }
         const unit = normalizeLengthUnit(args.unit);
         const cx = toMillimetres(args.cx, unit);
         const cy = toMillimetres(args.cy, unit);
         const radius = toMillimetres(args.radius, unit);
         const layer = ensureLayerForCreate(sceneGraph, args.layer);
         const id = sceneGraph.createArc(
-          [cx, cy, radius, args.startAngle, args.endAngle],
+          [cx, cy, radius, args.startAngle, endAngle],
           { layer },
         );
         return mcpJson({ success: true, entity_ids: [id] });
@@ -316,7 +353,7 @@ export function registerTools(server: McpServer, session: CadSession): void {
     "create_rectangle",
     {
       description:
-        "Axis-aligned rectangle: corner (x,y), width, height, optional cornerRadius. Lengths use `unit` (default mm). Y increases upward; (x,y) is the lower-left corner. Stored as coords [x,y,width,height] in mm; cornerRadius in properties.",
+        "Axis-aligned rectangle: corner (x,y), width, height, optional cornerRadius (must be <= min(width, height) / 2). Lengths use `unit` (default mm). Y increases upward; (x,y) is the lower-left corner. Stored as coords [x,y,width,height] in mm; cornerRadius in properties.",
       inputSchema: {
         x: z.number(),
         y: z.number(),
@@ -338,6 +375,13 @@ export function registerTools(server: McpServer, session: CadSession): void {
           args.cornerRadius !== undefined
             ? toMillimetres(args.cornerRadius, unit)
             : undefined;
+        const maxCornerRadius = Math.min(width, height) / 2;
+        if (cornerRadius !== undefined && cornerRadius > maxCornerRadius + 1e-9) {
+          return mcpJson({
+            success: false,
+            error: `cornerRadius (${cornerRadius}) cannot exceed half of the smaller dimension (${maxCornerRadius})`,
+          });
+        }
         const layer = ensureLayerForCreate(sceneGraph, args.layer);
         const id = sceneGraph.createRectangle([x, y, width, height], {
           layer,
@@ -355,9 +399,9 @@ export function registerTools(server: McpServer, session: CadSession): void {
     "create_polygon",
     {
       description:
-        "Create a polygon path from vertices. `closed` selects closed vs open stroke in preview (stored on entity properties). Points use `unit` (default mm).",
+        "Create a polygon path from at least 3 vertices. `closed` selects closed vs open stroke in preview (stored on entity properties). Points use `unit` (default mm).",
       inputSchema: {
-        points: z.array(pointSchema).min(1),
+        points: z.array(pointSchema).min(3),
         closed: z.boolean(),
         layer: z.string().optional(),
         unit: lengthUnitSchema,
@@ -386,9 +430,9 @@ export function registerTools(server: McpServer, session: CadSession): void {
     "create_polyline",
     {
       description:
-        "Create a polyline. If `closed` is true, stroke is closed in SVG preview. Points use `unit` (default mm).",
+        "Create a polyline from at least 2 points. If `closed` is true, stroke is closed in SVG preview. Points use `unit` (default mm).",
       inputSchema: {
-        points: z.array(pointSchema).min(1),
+        points: z.array(pointSchema).min(2),
         closed: z.boolean(),
         layer: z.string().optional(),
         unit: lengthUnitSchema,
@@ -486,20 +530,24 @@ export function registerTools(server: McpServer, session: CadSession): void {
     "list_entities",
     {
       description:
-        "List entities. Optional `filter`: { kind or type?, layer?, ids? } — kind/type is an EntityType string or array (point, line, circle, arc, rectangle, polygon, polyline).",
+        "List scene entities. Optional `filter`: { kind or type?, layer?, ids?, color? } — supports all 2D types (point, line, circle, arc, ellipse, rectangle, polygon, polyline, spline, text, mtext, leader, multileader, table, dimension, symbol, viewport) and 3D types when `include_3d` is true or a 3D kind is requested. Hidden layers are excluded unless `include_hidden` is true.",
       inputSchema: {
         filter: z.record(z.string(), z.unknown()).optional(),
+        include_3d: z.boolean().optional(),
+        include_hidden: z.boolean().optional(),
       },
     },
     async (args) => {
       try {
         const filter = parseEntityFilter(args.filter);
-        const list = filterEntities(
-          filterVisibleEntities(sceneGraph, sceneGraph.listEntities()).filter(
-            is2dEntity,
-          ),
-          filter,
-        );
+        let base = sceneGraph.listEntities();
+        if (args.include_hidden !== true) {
+          base = filterVisibleEntities(sceneGraph, base);
+        }
+        if (args.include_3d !== true && !filterRequests3d(filter)) {
+          base = base.filter(is2dEntity);
+        }
+        const list = filterEntities(base, filter);
         return mcpJson({
           success: true,
           data: { entities: list, count: list.length },
@@ -558,6 +606,7 @@ export function registerTools(server: McpServer, session: CadSession): void {
             error: `Entity not found: ${args.entity_id}`,
           });
         }
+        session.organizationManager.removeEntityFromGroups(args.entity_id);
         return mcpJson({ success: true, data: { deleted: args.entity_id } });
       } catch (err) {
         return toolError(err);
@@ -592,17 +641,27 @@ export function registerTools(server: McpServer, session: CadSession): void {
     "import_dxf",
     {
       description:
-        "Import DXF content (UTF-8 text or base64) into the scene: ensures layers exist and adds LINE, CIRCLE, ARC, POINT, LWPOLYLINE, and 2D POLYLINE entities (mm; arcs as radians internally).",
+        "Import DXF entities from UTF-8 text, base64, or a local DXF file `path` into the 2D scene. Coordinates are treated as mm, arcs use radians internally, and layer colors from TABLES/LAYER are preserved.",
       inputSchema: {
-        content: z.string().min(1),
+        content: z.string().min(1).optional(),
+        path: z.string().trim().min(1).optional(),
         encoding: z.enum(["utf8", "base64"]).optional(),
       },
     },
     async (args) => {
       try {
         let text = args.content;
+        if (!text && args.path) {
+          text = await readFile(args.path, "utf8");
+        }
+        if (!text) {
+          return mcpJson({
+            success: false,
+            error: "Either content or path must be provided",
+          });
+        }
         if (args.encoding === "base64") {
-          text = Buffer.from(args.content, "base64").toString("utf8");
+          text = Buffer.from(text, "base64").toString("utf8");
         }
         const result = importDxfToSceneData(text);
         if (!result.success) {
@@ -619,11 +678,19 @@ export function registerTools(server: McpServer, session: CadSession): void {
           imported,
           skippedTypes,
         } = result;
+        const layerColors = (
+          result as { layerColors?: Record<string, string> }
+        ).layerColors;
         for (const name of layerNames) {
-          try {
-            sceneGraph.createLayer(name, {});
-          } catch {
-            /* duplicate layer */
+          const color = layerColors?.[name];
+          if (!sceneGraph.getLayers().has(name)) {
+            try {
+              sceneGraph.createLayer(name, color ? { color } : {});
+            } catch {
+              /* duplicate layer */
+            }
+          } else if (color && !sceneGraph.getLayers().get(name)?.color) {
+            sceneGraph.setLayerColor(name, color);
           }
         }
         const entity_ids: string[] = [];
@@ -634,7 +701,11 @@ export function registerTools(server: McpServer, session: CadSession): void {
           success: true,
           entity_ids,
           warnings: parseWarnings.length ? parseWarnings : undefined,
-          data: { imported, skippedTypes },
+          data: {
+            imported,
+            skippedTypes,
+            ...(args.path ? { path: args.path } : {}),
+          },
         });
       } catch (err) {
         return toolError(err);
@@ -646,28 +717,60 @@ export function registerTools(server: McpServer, session: CadSession): void {
     "export_dxf",
     {
       description:
-        "Export 2D entities to DXF (internal mm). Optional entity_ids limits which entities are written.",
+        "Export AutoCAD 2010 DXF (mm). A nonempty entity_ids limits the selection; optional `path` writes the DXF directly to disk; hidden layers are excluded unless `include_hidden` is true. Returns the number actually written and reasons for skipped entities.",
       inputSchema: {
         entity_ids: z.array(z.string()).optional(),
+        path: z.string().trim().min(1).optional(),
+        include_hidden: z.boolean().optional(),
       },
     },
     async (args) => {
-      let list = [...sceneGraph.listEntities()].filter(is2dEntity);
-      if (args.entity_ids?.length) {
-        const set = new Set(args.entity_ids);
-        list = list.filter((e) => set.has(e.id));
+      try {
+        const includeHidden = args.include_hidden === true;
+        const allEntities = sceneGraph.listEntities();
+        const entities = includeHidden
+          ? allEntities
+          : filterVisibleEntities(sceneGraph, allEntities);
+        const layers = sceneGraph.listLayers().map((layer) => ({
+          name: layer.name,
+          color: layer.color,
+          visible: layer.visible,
+        }));
+        const exportFn = exportDxfSelection as (
+          entities: readonly Entity[],
+          entityIds?: readonly string[],
+          options?: {
+            layers?: Array<{ name: string; color?: string; visible?: boolean }>;
+            includeHidden?: boolean;
+          },
+        ) => ReturnType<typeof exportDxfSelection>;
+        const result = exportFn(entities, args.entity_ids, {
+          layers,
+          includeHidden,
+        });
+        if (args.path) {
+          const dir = dirname(args.path);
+          if (dir && dir !== ".") {
+            await mkdir(dir, { recursive: true });
+          }
+          await writeFile(args.path, result.dxf, "utf8");
+        }
+        const bytes = Buffer.from(result.dxf, "utf8");
+        return mcpJson({
+          success: true,
+          warnings: result.skipped_entities.length
+            ? ["Some entities were not exported; see data.skipped_entities."]
+            : undefined,
+          data: {
+            ...result,
+            dxf_base64: bytes.toString("base64"),
+            byte_length: bytes.length,
+            ...(args.path ? { path: args.path } : {}),
+          },
+        });
+      } catch (err) {
+        return toolError(err);
       }
-      const dxf = exportDxfFromEntities(list);
-      const dxf_base64 = Buffer.from(dxf, "utf8").toString("base64");
-      return mcpJson({
-        success: true,
-        data: {
-          dxf,
-          dxf_base64,
-          byte_length: Buffer.byteLength(dxf, "utf8"),
-          entity_count: list.length,
-        },
-      });
     },
   );
 

@@ -2,23 +2,296 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import type { DrawingRecord, Entity, ProjectExtent } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
 import { readDrawingTemplate } from "../resources/templates.js";
+import { is2dEntity } from "../utils/entityKinds.js";
+import { buildPdfFromSvg } from "../utils/pdfWriter.js";
 import { mcpJson } from "./mcpJson.js";
 
 const pointSchema = z.object({ x: z.number(), y: z.number() });
+const SAFE_TEMPLATE_FILENAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]*\.json$/;
+const MAX_GRID_LINES_PER_AXIS = 200;
+const MAX_TOTAL_GRID_LINES = 400;
 
 function toolError(err: unknown): ReturnType<typeof mcpJson> {
   const msg = err instanceof Error ? err.message : String(err);
   return mcpJson({ success: false, error: msg });
 }
 
-function ensureLayer(session: CadSession, layer?: string): string {
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function assertDrawingExists(session: CadSession, drawingId: string): DrawingRecord {
+  const drawing = session.drawingManager.getDrawing(drawingId);
+  if (!drawing) {
+    throw new Error(`Drawing not found: ${drawingId}`);
+  }
+  return drawing;
+}
+
+function assertLayerUnlocked(session: CadSession, layer?: string): string {
   const name = layer && layer !== "" ? layer : "map_layout";
+  const existing = session.sceneGraph.getLayers().get(name);
+  if (existing?.locked) {
+    throw new Error(`Layer "${name}" is locked`);
+  }
+  return name;
+}
+
+function ensureLayer(session: CadSession, layer?: string): string {
+  const name = assertLayerUnlocked(session, layer);
   if (!session.sceneGraph.getLayers().has(name)) {
     session.sceneGraph.createLayer(name, { color: "#666666" });
   }
   return name;
+}
+
+function normalizeAndValidateTemplateName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) {
+    throw new Error("Template name must be a non-empty string");
+  }
+  if (
+    trimmed.includes("..") ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("\0") ||
+    trimmed.includes(":")
+  ) {
+    throw new Error(
+      `Invalid template name "${rawName}": path traversal and directory separators are not allowed`,
+    );
+  }
+  const normalized = trimmed.endsWith(".json") ? trimmed : `${trimmed}.json`;
+  if (!SAFE_TEMPLATE_FILENAME.test(normalized)) {
+    throw new Error(
+      `Invalid template name "${rawName}": must be a valid .json template filename`,
+    );
+  }
+  return normalized;
+}
+
+function sanitizeDrawingName(name: string): string {
+  return name
+    .trim()
+    .replace(/[^\p{L}\p{N}_-]+/gu, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function buildUniqueDrawingFilename(
+  drawingName: string,
+  drawingId: string,
+  index: number,
+  ext: string,
+  usedNames: Set<string>,
+): string {
+  const base = sanitizeDrawingName(drawingName) || "drawing";
+  const shortId =
+    drawingId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8) || String(index + 1);
+  let candidate = `${base}_${index + 1}_${shortId}.${ext}`;
+  let suffix = 1;
+  while (usedNames.has(candidate.toLowerCase())) {
+    candidate = `${base}_${index + 1}_${shortId}_${suffix++}.${ext}`;
+  }
+  usedNames.add(candidate.toLowerCase());
+  return candidate;
+}
+
+function extractViewExtent(drawing: DrawingRecord): ProjectExtent | undefined {
+  for (const view of drawing.views) {
+    const ext = view.options?.extent as Partial<ProjectExtent> | undefined;
+    if (
+      ext &&
+      typeof ext.minX === "number" &&
+      typeof ext.minY === "number" &&
+      typeof ext.maxX === "number" &&
+      typeof ext.maxY === "number" &&
+      Number.isFinite(ext.minX) &&
+      Number.isFinite(ext.minY) &&
+      Number.isFinite(ext.maxX) &&
+      Number.isFinite(ext.maxY)
+    ) {
+      return {
+        minX: Math.min(ext.minX, ext.maxX),
+        minY: Math.min(ext.minY, ext.maxY),
+        maxX: Math.max(ext.minX, ext.maxX),
+        maxY: Math.max(ext.minY, ext.maxY),
+      };
+    }
+  }
+  return undefined;
+}
+
+function entity2dBBox(entity: Entity): ProjectExtent | null {
+  if (!is2dEntity(entity) || entity.coords.length < 2) {
+    return null;
+  }
+  const c = entity.coords;
+  switch (entity.type) {
+    case "circle": {
+      const [cx, cy, r = 0] = c;
+      return { minX: cx - r, minY: cy - r, maxX: cx + r, maxY: cy + r };
+    }
+    case "arc": {
+      const [cx, cy, r = 0] = c;
+      return { minX: cx - r, minY: cy - r, maxX: cx + r, maxY: cy + r };
+    }
+    case "ellipse": {
+      const [cx, cy, rx = 0, ry = 0] = c;
+      const r = Math.max(Math.abs(rx), Math.abs(ry));
+      return { minX: cx - r, minY: cy - r, maxX: cx + r, maxY: cy + r };
+    }
+    case "rectangle": {
+      const [x, y, w = 0, h = 0] = c;
+      return {
+        minX: Math.min(x, x + w),
+        minY: Math.min(y, y + h),
+        maxX: Math.max(x, x + w),
+        maxY: Math.max(y, y + h),
+      };
+    }
+    case "point":
+    case "text":
+    case "mtext":
+    case "symbol": {
+      const [x, y] = c;
+      return { minX: x, minY: y, maxX: x, maxY: y };
+    }
+    default: {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (let i = 0; i + 1 < c.length; i += 2) {
+        if (c[i] < minX) minX = c[i];
+        if (c[i] > maxX) maxX = c[i];
+        if (c[i + 1] < minY) minY = c[i + 1];
+        if (c[i + 1] > maxY) maxY = c[i + 1];
+      }
+      if (!Number.isFinite(minX)) return null;
+      return { minX, minY, maxX, maxY };
+    }
+  }
+}
+
+function bboxesIntersect(a: ProjectExtent, b: ProjectExtent): boolean {
+  return (
+    a.maxX >= b.minX &&
+    a.minX <= b.maxX &&
+    a.maxY >= b.minY &&
+    a.minY <= b.maxY
+  );
+}
+
+function selectEntitiesForDrawing(
+  session: CadSession,
+  drawing: DrawingRecord,
+): Entity[] {
+  const hiddenLayers = new Set<string>();
+  for (const [name, layer] of session.sceneGraph.getLayers()) {
+    if (!layer.visible) {
+      hiddenLayers.add(name);
+    }
+  }
+
+  const thisAnnotations = new Set(drawing.annotations);
+  const otherAnnotations = new Set<string>();
+  for (const other of session.drawingManager.listDrawings()) {
+    if (other.id === drawing.id) continue;
+    for (const annId of other.annotations) {
+      if (!thisAnnotations.has(annId)) {
+        otherAnnotations.add(annId);
+      }
+    }
+  }
+
+  const hasSceneView =
+    drawing.views.length === 0 ||
+    drawing.views.some((v) => v.sourceId === "scene");
+  const explicitSources = hasSceneView
+    ? null
+    : new Set(drawing.views.map((v) => v.sourceId));
+  const viewExtent = extractViewExtent(drawing);
+
+  return session.sceneGraph.listEntities().filter((entity) => {
+    if (entity.layer && hiddenLayers.has(entity.layer)) {
+      return false;
+    }
+    if (thisAnnotations.has(entity.id)) {
+      return true;
+    }
+    if (otherAnnotations.has(entity.id)) {
+      return false;
+    }
+    if (explicitSources) {
+      return explicitSources.has(entity.id);
+    }
+    if (viewExtent) {
+      const box = entity2dBBox(entity);
+      if (box && !bboxesIntersect(box, viewExtent)) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+function renderDrawingContentSvg(
+  session: CadSession,
+  drawingId: string,
+): { drawing: DrawingRecord; svg: string } {
+  const drawing = assertDrawingExists(session, drawingId);
+  const entities = selectEntitiesForDrawing(session, drawing);
+  const svg = session.renderer.renderSvg(entities);
+  return { drawing, svg };
+}
+
+function renderDrawingSummarySvg(
+  session: CadSession,
+  drawingId: string,
+): string {
+  const { drawing, svg } = renderDrawingContentSvg(session, drawingId);
+  const summary = [
+    `Drawing: ${drawing.name}`,
+    `Template: ${drawing.template ?? "none"}`,
+    `Sheet: ${drawing.sheetSize ?? "unspecified"}`,
+    `Views: ${drawing.views.length}`,
+    `Annotations: ${drawing.annotations.length}`,
+  ].join(" | ");
+
+  // Position summary text safely inside the rendered SVG's viewBox
+  const vbMatch =
+    /viewBox="([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)"/.exec(
+      svg,
+    );
+  const ox = vbMatch ? Number(vbMatch[1]) : 0;
+  const oy = vbMatch ? Number(vbMatch[2]) : 0;
+  const w = vbMatch ? Number(vbMatch[3]) : 100;
+  const h = vbMatch ? Number(vbMatch[4]) : 100;
+
+  const fontSize = Math.max(1, Math.min(w, h) * 0.03);
+  const textX = ox + Math.max(1, w * 0.015);
+  const textY = oy + fontSize * 1.3;
+
+  return svg.replace(
+    "</svg>",
+    `<text x="${textX}" y="${textY}" font-size="${fontSize}" fill="#444">${escapeXml(summary)}</text></svg>`,
+  );
+}
+
+function formatGridTick(value: number): string {
+  if (Math.abs(value - Math.round(value)) < 1e-6) {
+    return String(Math.round(value));
+  }
+  return Number(value.toFixed(4)).toString();
 }
 
 export const MAP_DRAWING_TOOL_NAMES = [
@@ -31,53 +304,6 @@ export const MAP_DRAWING_TOOL_NAMES = [
   "batch_generate_svg",
   "batch_generate_pdf",
 ] as const;
-
-function minimalPdf(text: string): string {
-  const safe = text.replace(/[()\\]/g, "");
-  const stream = `BT /F1 12 Tf 72 720 Td (${safe}) Tj ET`;
-  return `%PDF-1.4
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj
-4 0 obj << /Length ${stream.length} >> stream
-${stream}
-endstream endobj
-5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj
-xref
-0 6
-0000000000 65535 f 
-0000000010 00000 n 
-0000000060 00000 n 
-0000000117 00000 n 
-0000000243 00000 n 
-0000000337 00000 n 
-trailer << /Size 6 /Root 1 0 R >>
-startxref
-407
-%%EOF`;
-}
-
-function renderDrawingSummarySvg(
-  session: CadSession,
-  drawingId: string,
-): string {
-  const drawing = session.drawingManager.getDrawing(drawingId);
-  if (!drawing) {
-    throw new Error(`Drawing not found: ${drawingId}`);
-  }
-  const svg = session.renderer.renderSvg(session.sceneGraph.listEntities());
-  const summary = [
-    `Drawing: ${drawing.name}`,
-    `Template: ${drawing.template ?? "none"}`,
-    `Sheet: ${drawing.sheetSize ?? "unspecified"}`,
-    `Views: ${drawing.views.length}`,
-    `Annotations: ${drawing.annotations.length}`,
-  ].join(" | ");
-  return svg.replace(
-    "</svg>",
-    `<text x="4" y="12" font-size="6" fill="#444">${summary}</text></svg>`,
-  );
-}
 
 export function registerMapDrawingTools(
   server: McpServer,
@@ -101,10 +327,7 @@ export function registerMapDrawingTools(
           args.name,
           args.template ?? "resource-map",
         );
-        const withSheet = session.drawingManager.setSheetSize(
-          drawing.id,
-          args.sheet_size,
-        );
+        session.drawingManager.setSheetSize(drawing.id, args.sheet_size);
         const georef = session.sceneGraph.getGeoReference();
         const viewport = session.drawingManager.addView(
           drawing.id,
@@ -118,10 +341,11 @@ export function registerMapDrawingTools(
             margin: args.margin ?? 20,
           },
         );
+        const latestDrawing = session.drawingManager.getDrawing(drawing.id)!;
         return mcpJson({
           success: true,
           data: {
-            drawing: withSheet,
+            drawing: latestDrawing,
             viewport,
             georef,
           },
@@ -146,17 +370,31 @@ export function registerMapDrawingTools(
     },
     async (args) => {
       try {
-        const template = await readDrawingTemplate(args.template_name);
-        session.drawingManager.setTemplate(args.drawing_id, args.template_name);
-        const drawing = session.drawingManager.setLayoutOptions(args.drawing_id, {
+        assertDrawingExists(session, args.drawing_id);
+        const normalizedTemplateName = normalizeAndValidateTemplateName(
+          args.template_name,
+        );
+        const template = await readDrawingTemplate(normalizedTemplateName);
+        session.drawingManager.setTemplate(args.drawing_id, normalizedTemplateName);
+        if (
+          typeof template.paperSize === "string" &&
+          template.paperSize.trim() !== ""
+        ) {
+          session.drawingManager.setSheetSize(
+            args.drawing_id,
+            template.paperSize.trim(),
+          );
+        }
+        session.drawingManager.setLayoutOptions(args.drawing_id, {
           template,
           title: args.title,
           figureNo: args.figure_no,
         });
         session.drawingManager.setExportOptions(args.drawing_id, {
           preferredFormat: "svg",
-          templateName: args.template_name,
+          templateName: normalizedTemplateName,
         });
+        const drawing = session.drawingManager.getDrawing(args.drawing_id)!;
         return mcpJson({ success: true, data: { drawing, template } });
       } catch (err) {
         return toolError(err);
@@ -177,16 +415,18 @@ export function registerMapDrawingTools(
     },
     async (args) => {
       try {
+        assertDrawingExists(session, args.drawing_id);
         const layer = ensureLayer(session, args.layer);
+        const size = args.size ?? 10;
         const symbolId = session.sceneGraph.addEntity({
           type: "symbol",
-          coords: [args.position.x, args.position.y, args.size ?? 10],
+          coords: [args.position.x, args.position.y, size],
           layer,
-          properties: { kind: "north_arrow", size: args.size ?? 10 },
+          properties: { kind: "north_arrow", size },
         });
         const textId = session.sceneGraph.addEntity({
           type: "text",
-          coords: [args.position.x, args.position.y + (args.size ?? 10) + 3],
+          coords: [args.position.x, args.position.y + size + 3],
           layer,
           properties: { content: "N", kind: "north_arrow_label" },
         });
@@ -214,6 +454,7 @@ export function registerMapDrawingTools(
     },
     async (args) => {
       try {
+        assertDrawingExists(session, args.drawing_id);
         const layer = ensureLayer(session, args.layer);
         const segments = args.segments ?? 4;
         const ids: string[] = [];
@@ -261,6 +502,7 @@ export function registerMapDrawingTools(
     },
     async (args) => {
       try {
+        assertDrawingExists(session, args.drawing_id);
         const layer = ensureLayer(session, args.layer);
         const id = session.sceneGraph.addEntity({
           type: "mtext",
@@ -300,30 +542,95 @@ export function registerMapDrawingTools(
     },
     async (args) => {
       try {
-        const layer = ensureLayer(session, args.layer);
-        const extent = args.extent ?? session.sceneGraph.getGeoReference().extent;
-        if (!extent) {
-          return mcpJson({ success: false, error: "An extent is required to generate a coordinate grid" });
+        assertDrawingExists(session, args.drawing_id);
+        assertLayerUnlocked(session, args.layer);
+        const rawExtent = args.extent ?? session.sceneGraph.getGeoReference().extent;
+        if (!rawExtent) {
+          return mcpJson({
+            success: false,
+            error: "An extent is required to generate a coordinate grid",
+          });
         }
-        const ids: string[] = [];
-        for (let x = extent.minX; x <= extent.maxX; x += args.spacing) {
-          ids.push(
+        const extent: ProjectExtent = {
+          minX: Math.min(rawExtent.minX, rawExtent.maxX),
+          minY: Math.min(rawExtent.minY, rawExtent.maxY),
+          maxX: Math.max(rawExtent.minX, rawExtent.maxX),
+          maxY: Math.max(rawExtent.minY, rawExtent.maxY),
+        };
+        const xCount = Math.floor((extent.maxX - extent.minX) / args.spacing + 1e-9) + 1;
+        const yCount = Math.floor((extent.maxY - extent.minY) / args.spacing + 1e-9) + 1;
+        if (
+          xCount > MAX_GRID_LINES_PER_AXIS ||
+          yCount > MAX_GRID_LINES_PER_AXIS ||
+          xCount + yCount > MAX_TOTAL_GRID_LINES
+        ) {
+          throw new Error(
+            `Coordinate grid exceeds maximum line limit (${xCount} x-lines + ${yCount} y-lines > ${MAX_TOTAL_GRID_LINES}); increase spacing.`,
+          );
+        }
+
+        const layer = ensureLayer(session, args.layer);
+        const lineIds: string[] = [];
+        const labelIds: string[] = [];
+        const labelOffset = Math.max(args.spacing * 0.12, 1);
+
+        for (let i = 0; i < xCount; i++) {
+          const x = extent.minX + i * args.spacing;
+          lineIds.push(
             session.sceneGraph.createLine([x, extent.minY, x, extent.maxY], {
               layer,
-              properties: { kind: "coordinate_grid", axis: "x" },
+              properties: { kind: "coordinate_grid", axis: "x", value: x },
+            }),
+          );
+          labelIds.push(
+            session.sceneGraph.addEntity({
+              type: "text",
+              coords: [x, extent.minY - labelOffset],
+              layer,
+              properties: {
+                kind: "coordinate_grid_label",
+                axis: "x",
+                value: x,
+                content: formatGridTick(x),
+              },
             }),
           );
         }
-        for (let y = extent.minY; y <= extent.maxY; y += args.spacing) {
-          ids.push(
+        for (let j = 0; j < yCount; j++) {
+          const y = extent.minY + j * args.spacing;
+          lineIds.push(
             session.sceneGraph.createLine([extent.minX, y, extent.maxX, y], {
               layer,
-              properties: { kind: "coordinate_grid", axis: "y" },
+              properties: { kind: "coordinate_grid", axis: "y", value: y },
+            }),
+          );
+          labelIds.push(
+            session.sceneGraph.addEntity({
+              type: "text",
+              coords: [extent.minX - labelOffset, y],
+              layer,
+              properties: {
+                kind: "coordinate_grid_label",
+                axis: "y",
+                value: y,
+                content: formatGridTick(y),
+              },
             }),
           );
         }
+
+        const ids = [...lineIds, ...labelIds];
         ids.forEach((id) => session.drawingManager.addAnnotation(args.drawing_id, id));
-        return mcpJson({ success: true, entity_ids: ids, data: { count: ids.length } });
+        return mcpJson({
+          success: true,
+          entity_ids: ids,
+          data: {
+            count: ids.length,
+            line_count: lineIds.length,
+            label_count: labelIds.length,
+            extent,
+          },
+        });
       } catch (err) {
         return toolError(err);
       }
@@ -342,16 +649,28 @@ export function registerMapDrawingTools(
     },
     async (args) => {
       try {
+        // Validate all drawing IDs before writing any output files
+        const drawings = args.drawing_ids.map((id) =>
+          assertDrawingExists(session, id),
+        );
         await mkdir(args.output_dir, { recursive: true });
         const files: string[] = [];
-        for (const drawingId of args.drawing_ids) {
-          const drawing = session.drawingManager.getDrawing(drawingId);
-          if (!drawing) {
-            throw new Error(`Drawing not found: ${drawingId}`);
-          }
-          const filename = `${drawing.name.replace(/[^a-z0-9_-]+/gi, "_") || drawing.id}.svg`;
+        const usedNames = new Set<string>();
+        for (let i = 0; i < drawings.length; i++) {
+          const drawing = drawings[i];
+          const filename = buildUniqueDrawingFilename(
+            drawing.name,
+            drawing.id,
+            i,
+            "svg",
+            usedNames,
+          );
           const filePath = path.join(args.output_dir, filename);
-          await writeFile(filePath, renderDrawingSummarySvg(session, drawingId), "utf8");
+          await writeFile(
+            filePath,
+            renderDrawingSummarySvg(session, drawing.id),
+            "utf8",
+          );
           files.push(filePath);
         }
         return mcpJson({ success: true, data: { files, count: files.length } });
@@ -365,7 +684,7 @@ export function registerMapDrawingTools(
     "batch_generate_pdf",
     {
       description:
-        "Generate summary PDF files for one or more drawings and write them into an output directory.",
+        "Generate PDF files for one or more drawings and write them into an output directory.",
       inputSchema: {
         drawing_ids: z.array(z.string()).min(1),
         output_dir: z.string().min(1),
@@ -373,23 +692,36 @@ export function registerMapDrawingTools(
     },
     async (args) => {
       try {
+        // Validate all drawing IDs before writing any output files
+        const drawings = args.drawing_ids.map((id) =>
+          assertDrawingExists(session, id),
+        );
         await mkdir(args.output_dir, { recursive: true });
         const files: string[] = [];
-        for (const drawingId of args.drawing_ids) {
-          const drawing = session.drawingManager.getDrawing(drawingId);
-          if (!drawing) {
-            throw new Error(`Drawing not found: ${drawingId}`);
-          }
-          const filename = `${drawing.name.replace(/[^a-z0-9_-]+/gi, "_") || drawing.id}.pdf`;
-          const filePath = path.join(args.output_dir, filename);
-          const summary = [
+        const usedNames = new Set<string>();
+        for (let i = 0; i < drawings.length; i++) {
+          const drawing = drawings[i];
+          const filename = buildUniqueDrawingFilename(
             drawing.name,
-            drawing.template ?? "no-template",
-            drawing.sheetSize ?? "no-sheet",
-            `views:${drawing.views.length}`,
-            `annotations:${drawing.annotations.length}`,
-          ].join(" | ");
-          await writeFile(filePath, minimalPdf(summary), "utf8");
+            drawing.id,
+            i,
+            "pdf",
+            usedNames,
+          );
+          const filePath = path.join(args.output_dir, filename);
+          const { svg } = renderDrawingContentSvg(session, drawing.id);
+          const pdfBuffer = await buildPdfFromSvg({
+            title: drawing.name,
+            svg,
+            sheetSize: drawing.sheetSize,
+            summaryLines: [
+              `Template: ${drawing.template ?? "none"}`,
+              `Sheet: ${drawing.sheetSize ?? "unspecified"}`,
+              `Views: ${drawing.views.length}`,
+              `Annotations: ${drawing.annotations.length}`,
+            ],
+          });
+          await writeFile(filePath, pdfBuffer);
           files.push(filePath);
         }
         return mcpJson({ success: true, data: { files, count: files.length } });
