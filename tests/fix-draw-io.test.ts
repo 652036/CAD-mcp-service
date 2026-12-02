@@ -259,6 +259,31 @@ test("HIGH-09: computeBBox handles rotated ellipse accurately", () => {
   assert.ok(Math.abs(bbox.maxY - 20) < 1e-6, `Expected maxY=20, got ${bbox.maxY}`);
 });
 
+test("SEC: extreme finite arc angles use bounded preview normalization", () => {
+  const arc: Entity2D = {
+    id: "extreme-angle-arc",
+    type: "arc",
+    coords: [0, 0, 10, 1e308, -1e308],
+  };
+
+  const bbox = computeBBox([arc]);
+  assert.ok(bbox, "Extreme finite angles must produce bounded arc bounds");
+  assert.ok(
+    Object.values(bbox).every(Number.isFinite),
+    "Extreme finite angles must not produce non-finite bounds",
+  );
+
+  const computedBoundsSvg = entitiesToSvg([arc]);
+  assert.match(computedBoundsSvg, /<path\b/, "Extreme finite angles must remain renderable");
+  assert.doesNotMatch(computedBoundsSvg, /(?:NaN|Infinity)/, "Computed preview must stay finite");
+
+  const fixedBoundsSvg = entitiesToSvg([arc], {
+    viewportBounds: { minX: -20, minY: -20, maxX: 20, maxY: 20 },
+  });
+  assert.match(fixedBoundsSvg, /<path\b/, "Viewport rendering must normalize the same arc");
+  assert.doesNotMatch(fixedBoundsSvg, /(?:NaN|Infinity)/, "Viewport preview must stay finite");
+});
+
 test("HIGH-19: SVG arc uses sweep-flag=0 and bulges outward in PNG", async () => {
   const arc: Entity2D = {
     id: "a1",

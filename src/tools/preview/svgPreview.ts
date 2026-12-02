@@ -1,6 +1,52 @@
 import type { Entity2D } from "../../core/types.js";
 
 const FONT_FAMILY = "Microsoft YaHei, SimHei, PingFang SC, Noto Sans CJK SC, Arial, sans-serif";
+const TWO_PI = Math.PI * 2;
+
+interface ResolvedArcAngles {
+  startAngle: number;
+  endAngle: number;
+  sweep: number;
+}
+
+function resolveArcAngles(startAngle: number, endAngle: number): ResolvedArcAngles | null {
+  if (!Number.isFinite(startAngle) || !Number.isFinite(endAngle)) {
+    return null;
+  }
+
+  const startRemainder = startAngle % TWO_PI;
+  const endRemainder = endAngle % TWO_PI;
+  const normalizedStart = startRemainder < 0 ? startRemainder + TWO_PI : startRemainder;
+  const normalizedEnd = endRemainder < 0 ? endRemainder + TWO_PI : endRemainder;
+  const rawSweep = endAngle - startAngle;
+  let sweep: number;
+
+  if (Number.isFinite(rawSweep)) {
+    sweep = rawSweep >= TWO_PI ? TWO_PI : rawSweep % TWO_PI;
+    if (sweep <= 0) {
+      sweep += TWO_PI;
+    }
+  } else {
+    sweep = (normalizedEnd - normalizedStart + TWO_PI) % TWO_PI;
+    if (sweep <= 0) {
+      sweep = TWO_PI;
+    }
+  }
+
+  const resolvedEnd = normalizedStart + sweep;
+  if (
+    !Number.isFinite(normalizedStart) ||
+    !Number.isFinite(normalizedEnd) ||
+    !Number.isFinite(sweep) ||
+    !Number.isFinite(resolvedEnd) ||
+    sweep <= 0 ||
+    sweep > TWO_PI
+  ) {
+    return null;
+  }
+
+  return { startAngle: normalizedStart, endAngle: resolvedEnd, sweep };
+}
 
 function escapeXml(s: string): string {
   return s
@@ -196,15 +242,13 @@ export function computeBBox(entities: readonly Entity2D[]): BBox | null {
           const cx = c[0];
           const cy = c[1];
           const radius = Math.abs(c[2]);
-          const t0 = c[3];
-          const t1 = c[4];
-          const steps = 32;
-          let delta = t1 - t0;
-          while (delta <= 0) {
-            delta += Math.PI * 2;
+          const angles = resolveArcAngles(c[3], c[4]);
+          if (!angles) {
+            break;
           }
+          const steps = 32;
           for (let i = 0; i <= steps; i++) {
-            const t = t0 + (delta * i) / steps;
+            const t = angles.startAngle + (angles.sweep * i) / steps;
             add(cx + radius * Math.cos(t), cy + radius * Math.sin(t));
           }
         }
@@ -337,24 +381,24 @@ function arcPath(
   a0: number,
   a1: number,
   yFlip: (y: number) => number,
-): string {
-  let delta = a1 - a0;
-  while (delta <= 0) {
-    delta += Math.PI * 2;
+): string | null {
+  const angles = resolveArcAngles(a0, a1);
+  if (!angles) {
+    return null;
   }
   // Handle near-full-circle arcs cleanly with two semicircles
-  if (delta >= Math.PI * 2 - 1e-6) {
-    const x0 = cx + r * Math.cos(a0);
-    const y0 = yFlip(cy + r * Math.sin(a0));
-    const xm = cx + r * Math.cos(a0 + Math.PI);
-    const ym = yFlip(cy + r * Math.sin(a0 + Math.PI));
+  if (angles.sweep >= TWO_PI - 1e-6) {
+    const x0 = cx + r * Math.cos(angles.startAngle);
+    const y0 = yFlip(cy + r * Math.sin(angles.startAngle));
+    const xm = cx + r * Math.cos(angles.startAngle + Math.PI);
+    const ym = yFlip(cy + r * Math.sin(angles.startAngle + Math.PI));
     return `M ${x0} ${y0} A ${r} ${r} 0 1 0 ${xm} ${ym} A ${r} ${r} 0 1 0 ${x0} ${y0}`;
   }
-  const large = delta > Math.PI ? 1 : 0;
-  const x0 = cx + r * Math.cos(a0);
-  const y0 = yFlip(cy + r * Math.sin(a0));
-  const x1 = cx + r * Math.cos(a1);
-  const y1 = yFlip(cy + r * Math.sin(a1));
+  const large = angles.sweep > Math.PI ? 1 : 0;
+  const x0 = cx + r * Math.cos(angles.startAngle);
+  const y0 = yFlip(cy + r * Math.sin(angles.startAngle));
+  const x1 = cx + r * Math.cos(angles.endAngle);
+  const y1 = yFlip(cy + r * Math.sin(angles.endAngle));
   // Internal arc convention is mathematical Y-up CCW. After yFlip to SVG Y-down,
   // CCW remains counter-clockwise in screen space -> sweep-flag = 0.
   return `M ${x0} ${y0} A ${r} ${r} 0 ${large} 0 ${x1} ${y1}`;
@@ -475,9 +519,12 @@ function renderDimensionSvg(
     elems.push(
       `<line x1="${vx}" y1="${svy}" x2="${p2x}" y2="${yFlip(p2y)}" stroke="${escapeXml(dimStroke)}" stroke-width="${sw * 0.8}"/>`,
     );
-    elems.push(
-      `<path d="${escapeXml(arcPath(vx, vy, r, a1, a2, yFlip))}" fill="none" stroke="${escapeXml(dimStroke)}" stroke-width="${sw}"/>`,
-    );
+    const angularPath = arcPath(vx, vy, r, a1, a2, yFlip);
+    if (angularPath) {
+      elems.push(
+        `<path d="${escapeXml(angularPath)}" fill="none" stroke="${escapeXml(dimStroke)}" stroke-width="${sw}"/>`,
+      );
+    }
     const midA = a1 + (a2 - a1) / 2;
     const lx = vx + (r + fontSize) * Math.cos(midA);
     const ly = yFlip(vy + (r + fontSize) * Math.sin(midA));
@@ -801,9 +848,12 @@ export function entitiesToSvg(
         break;
       case "arc":
         if (c.length >= 5) {
-          parts.push(
-            `<path d="${escapeXml(arcPath(c[0], c[1], c[2], c[3], c[4], yFlip))}" fill="none" stroke="${escapeXml(strokeColor)}" stroke-width="${sw}"${dashAttr}/>`,
-          );
+          const path = arcPath(c[0], c[1], c[2], c[3], c[4], yFlip);
+          if (path) {
+            parts.push(
+              `<path d="${escapeXml(path)}" fill="none" stroke="${escapeXml(strokeColor)}" stroke-width="${sw}"${dashAttr}/>`,
+            );
+          }
         }
         break;
       case "rectangle": {
