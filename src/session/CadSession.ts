@@ -78,6 +78,13 @@ export class CadSession {
   }
 
   restoreSnapshot(snapshot: CadSessionSnapshotWithRastersV1): void {
+    this.restoreSnapshotState(snapshot, false);
+  }
+
+  private restoreSnapshotState(
+    snapshot: CadSessionSnapshotWithRastersV1,
+    preserveApprovedRasterPaths: boolean,
+  ): void {
     if (snapshot.version !== 1) {
       throw new Error(`Unsupported session snapshot version: ${snapshot.version}`);
     }
@@ -87,7 +94,9 @@ export class CadSession {
     this.organizationManager.restoreState(snapshot.organization);
     this.assemblyManager.restoreState(snapshot.assemblies);
     this.drawingManager.restoreState(snapshot.drawings);
-    this.rasterStore.restoreSnapshot(snapshot.rasters ?? []);
+    this.rasterStore.restoreSnapshot(snapshot.rasters ?? [], {
+      preserveApprovedPaths: preserveApprovedRasterPaths,
+    });
   }
 
   beginTransaction(): void {
@@ -109,7 +118,7 @@ export class CadSession {
       throw new Error("No active transaction");
     }
     const entry = this.txnStack.pop()!;
-    this.restoreSnapshot(entry.snapshot);
+    this.restoreSnapshotState(entry.snapshot, true);
     if (this.undoStack.length > entry.undoDepth) {
       this.undoStack.length = entry.undoDepth;
     }
@@ -126,7 +135,7 @@ export class CadSession {
       throw new Error("Nothing to undo");
     }
     this.redoStack.push(this.exportSnapshot());
-    this.restoreSnapshot(this.undoStack.pop()!);
+    this.restoreSnapshotState(this.undoStack.pop()!, true);
   }
 
   redo(): void {
@@ -134,7 +143,7 @@ export class CadSession {
       throw new Error("Nothing to redo");
     }
     this.undoStack.push(this.exportSnapshot());
-    this.restoreSnapshot(this.redoStack.pop()!);
+    this.restoreSnapshotState(this.redoStack.pop()!, true);
   }
 
   getUndoRedoDepths(): { undo: number; redo: number } {
