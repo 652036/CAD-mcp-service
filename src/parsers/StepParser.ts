@@ -522,10 +522,13 @@ function tryImportStepWithOcct(oc: OcctAny, text: string): NewEntity3D[] | null 
   }
 }
 
-function parseIsoStepPureJs(text: string): NewEntity3D[] {
-  // STEP comments are never part of the exchange structure. Remove them before
-  // applying the constrained entity regexes so comments cannot inject entities.
-  const canonicalText = text.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, " ");
+function withoutStepComments(text: string): string {
+  return text.replace(/'(?:''|[^'])*'|\/\*[\s\S]*?(?:\*\/|$)/g, (token) =>
+    token.startsWith("/*") ? " " : token,
+  );
+}
+
+function parseIsoStepPureJs(canonicalText: string): NewEntity3D[] {
   const points = new Map<string, [number, number, number]>();
   const placements = new Map<string, [number, number, number]>();
 
@@ -756,15 +759,16 @@ export function parseStepLikeContent(
   if (trimmed.includes("ISO-10303-21")) {
     // CAD-MCP comments are export hints only. Imported geometry and metrics must come
     // from the canonical STEP body, regardless of who produced the file.
+    const canonical = withoutStepComments(trimmed);
     const oc = resolveOcctModuleSync(geometryEngine);
     if (oc) {
-      const occtSolids = tryImportStepWithOcct(oc, trimmed);
+      const occtSolids = tryImportStepWithOcct(oc, canonical);
       if (occtSolids && occtSolids.length > 0) {
         return occtSolids;
       }
     }
     // Pure-JS ISO-10303-21 STEP parser (explicit CSG primitives only; never collapses B-Rep points to a box)
-    const isoSolids = parseIsoStepPureJs(trimmed);
+    const isoSolids = parseIsoStepPureJs(canonical);
     if (isoSolids.length > 0) {
       return isoSolids;
     }
@@ -799,14 +803,15 @@ export async function parseStepContentAsync(
   if (trimmed.includes("ISO-10303-21")) {
     // Never deserialize CAD-MCP comments from imported files. The OCCT reader (or
     // the constrained pure-JS fallback) is the authority for geometry and metrics.
+    const canonical = withoutStepComments(trimmed);
     const oc = await resolveOcctModuleAsync(geometryEngine);
     if (oc) {
-      const occtSolids = tryImportStepWithOcct(oc, trimmed);
+      const occtSolids = tryImportStepWithOcct(oc, canonical);
       if (occtSolids && occtSolids.length > 0) {
         return occtSolids;
       }
     }
-    const isoSolids = parseIsoStepPureJs(trimmed);
+    const isoSolids = parseIsoStepPureJs(canonical);
     if (isoSolids.length > 0) {
       return isoSolids;
     }
