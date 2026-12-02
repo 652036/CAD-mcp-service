@@ -321,11 +321,15 @@ function parseSvgPathToEntities(
     const val = Number(tokens[idx++]);
     return Number.isFinite(val) ? val : 0;
   };
-  const hasNum = (): boolean => idx < tokens.length && !/^[a-zA-Z]$/.test(tokens[idx]);
+  const isCommand = (token: string): boolean => /^[a-zA-Z]$/.test(token);
+  const hasNum = (): boolean => idx < tokens.length && !isCommand(tokens[idx]);
 
   while (idx < tokens.length) {
-    if (/^[a-zA-Z]$/.test(tokens[idx])) {
+    const iterationStart = idx;
+    if (isCommand(tokens[idx])) {
       cmd = tokens[idx++];
+    } else if (!cmd) {
+      throw new Error(`Invalid SVG path data: unexpected numeric token "${tokens[idx]}".`);
     }
     switch (cmd) {
       case "M":
@@ -478,11 +482,15 @@ function parseSvgPathToEntities(
         cx = startX;
         cy = startY;
         flushPolyline(true);
+        cmd = "";
         break;
       default:
         // Skip unsupported command numbers
         while (hasNum()) idx++;
         break;
+    }
+    if (idx <= iterationStart) {
+      throw new Error(`Invalid SVG path data: command "${cmd}" did not consume input.`);
     }
   }
   flushPolyline(false);

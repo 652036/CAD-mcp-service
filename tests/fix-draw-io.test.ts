@@ -660,6 +660,35 @@ test("HIGH-23: import_svg parses vector primitives and import_pdf_as_underlay va
   assert.equal(underlay.entity.properties?.pdf, undefined, "Must not store truncated raw PDF text");
 });
 
+test("import_svg rejects numeric operands after close-path and preserves valid closed paths", async () => {
+  for (const pathData of ["M 0 0 Z 1", "M0 0z1"]) {
+    assert.throws(
+      () => parseSvgContent(`<svg><path d="${pathData}"/></svg>`),
+      /unexpected numeric token/i,
+    );
+  }
+
+  const valid = parseSvgContent(
+    `<svg><path d="M 0 0 L 10 0 L 10 10 Z M 20 20 L 30 20 L 30 30 Z"/></svg>`,
+  );
+  assert.equal(valid.length, 2);
+  assert.ok(valid.every((entity) => entity.type === "polyline" && entity.closed === true));
+
+  const ctx = await createConnectedClient();
+  try {
+    const malformed = await ctx.callTool("import_svg", {
+      content: `<svg><path d="M 0 0 Z 1"/></svg>`,
+    });
+    assert.equal(malformed.success, false);
+    assert.match(malformed.error, /unexpected numeric token/i);
+
+    const listed = await ctx.callTool("list_entities", {});
+    assert.equal(listed.data.entities.length, 0, "Rejected SVG must not add partial scene entities");
+  } finally {
+    await ctx.close();
+  }
+});
+
 test("HIGH-24, LOW-06, MED-13, MED-21: Prompts tool names/intro, template resources, project extent, and hidden layer consistency", async () => {
   const ctx = await createConnectedClient();
   try {
