@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Entity, Entity2D, EntityType } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
 import { is2dEntity } from "../utils/entityKinds.js";
+import { TABLE_LIMITS, validateTableLayout } from "../utils/tableLimits.js";
 import { computeBBox } from "./preview/svgPreview.js";
 import { mcpJson } from "./mcpJson.js";
 
@@ -397,8 +398,8 @@ export function registerAnnotationTools(
     {
       description: "Create a table annotation.",
       inputSchema: {
-        rows: z.number().int().positive(),
-        cols: z.number().int().positive(),
+        rows: z.number().int().positive().max(TABLE_LIMITS.maxRows),
+        cols: z.number().int().positive().max(TABLE_LIMITS.maxColumns),
         position: pointSchema,
         style: z.string().optional(),
         layer: z.string().optional(),
@@ -406,6 +407,7 @@ export function registerAnnotationTools(
     },
     async (args) => {
       try {
+        validateTableLayout({ rows: args.rows, cols: args.cols, cells: [] });
         const id = createAnnotationEntity(
           session,
           "table",
@@ -442,16 +444,15 @@ export function registerAnnotationTools(
         if (!table || table.type !== "table") {
           return mcpJson({ success: false, error: `Table not found: ${args.table_id}` });
         }
-        const cells = Array.isArray(table.properties?.cells)
-          ? (structuredClone(table.properties.cells) as string[][])
-          : [];
+        const currentLayout = validateTableLayout(table.properties);
+        const cells = structuredClone(currentLayout.cells) as unknown[][];
         const rows =
           typeof table.properties?.rows === "number" && table.properties.rows > 0
-            ? Math.floor(table.properties.rows)
+            ? table.properties.rows
             : cells.length;
         const cols =
           typeof table.properties?.cols === "number" && table.properties.cols > 0
-            ? Math.floor(table.properties.cols)
+            ? table.properties.cols
             : cells[0]?.length ?? 0;
 
         if (args.row < 0 || args.row >= rows || args.col < 0 || args.col >= cols) {
@@ -472,9 +473,12 @@ export function registerAnnotationTools(
         }
         cells[args.row][args.col] = args.content;
 
+        const properties = { ...(table.properties ?? {}), rows, cols, cells };
+        validateTableLayout(properties);
+
         session.sceneGraph.replaceEntity({
           ...table,
-          properties: { ...(table.properties ?? {}), rows, cols, cells },
+          properties,
         });
         return mcpJson({ success: true, entity_ids: [args.table_id] });
       } catch (err) {

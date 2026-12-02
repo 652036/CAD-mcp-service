@@ -19,6 +19,7 @@ import { renderDrawingCompositeSvg } from "../src/tools/drawingTools.js";
 import { detectDwgTools, parsePdfUnderlayMetadata, parseSvgContent } from "../src/tools/ioTools.js";
 import { computeBBox, entitiesToSvg } from "../src/tools/preview/svgPreview.js";
 import { buildPdfFromSvg, resolveSheetMediaBox } from "../src/utils/pdfWriter.js";
+import { TABLE_LIMITS } from "../src/utils/tableLimits.js";
 
 const REPO_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const PARENT_DIR = path.resolve(REPO_DIR, "..");
@@ -354,6 +355,13 @@ test("CRIT-13 & MED-19: All 19 annotation tools + map elements validate inputs, 
     assert.deepEqual(clEnt.coords, [10, 20, 90, 20]);
 
     // MED-19: set_table_cell rejects out-of-bounds
+    const oversizedTableRes = await ctx.callTool("create_table", {
+      rows: TABLE_LIMITS.maxRows,
+      cols: TABLE_LIMITS.maxColumns,
+      position: { x: 10, y: 80 },
+      layer: "ANNOT",
+    });
+    assert.equal(oversizedTableRes.success, false);
     const tblRes = await ctx.callTool("create_table", { rows: 3, cols: 3, position: { x: 10, y: 80 }, layer: "ANNOT" });
     const tableId = tblRes.entity_ids[0];
     const oobRes = await ctx.callTool("set_table_cell", { table_id: tableId, row: 99, col: 99, content: "BAD" });

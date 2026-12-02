@@ -1,4 +1,12 @@
 import type { Entity2D } from "../../core/types.js";
+import {
+  assertTableSvgOutputBudget,
+  estimateTableSvgOutputBytes,
+  TABLE_RENDER_LIMITS,
+  tableCellText,
+  validateTableLayout,
+  type ValidatedTableLayout,
+} from "../../utils/tableLimits.js";
 
 const FONT_FAMILY = "Microsoft YaHei, SimHei, PingFang SC, Noto Sans CJK SC, Arial, sans-serif";
 const TWO_PI = Math.PI * 2;
@@ -138,38 +146,51 @@ function resolveFill(
   return "none";
 }
 
+function validateTableRenderBudgets(
+  entities: readonly Entity2D[],
+  options?: SvgRenderOptions,
+): void {
+  let logicalCells = 0;
+  let renderedPrimitives = 0;
+  let estimatedSvgBytes = 0;
+
+  for (const entity of entities) {
+    if (entity.type !== "table") continue;
+    const layout = validateTableLayout(entity.properties);
+    const strokeColor = resolveStrokeColor(entity, options);
+    assertTableSvgOutputBudget(layout, [strokeColor]);
+    logicalCells += layout.rows * layout.cols;
+    renderedPrimitives += layout.renderedPrimitives;
+    estimatedSvgBytes += estimateTableSvgOutputBytes(layout, [strokeColor]);
+
+    if (logicalCells > TABLE_RENDER_LIMITS.maxLogicalCells) {
+      throw new Error(
+        `Invalid table preview: logical cell count must not exceed ${TABLE_RENDER_LIMITS.maxLogicalCells}`,
+      );
+    }
+    if (renderedPrimitives > TABLE_RENDER_LIMITS.maxRenderedPrimitives) {
+      throw new Error(
+        `Invalid table preview: rendered primitive count must not exceed ${TABLE_RENDER_LIMITS.maxRenderedPrimitives}`,
+      );
+    }
+    if (estimatedSvgBytes > TABLE_RENDER_LIMITS.maxSvgBytes) {
+      throw new Error(
+        `Invalid table preview: estimated SVG output must not exceed ${TABLE_RENDER_LIMITS.maxSvgBytes} bytes`,
+      );
+    }
+  }
+}
+
 function getTableLayout(e: Entity2D, defaultFontSize: number): {
   rows: number;
   cols: number;
   colW: number;
   rowH: number;
-  cells: string[][];
+  cells: readonly (readonly unknown[])[];
+  safety: ValidatedTableLayout;
 } {
-  const rawCells = Array.isArray(e.properties?.cells)
-    ? (e.properties.cells as unknown[][])
-    : [];
-  const rowsProp = typeof e.properties?.rows === "number" && e.properties.rows > 0 ? Math.floor(e.properties.rows) : 0;
-  const colsProp = typeof e.properties?.cols === "number" && e.properties.cols > 0 ? Math.floor(e.properties.cols) : 0;
-  const rows = Math.max(rowsProp, rawCells.length, 1);
-  let maxRowLen = 0;
-  for (const row of rawCells) {
-    if (Array.isArray(row)) {
-      maxRowLen = Math.max(maxRowLen, row.length);
-    }
-  }
-  const cols = Math.max(colsProp, maxRowLen, 1);
-  const cells: string[][] = [];
-  let maxChars = 4;
-  for (let r = 0; r < rows; r++) {
-    const rowArr: string[] = [];
-    const src = Array.isArray(rawCells[r]) ? rawCells[r] : [];
-    for (let c = 0; c < cols; c++) {
-      const val = src[c] == null ? "" : String(src[c]);
-      maxChars = Math.max(maxChars, val.length);
-      rowArr.push(val);
-    }
-    cells.push(rowArr);
-  }
+  const safety = validateTableLayout(e.properties);
+  const { rows, cols, cells, maxChars } = safety;
   const colW =
     typeof e.properties?.colWidth === "number" && e.properties.colWidth > 0
       ? e.properties.colWidth
@@ -178,7 +199,7 @@ function getTableLayout(e: Entity2D, defaultFontSize: number): {
     typeof e.properties?.rowHeight === "number" && e.properties.rowHeight > 0
       ? e.properties.rowHeight
       : Math.max(7, defaultFontSize * 2.1);
-  return { rows, cols, colW, rowH, cells };
+  return { rows, cols, colW, rowH, cells, safety };
 }
 
 function extractPoint(obj: unknown): [number, number] | null {
@@ -777,6 +798,8 @@ export function entitiesToSvg(
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="1" y="1" width="98" height="98" fill="none" stroke="#999" stroke-dasharray="4 2"/><text x="50" y="50" text-anchor="middle" font-size="8" fill="#666">empty</text></svg>`;
   }
 
+  validateTableRenderBudgets(entities, options);
+
   const bbox = options?.viewportBounds ?? computeBBox(entities);
   if (!bbox) {
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="10" y="50" font-size="8">no bounds</text></svg>`;
@@ -1042,9 +1065,10 @@ export function entitiesToSvg(
         const px = c[0];
         const pyTop = yFlip(c[1]);
         const fontSize = Math.max(3, baseFontSize * 0.85);
-        const { rows, cols, colW, rowH, cells } = getTableLayout(e, fontSize);
+        const { rows, cols, colW, rowH, cells, safety } = getTableLayout(e, fontSize);
         const totalW = cols * colW;
         const totalH = rows * rowH;
+        assertTableSvgOutputBudget(safety, [strokeColor]);
         const tbl: string[] = [
           `<rect x="${px}" y="${pyTop}" width="${totalW}" height="${totalH}" fill="#ffffff" stroke="${escapeXml(strokeColor)}" stroke-width="${sw}"/>`,
         ];
@@ -1062,7 +1086,7 @@ export function entitiesToSvg(
         }
         for (let r = 0; r < rows; r++) {
           for (let col = 0; col < cols; col++) {
-            const val = cells[r]?.[col] ?? "";
+            const val = tableCellText(cells[r]?.[col]);
             if (val.length > 0) {
               const tx = px + col * colW + fontSize * 0.35;
               const ty = pyTop + r * rowH + rowH * 0.68;

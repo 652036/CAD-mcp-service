@@ -53,6 +53,7 @@ Relevant existing test files include:
 - `timeoutMs` bounds only idle polling after the COM `SendCommand` call returns, not total call duration. The PowerShell runner's separate 45-second timeout bounds blocking COM calls and may end the helper while AutoCAD continues executing the submitted command.
 - `registerAutoCadTools(server, bridge)` accepts an injectable public bridge interface for tool-level tests. Keep MCP error responses marked `isError: true` as well as JSON `success: false`, and validate bounded identifiers, raw commands, variable names, and timeout values before bridge calls.
 - Most geometry is represented in internal units of millimetres unless a tool converts an explicit input unit.
+- Project and annotation tables are limited to 200 rows, 50 columns, and 5,000 cells; SVG rendering also applies per-table and aggregate primitive/output budgets. Reject invalid table state instead of truncating or reinterpreting it.
 - `create_arc` uses radians, counterclockwise from +X.
 - `reproject_point` and `reproject_points` use `proj4`; `transform_coords` remains metadata-driven local/world conversion.
 - DWG import depends on LibreDWG `dwg2dxf`. DWG export depends on `dxf2dwg` and the internal DXF writer's compatibility.
