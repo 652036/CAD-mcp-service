@@ -1,6 +1,60 @@
 import type { Entity2D } from "../../core/types.js";
+import {
+  assertTableSvgOutputBudget,
+  estimateTableSvgOutputBytes,
+  TABLE_RENDER_LIMITS,
+  tableCellText,
+  validateTableLayout,
+  type ValidatedTableLayout,
+} from "../../utils/tableLimits.js";
 
 const FONT_FAMILY = "Microsoft YaHei, SimHei, PingFang SC, Noto Sans CJK SC, Arial, sans-serif";
+const TWO_PI = Math.PI * 2;
+
+interface ResolvedArcAngles {
+  startAngle: number;
+  endAngle: number;
+  sweep: number;
+}
+
+function resolveArcAngles(startAngle: number, endAngle: number): ResolvedArcAngles | null {
+  if (!Number.isFinite(startAngle) || !Number.isFinite(endAngle)) {
+    return null;
+  }
+
+  const startRemainder = startAngle % TWO_PI;
+  const endRemainder = endAngle % TWO_PI;
+  const normalizedStart = startRemainder < 0 ? startRemainder + TWO_PI : startRemainder;
+  const normalizedEnd = endRemainder < 0 ? endRemainder + TWO_PI : endRemainder;
+  const rawSweep = endAngle - startAngle;
+  let sweep: number;
+
+  if (Number.isFinite(rawSweep)) {
+    sweep = rawSweep >= TWO_PI ? TWO_PI : rawSweep % TWO_PI;
+    if (sweep <= 0) {
+      sweep += TWO_PI;
+    }
+  } else {
+    sweep = (normalizedEnd - normalizedStart + TWO_PI) % TWO_PI;
+    if (sweep <= 0) {
+      sweep = TWO_PI;
+    }
+  }
+
+  const resolvedEnd = normalizedStart + sweep;
+  if (
+    !Number.isFinite(normalizedStart) ||
+    !Number.isFinite(normalizedEnd) ||
+    !Number.isFinite(sweep) ||
+    !Number.isFinite(resolvedEnd) ||
+    sweep <= 0 ||
+    sweep > TWO_PI
+  ) {
+    return null;
+  }
+
+  return { startAngle: normalizedStart, endAngle: resolvedEnd, sweep };
+}
 
 function escapeXml(s: string): string {
   return s
@@ -92,38 +146,51 @@ function resolveFill(
   return "none";
 }
 
+function validateTableRenderBudgets(
+  entities: readonly Entity2D[],
+  options?: SvgRenderOptions,
+): void {
+  let logicalCells = 0;
+  let renderedPrimitives = 0;
+  let estimatedSvgBytes = 0;
+
+  for (const entity of entities) {
+    if (entity.type !== "table") continue;
+    const layout = validateTableLayout(entity.properties);
+    const strokeColor = resolveStrokeColor(entity, options);
+    assertTableSvgOutputBudget(layout, [strokeColor]);
+    logicalCells += layout.rows * layout.cols;
+    renderedPrimitives += layout.renderedPrimitives;
+    estimatedSvgBytes += estimateTableSvgOutputBytes(layout, [strokeColor]);
+
+    if (logicalCells > TABLE_RENDER_LIMITS.maxLogicalCells) {
+      throw new Error(
+        `Invalid table preview: logical cell count must not exceed ${TABLE_RENDER_LIMITS.maxLogicalCells}`,
+      );
+    }
+    if (renderedPrimitives > TABLE_RENDER_LIMITS.maxRenderedPrimitives) {
+      throw new Error(
+        `Invalid table preview: rendered primitive count must not exceed ${TABLE_RENDER_LIMITS.maxRenderedPrimitives}`,
+      );
+    }
+    if (estimatedSvgBytes > TABLE_RENDER_LIMITS.maxSvgBytes) {
+      throw new Error(
+        `Invalid table preview: estimated SVG output must not exceed ${TABLE_RENDER_LIMITS.maxSvgBytes} bytes`,
+      );
+    }
+  }
+}
+
 function getTableLayout(e: Entity2D, defaultFontSize: number): {
   rows: number;
   cols: number;
   colW: number;
   rowH: number;
-  cells: string[][];
+  cells: readonly (readonly unknown[])[];
+  safety: ValidatedTableLayout;
 } {
-  const rawCells = Array.isArray(e.properties?.cells)
-    ? (e.properties.cells as unknown[][])
-    : [];
-  const rowsProp = typeof e.properties?.rows === "number" && e.properties.rows > 0 ? Math.floor(e.properties.rows) : 0;
-  const colsProp = typeof e.properties?.cols === "number" && e.properties.cols > 0 ? Math.floor(e.properties.cols) : 0;
-  const rows = Math.max(rowsProp, rawCells.length, 1);
-  let maxRowLen = 0;
-  for (const row of rawCells) {
-    if (Array.isArray(row)) {
-      maxRowLen = Math.max(maxRowLen, row.length);
-    }
-  }
-  const cols = Math.max(colsProp, maxRowLen, 1);
-  const cells: string[][] = [];
-  let maxChars = 4;
-  for (let r = 0; r < rows; r++) {
-    const rowArr: string[] = [];
-    const src = Array.isArray(rawCells[r]) ? rawCells[r] : [];
-    for (let c = 0; c < cols; c++) {
-      const val = src[c] == null ? "" : String(src[c]);
-      maxChars = Math.max(maxChars, val.length);
-      rowArr.push(val);
-    }
-    cells.push(rowArr);
-  }
+  const safety = validateTableLayout(e.properties);
+  const { rows, cols, cells, maxChars } = safety;
   const colW =
     typeof e.properties?.colWidth === "number" && e.properties.colWidth > 0
       ? e.properties.colWidth
@@ -132,7 +199,7 @@ function getTableLayout(e: Entity2D, defaultFontSize: number): {
     typeof e.properties?.rowHeight === "number" && e.properties.rowHeight > 0
       ? e.properties.rowHeight
       : Math.max(7, defaultFontSize * 2.1);
-  return { rows, cols, colW, rowH, cells };
+  return { rows, cols, colW, rowH, cells, safety };
 }
 
 function extractPoint(obj: unknown): [number, number] | null {
@@ -196,15 +263,13 @@ export function computeBBox(entities: readonly Entity2D[]): BBox | null {
           const cx = c[0];
           const cy = c[1];
           const radius = Math.abs(c[2]);
-          const t0 = c[3];
-          const t1 = c[4];
-          const steps = 32;
-          let delta = t1 - t0;
-          while (delta <= 0) {
-            delta += Math.PI * 2;
+          const angles = resolveArcAngles(c[3], c[4]);
+          if (!angles) {
+            break;
           }
+          const steps = 32;
           for (let i = 0; i <= steps; i++) {
-            const t = t0 + (delta * i) / steps;
+            const t = angles.startAngle + (angles.sweep * i) / steps;
             add(cx + radius * Math.cos(t), cy + radius * Math.sin(t));
           }
         }
@@ -337,24 +402,24 @@ function arcPath(
   a0: number,
   a1: number,
   yFlip: (y: number) => number,
-): string {
-  let delta = a1 - a0;
-  while (delta <= 0) {
-    delta += Math.PI * 2;
+): string | null {
+  const angles = resolveArcAngles(a0, a1);
+  if (!angles) {
+    return null;
   }
   // Handle near-full-circle arcs cleanly with two semicircles
-  if (delta >= Math.PI * 2 - 1e-6) {
-    const x0 = cx + r * Math.cos(a0);
-    const y0 = yFlip(cy + r * Math.sin(a0));
-    const xm = cx + r * Math.cos(a0 + Math.PI);
-    const ym = yFlip(cy + r * Math.sin(a0 + Math.PI));
+  if (angles.sweep >= TWO_PI - 1e-6) {
+    const x0 = cx + r * Math.cos(angles.startAngle);
+    const y0 = yFlip(cy + r * Math.sin(angles.startAngle));
+    const xm = cx + r * Math.cos(angles.startAngle + Math.PI);
+    const ym = yFlip(cy + r * Math.sin(angles.startAngle + Math.PI));
     return `M ${x0} ${y0} A ${r} ${r} 0 1 0 ${xm} ${ym} A ${r} ${r} 0 1 0 ${x0} ${y0}`;
   }
-  const large = delta > Math.PI ? 1 : 0;
-  const x0 = cx + r * Math.cos(a0);
-  const y0 = yFlip(cy + r * Math.sin(a0));
-  const x1 = cx + r * Math.cos(a1);
-  const y1 = yFlip(cy + r * Math.sin(a1));
+  const large = angles.sweep > Math.PI ? 1 : 0;
+  const x0 = cx + r * Math.cos(angles.startAngle);
+  const y0 = yFlip(cy + r * Math.sin(angles.startAngle));
+  const x1 = cx + r * Math.cos(angles.endAngle);
+  const y1 = yFlip(cy + r * Math.sin(angles.endAngle));
   // Internal arc convention is mathematical Y-up CCW. After yFlip to SVG Y-down,
   // CCW remains counter-clockwise in screen space -> sweep-flag = 0.
   return `M ${x0} ${y0} A ${r} ${r} 0 ${large} 0 ${x1} ${y1}`;
@@ -475,9 +540,12 @@ function renderDimensionSvg(
     elems.push(
       `<line x1="${vx}" y1="${svy}" x2="${p2x}" y2="${yFlip(p2y)}" stroke="${escapeXml(dimStroke)}" stroke-width="${sw * 0.8}"/>`,
     );
-    elems.push(
-      `<path d="${escapeXml(arcPath(vx, vy, r, a1, a2, yFlip))}" fill="none" stroke="${escapeXml(dimStroke)}" stroke-width="${sw}"/>`,
-    );
+    const angularPath = arcPath(vx, vy, r, a1, a2, yFlip);
+    if (angularPath) {
+      elems.push(
+        `<path d="${escapeXml(angularPath)}" fill="none" stroke="${escapeXml(dimStroke)}" stroke-width="${sw}"/>`,
+      );
+    }
     const midA = a1 + (a2 - a1) / 2;
     const lx = vx + (r + fontSize) * Math.cos(midA);
     const ly = yFlip(vy + (r + fontSize) * Math.sin(midA));
@@ -730,6 +798,8 @@ export function entitiesToSvg(
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="1" y="1" width="98" height="98" fill="none" stroke="#999" stroke-dasharray="4 2"/><text x="50" y="50" text-anchor="middle" font-size="8" fill="#666">empty</text></svg>`;
   }
 
+  validateTableRenderBudgets(entities, options);
+
   const bbox = options?.viewportBounds ?? computeBBox(entities);
   if (!bbox) {
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="10" y="50" font-size="8">no bounds</text></svg>`;
@@ -801,9 +871,12 @@ export function entitiesToSvg(
         break;
       case "arc":
         if (c.length >= 5) {
-          parts.push(
-            `<path d="${escapeXml(arcPath(c[0], c[1], c[2], c[3], c[4], yFlip))}" fill="none" stroke="${escapeXml(strokeColor)}" stroke-width="${sw}"${dashAttr}/>`,
-          );
+          const path = arcPath(c[0], c[1], c[2], c[3], c[4], yFlip);
+          if (path) {
+            parts.push(
+              `<path d="${escapeXml(path)}" fill="none" stroke="${escapeXml(strokeColor)}" stroke-width="${sw}"${dashAttr}/>`,
+            );
+          }
         }
         break;
       case "rectangle": {
@@ -992,9 +1065,10 @@ export function entitiesToSvg(
         const px = c[0];
         const pyTop = yFlip(c[1]);
         const fontSize = Math.max(3, baseFontSize * 0.85);
-        const { rows, cols, colW, rowH, cells } = getTableLayout(e, fontSize);
+        const { rows, cols, colW, rowH, cells, safety } = getTableLayout(e, fontSize);
         const totalW = cols * colW;
         const totalH = rows * rowH;
+        assertTableSvgOutputBudget(safety, [strokeColor]);
         const tbl: string[] = [
           `<rect x="${px}" y="${pyTop}" width="${totalW}" height="${totalH}" fill="#ffffff" stroke="${escapeXml(strokeColor)}" stroke-width="${sw}"/>`,
         ];
@@ -1012,7 +1086,7 @@ export function entitiesToSvg(
         }
         for (let r = 0; r < rows; r++) {
           for (let col = 0; col < cols; col++) {
-            const val = cells[r]?.[col] ?? "";
+            const val = tableCellText(cells[r]?.[col]);
             if (val.length > 0) {
               const tx = px + col * colW + fontSize * 0.35;
               const ty = pyTop + r * rowH + rowH * 0.68;

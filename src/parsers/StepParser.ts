@@ -97,43 +97,6 @@ function serializeEntityRecord(entity: CadEntityLike): SerializedSolidRecord {
   return rec;
 }
 
-function deserializeEntityRecord(rec: SerializedSolidRecord, source = "step-import"): NewEntity3D {
-  const hasMetrics =
-    rec.volume !== undefined ||
-    rec.surfaceArea !== undefined ||
-    rec.centroid !== undefined ||
-    rec.bbox !== undefined ||
-    rec.mesh !== undefined;
-
-  return {
-    type: rec.type,
-    coords: rec.coords.map((v) => snapZero(Number(v))),
-    ...(rec.layer ? { layer: rec.layer } : {}),
-    properties: {
-      source,
-      ...(rec.operation ? { operation: rec.operation } : {}),
-      ...(rec.occtBrep ? { occtBrep: rec.occtBrep } : {}),
-      ...(rec.profileType ? { profileType: rec.profileType } : {}),
-      ...(rec.profileArea !== undefined ? { profileArea: rec.profileArea } : {}),
-      ...(rec.profilePerimeter !== undefined ? { profilePerimeter: rec.profilePerimeter } : {}),
-      ...(rec.axis ? { axis: rec.axis } : {}),
-      ...(rec.angle !== undefined ? { angle: rec.angle } : {}),
-      ...(rec.centroidRadius !== undefined ? { centroidRadius: rec.centroidRadius } : {}),
-      ...(hasMetrics
-        ? {
-            occtMetrics: {
-              ...(rec.volume !== undefined ? { volume: rec.volume } : {}),
-              ...(rec.surfaceArea !== undefined ? { surfaceArea: rec.surfaceArea } : {}),
-              ...(rec.centroid ? { centroid: rec.centroid } : {}),
-              ...(rec.bbox ? { bbox: rec.bbox } : {}),
-              ...(rec.mesh ? { mesh: rec.mesh } : {}),
-            },
-          }
-        : {}),
-    },
-  };
-}
-
 function resolveOcctModuleSync(geometryEngine?: GeometryEngine): OcctAny | null {
   const fromEngine = geometryEngine?.getLoadedOcctModule();
   if (fromEngine) return fromEngine as OcctAny;
@@ -475,21 +438,6 @@ function embedStepMetadataComment(stepText: string, solids: CadEntityLike[]): st
   return `${stepText}\n${comment}`;
 }
 
-function extractStepMetadataComment(text: string): NewEntity3D[] | null {
-  const match = text.match(/\/\*\s*CAD_MCP_SOLID_DATA:([A-Za-z0-9+/=]+)\s*\*\//);
-  if (!match) return null;
-  try {
-    const json = Buffer.from(match[1], "base64").toString("utf8");
-    const records = JSON.parse(json) as SerializedSolidRecord[];
-    if (Array.isArray(records)) {
-      return records.map((rec) => deserializeEntityRecord(rec, "step-import"));
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 function tryImportStepWithOcct(oc: OcctAny, text: string): NewEntity3D[] | null {
   const filename = makeShortOcctFilename("i", "stp");
   try {
@@ -574,7 +522,13 @@ function tryImportStepWithOcct(oc: OcctAny, text: string): NewEntity3D[] | null 
   }
 }
 
-function parseIsoStepPureJs(text: string): NewEntity3D[] {
+function withoutStepComments(text: string): string {
+  return text.replace(/'(?:''|[^'])*'|\/\*[\s\S]*?(?:\*\/|$)/g, (token) =>
+    token.startsWith("/*") ? " " : token,
+  );
+}
+
+function parseIsoStepPureJs(canonicalText: string): NewEntity3D[] {
   const points = new Map<string, [number, number, number]>();
   const placements = new Map<string, [number, number, number]>();
 
@@ -582,7 +536,7 @@ function parseIsoStepPureJs(text: string): NewEntity3D[] {
   const ptRegex =
     /(#\d+)\s*=\s*CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(\s*([^)]+)\s*\)\s*\)/gi;
   let m: RegExpExecArray | null;
-  while ((m = ptRegex.exec(text)) !== null) {
+  while ((m = ptRegex.exec(canonicalText)) !== null) {
     const nums = m[2].split(",").map((s) => Number(s.trim()));
     if (nums.length >= 3 && nums.every(Number.isFinite)) {
       points.set(m[1], [nums[0], nums[1], nums[2]]);
@@ -592,7 +546,7 @@ function parseIsoStepPureJs(text: string): NewEntity3D[] {
   // Parse AXIS2_PLACEMENT_3D entries
   const axRegex =
     /(#\d+)\s*=\s*AXIS2_PLACEMENT_3D\s*\(\s*'[^']*'\s*,\s*(#\d+)/gi;
-  while ((m = axRegex.exec(text)) !== null) {
+  while ((m = axRegex.exec(canonicalText)) !== null) {
     const pt = points.get(m[2]);
     if (pt) {
       placements.set(m[1], pt);
@@ -604,7 +558,7 @@ function parseIsoStepPureJs(text: string): NewEntity3D[] {
   // BLOCK('name', #ax, xLen, yLen, zLen)
   const blockRegex =
     /BLOCK\s*\(\s*'[^']*'\s*,\s*(#\d+)\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)/gi;
-  while ((m = blockRegex.exec(text)) !== null) {
+  while ((m = blockRegex.exec(canonicalText)) !== null) {
     const origin = placements.get(m[1]) ?? [0, 0, 0];
     const [w, h, d] = [Number(m[2]), Number(m[3]), Number(m[4])];
     if ([w, h, d].every((v) => Number.isFinite(v) && v > 0)) {
@@ -618,7 +572,7 @@ function parseIsoStepPureJs(text: string): NewEntity3D[] {
 
   // SPHERE('name', radius, #centerPt)
   const sphRegex = /SPHERE\s*\(\s*'[^']*'\s*,\s*([^,]+)\s*,\s*(#\d+)\s*\)/gi;
-  while ((m = sphRegex.exec(text)) !== null) {
+  while ((m = sphRegex.exec(canonicalText)) !== null) {
     const r = Number(m[1]);
     const center = points.get(m[2]) ?? placements.get(m[2]) ?? [0, 0, 0];
     if (Number.isFinite(r) && r > 0) {
@@ -633,7 +587,7 @@ function parseIsoStepPureJs(text: string): NewEntity3D[] {
   // RIGHT_CIRCULAR_CYLINDER('name', #ax, height, radius)
   const cylRegex =
     /RIGHT_CIRCULAR_CYLINDER\s*\(\s*'[^']*'\s*,\s*(#\d+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)/gi;
-  while ((m = cylRegex.exec(text)) !== null) {
+  while ((m = cylRegex.exec(canonicalText)) !== null) {
     const origin = placements.get(m[1]) ?? [0, 0, 0];
     const h = Number(m[2]);
     const r = Number(m[3]);
@@ -649,7 +603,7 @@ function parseIsoStepPureJs(text: string): NewEntity3D[] {
   // RIGHT_CIRCULAR_CONE('name', #ax, height, radius, semiAngle)
   const coneRegex =
     /RIGHT_CIRCULAR_CONE\s*\(\s*'[^']*'\s*,\s*(#\d+)\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)/gi;
-  while ((m = coneRegex.exec(text)) !== null) {
+  while ((m = coneRegex.exec(canonicalText)) !== null) {
     const origin = placements.get(m[1]) ?? [0, 0, 0];
     const h = Number(m[2]);
     const br = Number(m[3]);
@@ -667,7 +621,7 @@ function parseIsoStepPureJs(text: string): NewEntity3D[] {
   // TORUS('name', #ax, majorR, minorR)
   const torRegex =
     /TORUS\s*\(\s*'[^']*'\s*,\s*(#\d+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)/gi;
-  while ((m = torRegex.exec(text)) !== null) {
+  while ((m = torRegex.exec(canonicalText)) !== null) {
     const origin = placements.get(m[1]) ?? [0, 0, 0];
     const R = Number(m[2]);
     const r = Number(m[3]);
@@ -802,22 +756,19 @@ export function parseStepLikeContent(
     return [];
   }
 
-  // 1. Check lossless CAD-MCP STEP metadata comment (preserves exact entity types & OCCT metrics)
   if (trimmed.includes("ISO-10303-21")) {
-    const embedded = extractStepMetadataComment(trimmed);
-    if (embedded !== null) {
-      return embedded;
-    }
-    // 2. If OCCT is loaded, parse genuine external ISO-10303-21 STEP B-Rep
+    // CAD-MCP comments are export hints only. Imported geometry and metrics must come
+    // from the canonical STEP body, regardless of who produced the file.
+    const canonical = withoutStepComments(trimmed);
     const oc = resolveOcctModuleSync(geometryEngine);
     if (oc) {
-      const occtSolids = tryImportStepWithOcct(oc, trimmed);
+      const occtSolids = tryImportStepWithOcct(oc, canonical);
       if (occtSolids && occtSolids.length > 0) {
         return occtSolids;
       }
     }
-    // 3. Pure-JS ISO-10303-21 STEP parser (explicit CSG primitives only; never collapses B-Rep points to a box)
-    const isoSolids = parseIsoStepPureJs(trimmed);
+    // Pure-JS ISO-10303-21 STEP parser (explicit CSG primitives only; never collapses B-Rep points to a box)
+    const isoSolids = parseIsoStepPureJs(canonical);
     if (isoSolids.length > 0) {
       return isoSolids;
     }
@@ -831,7 +782,7 @@ export function parseStepLikeContent(
     );
   }
 
-  // 4. Legacy text line format (supports both 6-arg origin+size and 3-arg size)
+  // Legacy text line format (supports both 6-arg origin+size and 3-arg size)
   const legacySolids = parseLegacyStepLines(trimmed);
   if (legacySolids.length > 0) {
     return legacySolids;
@@ -850,18 +801,17 @@ export async function parseStepContentAsync(
   if (trimmed === "") return [];
 
   if (trimmed.includes("ISO-10303-21")) {
-    const embedded = extractStepMetadataComment(trimmed);
-    if (embedded !== null) {
-      return embedded;
-    }
+    // Never deserialize CAD-MCP comments from imported files. The OCCT reader (or
+    // the constrained pure-JS fallback) is the authority for geometry and metrics.
+    const canonical = withoutStepComments(trimmed);
     const oc = await resolveOcctModuleAsync(geometryEngine);
     if (oc) {
-      const occtSolids = tryImportStepWithOcct(oc, trimmed);
+      const occtSolids = tryImportStepWithOcct(oc, canonical);
       if (occtSolids && occtSolids.length > 0) {
         return occtSolids;
       }
     }
-    const isoSolids = parseIsoStepPureJs(trimmed);
+    const isoSolids = parseIsoStepPureJs(canonical);
     if (isoSolids.length > 0) {
       return isoSolids;
     }
@@ -1020,39 +970,6 @@ function exportIgesWithOcctOrThrow(
   }
 }
 
-function extractIgesEmbeddedMetadata(content: string): NewEntity3D[] | null {
-  const lines = content.split(/\r?\n/);
-  let collecting = false;
-  const chunks: string[] = [];
-  for (const line of lines) {
-    if (line.length >= 73 && line[72] === "S") {
-      const body = line.slice(0, 72).trim();
-      if (body.startsWith("CAD_MCP_META_BEGIN:")) {
-        collecting = true;
-        continue;
-      }
-      if (body === "CAD_MCP_META_END") {
-        collecting = false;
-        break;
-      }
-      if (collecting && body.startsWith("M:")) {
-        chunks.push(body.slice(2));
-      }
-    }
-  }
-  if (chunks.length === 0) return null;
-  try {
-    const json = Buffer.from(chunks.join(""), "base64").toString("utf8");
-    const records = JSON.parse(json) as SerializedSolidRecord[];
-    if (Array.isArray(records)) {
-      return records.map((rec) => deserializeEntityRecord(rec, "iges-import"));
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 function isValidIgesFormat(content: string): boolean {
   const lines = content.split(/\r?\n/).filter((l) => l.length >= 73);
   const hasG = lines.some((l) => l[72] === "G");
@@ -1189,11 +1106,8 @@ export function parseIgesContent(
     );
   }
 
-  const embedded = extractIgesEmbeddedMetadata(content);
-  if (embedded !== null) {
-    return embedded;
-  }
-
+  // CAD-MCP Start-section metadata is non-authoritative. Only the canonical IGES
+  // entities parsed by OCCT may supply imported geometry, metrics, or BREP state.
   const oc = resolveOcctModuleSync(geometryEngine);
   if (!oc) {
     throw new Error(
@@ -1222,11 +1136,8 @@ export async function parseIgesContentAsync(
     );
   }
 
-  const embedded = extractIgesEmbeddedMetadata(content);
-  if (embedded !== null) {
-    return embedded;
-  }
-
+  // Ignore all service metadata on import, including metadata emitted by older
+  // CAD-MCP versions, and derive state from the canonical IGES entities below.
   const oc = await resolveOcctModuleAsync(geometryEngine);
   if (!oc) {
     throw new Error(

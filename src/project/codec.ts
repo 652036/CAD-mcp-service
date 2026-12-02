@@ -6,6 +6,7 @@ import type {
   CadProjectFileV1,
   CadSessionSnapshotWithRastersV1,
 } from "./format.js";
+import { validateTableLayout } from "../utils/tableLimits.js";
 
 const entityTypeSchema = z.enum([
   "point",
@@ -79,7 +80,19 @@ const entitySchema = z
     coords: z.array(z.number()).optional(),
     closed: z.boolean().optional(),
   })
-  .passthrough();
+  .passthrough()
+  .superRefine((entity, ctx) => {
+    if (entity.type !== "table") return;
+    try {
+      validateTableLayout(entity.properties);
+    } catch (err) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["properties"],
+        message: err instanceof Error ? err.message : "Invalid table properties",
+      });
+    }
+  });
 
 export const sceneSnapshotV1Schema = z.object({
   version: z.literal(1),

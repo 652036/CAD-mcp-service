@@ -32,6 +32,7 @@ fi
 if [ "$(uname -s)" = "Linux" ] && { ! command -v dwg2dxf >/dev/null 2>&1 || ! command -v dxf2dwg >/dev/null 2>&1; }; then
   LIBREDWG_VERSION="0.15"
   TARBALL="libredwg-${LIBREDWG_VERSION}.tar.xz"
+  LIBREDWG_SHA256="fa24ad4798fcb68ac3432bc6658f037a58d094bde764fa2ca32d86a25266b48d"
   URL="https://github.com/LibreDWG/libredwg/releases/download/${LIBREDWG_VERSION}/${TARBALL}"
 
   if command -v apt-get >/dev/null 2>&1 && { ! command -v gcc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1; }; then
@@ -48,6 +49,11 @@ if [ "$(uname -s)" = "Linux" ] && { ! command -v dwg2dxf >/dev/null 2>&1 || ! co
 
   if ! curl -fsSL "$URL" -o "$TMP_DIR/$TARBALL"; then
     gh release download "$LIBREDWG_VERSION" -R LibreDWG/libredwg -p "$TARBALL" -D "$TMP_DIR" --clobber
+  fi
+
+  if ! (cd "$TMP_DIR" && printf '%s  %s\n' "$LIBREDWG_SHA256" "$TARBALL" | sha256sum --check --status); then
+    printf 'LibreDWG %s archive failed SHA-256 verification.\n' "$LIBREDWG_VERSION" >&2
+    exit 1
   fi
 
   tar -xf "$TMP_DIR/$TARBALL" -C "$TMP_DIR"
