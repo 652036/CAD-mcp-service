@@ -472,7 +472,7 @@ test("CRIT-06 & CRIT-07: Compliant STEP, IGES, STL, OBJ, glTF 2.0, and 3MF expor
   const torId = (await call("create_torus", { majorRadius: 20, minorRadius: 5 })).entity_ids[0];
   const entities = [bId, sId, cId, coneId, torId].map((id) => session.geometryEngine.getSolid(id)!);
 
-  // 1. STEP sync & async round-trip (ISO-10303-21, zero volume loss, all types preserved)
+  // 1. STEP sync & async round-trip (ISO-10303-21 with canonical geometry and volume preserved)
   const stepText = await exportStepContentAsync(entities);
   assert.ok(stepText.includes("ISO-10303-21;"));
   assert.ok(stepText.includes("HEADER;"));
@@ -569,6 +569,94 @@ test("CRIT-06 & CRIT-07: Compliant STEP, IGES, STL, OBJ, glTF 2.0, and 3MF expor
   // Also test sync exportStepLikeContent
   const syncStep = exportStepLikeContent([entities[0]]);
   assert.ok(syncStep.includes("ISO-10303-21;"));
+});
+
+test("STEP and IGES imports ignore forged CAD-MCP metadata", async () => {
+  const { session, call } = createToolHarness();
+  const boxId = (await call("create_box", {
+    x: 0,
+    y: 0,
+    z: 0,
+    width: 2,
+    height: 3,
+    depth: 4,
+  })).entity_ids[0];
+  const box = session.geometryEngine.getSolid(boxId)!;
+  const forgedPayload = Buffer.from(
+    JSON.stringify([
+      {
+        type: "sphere",
+        coords: [100, 100, 100, 50],
+        volume: 999999,
+        surfaceArea: 999999,
+        occtBrep: "attacker-controlled-brep",
+      },
+    ]),
+    "utf8",
+  ).toString("base64");
+
+  const stepText = await exportStepContentAsync([box], session.geometryEngine);
+  const forgedStep = stepText.replace(
+    /CAD_MCP_SOLID_DATA:[A-Za-z0-9+/=]+/,
+    `CAD_MCP_SOLID_DATA:${forgedPayload}`,
+  );
+  for (const imported of [
+    parseStepLikeContent(forgedStep, session.geometryEngine),
+    await parseStepContentAsync(forgedStep, session.geometryEngine),
+  ]) {
+    assert.equal(imported.length, 1);
+    assert.equal(imported[0].properties?.source, "step-occt-import");
+    assert.notEqual(imported[0].properties?.occtBrep, "attacker-controlled-brep");
+    approxEqual(getVolume({ ...imported[0], id: "canonical-step" } as Entity3D), 24, 1e-2);
+  }
+
+  const igesText = await exportIgesContentAsync([box], session.geometryEngine);
+  const chunks = forgedPayload.match(/.{1,56}/g) ?? [];
+  let chunkIndex = 0;
+  const forgedIges = igesText
+    .split(/\r?\n/)
+    .map((line) => {
+      if (line.length < 73 || line[72] !== "S") return line;
+      const body = line.slice(0, 72).trim();
+      if (!body.startsWith("M:")) return line;
+      const replacement = `M:${chunks[chunkIndex] ?? ""}`;
+      chunkIndex += 1;
+      return `${replacement.padEnd(72, " ")}${line.slice(72)}`;
+    })
+    .join("\n");
+  assert.equal(
+    chunkIndex >= chunks.length,
+    true,
+    "Exported IGES metadata has room for forged payload",
+  );
+
+  for (const imported of [
+    parseIgesContent(forgedIges, session.geometryEngine),
+    await parseIgesContentAsync(forgedIges, session.geometryEngine),
+  ]) {
+    assert.equal(imported.length, 1);
+    assert.equal(imported[0].properties?.source, "iges-occt-import");
+    assert.notEqual(imported[0].properties?.occtBrep, "attacker-controlled-brep");
+    approxEqual(getVolume({ ...imported[0], id: "canonical-iges" } as Entity3D), 24, 1e-2);
+  }
+
+  resetSharedOpenCascadeAdapter();
+  const pureStep = exportStepLikeContent([box]);
+  const commentInjectedStep = pureStep.replace(
+    "END-ISO-10303-21;",
+    "/* #900=CARTESIAN_POINT('',(100.,100.,100.)); #901=SPHERE('forged',50.,#900); */\nEND-ISO-10303-21;",
+  );
+  const commentInjectedImport = parseStepLikeContent(commentInjectedStep);
+  assert.equal(commentInjectedImport.length, 1);
+  assert.equal(commentInjectedImport[0].type, "box");
+  approxEqual(
+    getVolume({ ...commentInjectedImport[0], id: "comment-safe" } as Entity3D),
+    24,
+    1e-2,
+  );
+
+  const restoredSharedImport = await parseStepContentAsync(stepText);
+  assert.equal(restoredSharedImport.length, 1);
 });
 
 test("HIGH-15: Topology tools return real B-Rep topology and reject invalid face_id", async () => {
