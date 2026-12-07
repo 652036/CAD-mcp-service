@@ -1,28 +1,23 @@
 import { randomUUID } from "node:crypto";
-import type {
-  DrawingRecord,
-  DrawingState,
-  DrawingViewRecord,
-} from "./types.js";
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
-}
+import type { DrawingRecord, DrawingState, DrawingViewRecord } from "./types.js";
+import { fastClone } from "../utils/common.js";
 
 export class DrawingManager {
   private readonly drawings = new Map<string, DrawingRecord>();
 
+  private requireDrawing(id: string): DrawingRecord {
+    const d = this.drawings.get(id);
+    if (!d) throw new Error(`Drawing not found: ${id}`);
+    return d;
+  }
+
   exportState(): DrawingState {
-    return {
-      drawings: Array.from(this.drawings.values()).map(clone),
-    };
+    return { drawings: this.drawings.size === 0 ? [] : Array.from(this.drawings.values(), fastClone) };
   }
 
   restoreState(state: DrawingState): void {
     this.drawings.clear();
-    for (const drawing of state.drawings) {
-      this.drawings.set(drawing.id, clone(drawing));
-    }
+    for (const d of state.drawings) this.drawings.set(d.id, fastClone(d));
   }
 
   createDrawing(name: string, template?: string): DrawingRecord {
@@ -36,17 +31,14 @@ export class DrawingManager {
       exportOptions: {},
     };
     this.drawings.set(drawing.id, drawing);
-    return clone(drawing);
+    return fastClone(drawing);
   }
 
-  listDrawings(): DrawingRecord[] {
-    return Array.from(this.drawings.values()).map(clone);
-  }
-
-  getDrawing(id: string): DrawingRecord | undefined {
-    const drawing = this.drawings.get(id);
-    return drawing ? clone(drawing) : undefined;
-  }
+  listDrawings = (): DrawingRecord[] => Array.from(this.drawings.values(), fastClone);
+  getDrawing = (id: string): DrawingRecord | undefined => {
+    const d = this.drawings.get(id);
+    return d ? fastClone(d) : undefined;
+  };
 
   addView(
     drawingId: string,
@@ -56,40 +48,24 @@ export class DrawingManager {
     position: [number, number],
     options?: Record<string, unknown>,
   ): DrawingViewRecord {
-    const drawing = this.drawings.get(drawingId);
-    if (!drawing) {
-      throw new Error(`Drawing not found: ${drawingId}`);
-    }
+    const drawing = this.requireDrawing(drawingId);
     const view: DrawingViewRecord = {
       id: randomUUID(),
       sourceId,
       viewType,
       scale,
       position,
-      options: options ? clone(options) : undefined,
+      options: options ? fastClone(options) : undefined,
     };
     drawing.views.push(view);
-    return clone(view);
+    return fastClone(view);
   }
 
-  updateViewOptions(
-    drawingId: string,
-    viewId: string,
-    patch: Record<string, unknown>,
-  ): DrawingViewRecord {
-    const drawing = this.drawings.get(drawingId);
-    if (!drawing) {
-      throw new Error(`Drawing not found: ${drawingId}`);
-    }
-    const view = drawing.views.find((v) => v.id === viewId);
-    if (!view) {
-      throw new Error(`View not found: ${viewId}`);
-    }
-    view.options = {
-      ...(view.options ?? {}),
-      ...clone(patch),
-    };
-    return clone(view);
+  updateViewOptions(drawingId: string, viewId: string, patch: Record<string, unknown>): DrawingViewRecord {
+    const view = this.requireDrawing(drawingId).views.find((v) => v.id === viewId);
+    if (!view) throw new Error(`View not found: ${viewId}`);
+    view.options = { ...(view.options ?? {}), ...fastClone(patch) };
+    return fastClone(view);
   }
 
   refreshDrawingViews(
@@ -97,80 +73,41 @@ export class DrawingManager {
     computePatch: (view: DrawingViewRecord) => Record<string, unknown>,
     layoutPatch?: Record<string, unknown>,
   ): DrawingRecord {
-    const drawing = this.drawings.get(drawingId);
-    if (!drawing) {
-      throw new Error(`Drawing not found: ${drawingId}`);
-    }
+    const drawing = this.requireDrawing(drawingId);
     for (const view of drawing.views) {
-      const patch = computePatch(clone(view));
-      view.options = {
-        ...(view.options ?? {}),
-        ...clone(patch),
-      };
+      view.options = { ...(view.options ?? {}), ...fastClone(computePatch(fastClone(view))) };
     }
-    if (layoutPatch) {
-      drawing.layoutOptions = {
-        ...(drawing.layoutOptions ?? {}),
-        ...clone(layoutPatch),
-      };
-    }
-    return clone(drawing);
+    if (layoutPatch) drawing.layoutOptions = { ...(drawing.layoutOptions ?? {}), ...fastClone(layoutPatch) };
+    return fastClone(drawing);
   }
 
   setSheetSize(drawingId: string, sheetSize: string): DrawingRecord {
-    const drawing = this.drawings.get(drawingId);
-    if (!drawing) {
-      throw new Error(`Drawing not found: ${drawingId}`);
-    }
-    drawing.sheetSize = sheetSize;
-    return clone(drawing);
+    const d = this.requireDrawing(drawingId);
+    d.sheetSize = sheetSize;
+    return fastClone(d);
   }
 
   setTemplate(drawingId: string, template: string): DrawingRecord {
-    const drawing = this.drawings.get(drawingId);
-    if (!drawing) {
-      throw new Error(`Drawing not found: ${drawingId}`);
-    }
-    drawing.template = template;
-    return clone(drawing);
+    const d = this.requireDrawing(drawingId);
+    d.template = template;
+    return fastClone(d);
   }
 
-  setLayoutOptions(
-    drawingId: string,
-    patch: Record<string, unknown>,
-  ): DrawingRecord {
-    const drawing = this.drawings.get(drawingId);
-    if (!drawing) {
-      throw new Error(`Drawing not found: ${drawingId}`);
-    }
-    drawing.layoutOptions = {
-      ...(drawing.layoutOptions ?? {}),
-      ...clone(patch),
-    };
-    return clone(drawing);
+  setLayoutOptions(drawingId: string, patch: Record<string, unknown>): DrawingRecord {
+    const d = this.requireDrawing(drawingId);
+    d.layoutOptions = { ...(d.layoutOptions ?? {}), ...fastClone(patch) };
+    return fastClone(d);
   }
 
-  setExportOptions(
-    drawingId: string,
-    patch: Record<string, unknown>,
-  ): DrawingRecord {
-    const drawing = this.drawings.get(drawingId);
-    if (!drawing) {
-      throw new Error(`Drawing not found: ${drawingId}`);
-    }
-    drawing.exportOptions = {
-      ...(drawing.exportOptions ?? {}),
-      ...clone(patch),
-    };
-    return clone(drawing);
+  setExportOptions(drawingId: string, patch: Record<string, unknown>): DrawingRecord {
+    const d = this.requireDrawing(drawingId);
+    d.exportOptions = { ...(d.exportOptions ?? {}), ...fastClone(patch) };
+    return fastClone(d);
   }
 
   addAnnotation(drawingId: string, entityId: string): DrawingRecord {
-    const drawing = this.drawings.get(drawingId);
-    if (!drawing) {
-      throw new Error(`Drawing not found: ${drawingId}`);
-    }
-    drawing.annotations.push(entityId);
-    return clone(drawing);
+    const d = this.requireDrawing(drawingId);
+    d.annotations.push(entityId);
+    return fastClone(d);
   }
 }

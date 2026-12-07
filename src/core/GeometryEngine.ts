@@ -2,2459 +2,893 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Entity, Entity3D, NewEntity3D } from "./types.js";
 import { SceneGraph } from "./SceneGraph.js";
 import { is3dEntity } from "../utils/entityKinds.js";
+import { ensureLayerForCreate as ensureSceneLayer, fastClone, snapZero } from "../utils/common.js";
+import { isOcctWasmFatalError, OpenCascadeAdapter, type OpenCascadeModule, type OpenCascadeStatus } from "./OpenCascadeAdapter.js";
 import {
-  isOcctWasmFatalError,
-  OpenCascadeAdapter,
-  type OpenCascadeModule,
-  type OpenCascadeStatus,
-} from "./OpenCascadeAdapter.js";
-import {
-  getBoundingBox3D,
-  getStoredOcctMetrics,
-  type BoundingBox3D,
-  type SolidEdgeInfo,
-  type SolidFaceInfo,
-  type SolidGeometryMetrics,
-  type SolidMeshData,
-  type SolidTopologyData,
+  getBoundingBox3D, getStoredOcctMetrics, type BoundingBox3D, type SolidEdgeInfo,
+  type SolidFaceInfo, type SolidGeometryMetrics, type SolidMeshData, type SolidTopologyData,
 } from "../utils/solidMetrics.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type OcctAny = Record<string, any>;
+type Vec3 = [number, number, number];
+type PlaneFrame = { origin: Vec3; normal: Vec3 };
+export type Transform3D = { position: readonly [number, number, number]; rotation: readonly [number, number, number] };
+type Profile2DSummary = { area: number; perimeter: number; centroid: [number, number]; bbox: BoundingBox3D; points: [number, number][] };
+type RawFace = SolidFaceInfo & { face: unknown };
+type RawEdge = SolidEdgeInfo & { edge: unknown; degenerated: boolean };
 
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
-}
-
-function snapZero(n: number): number {
-  if (!Number.isFinite(n)) return 0;
-  return Math.abs(n) < 1e-11 ? 0 : n;
-}
-
-function cleanVec3(v: [number, number, number]): [number, number, number] {
-  return [snapZero(v[0]), snapZero(v[1]), snapZero(v[2])];
-}
-
-function normalize3(v: [number, number, number]): [number, number, number] {
+const snap = (n: number) => (Number.isFinite(n) ? snapZero(n, 1e-11) : 0);
+const cleanVec3 = (v: Vec3): Vec3 => [snap(v[0]), snap(v[1]), snap(v[2])];
+const cross3 = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const normalize3 = (v: Vec3): Vec3 => {
   const len = Math.hypot(v[0], v[1], v[2]);
-  if (len <= 1e-12) return [0, 0, 1];
-  return [snapZero(v[0] / len), snapZero(v[1] / len), snapZero(v[2] / len)];
-}
-
-export type Transform3D = {
-  position: readonly [number, number, number];
-  rotation: readonly [number, number, number];
+  return len <= 1e-12 ? [0, 0, 1] : [snap(v[0] / len), snap(v[1] / len), snap(v[2] / len)];
 };
-
-type Profile2DSummary = {
-  area: number;
-  perimeter: number;
-  centroid: [number, number];
-  bbox: BoundingBox3D;
-  points: [number, number][];
+const assertOcctDone = (op: OcctAny, msg: string) => { if (typeof op.IsDone === "function" && !op.IsDone()) throw new Error(msg); };
+const getProfileZ = (entity: Entity) => {
+  const z = entity.properties?.z ?? entity.properties?.elevation;
+  return typeof z === "number" && Number.isFinite(z) ? z : 0;
 };
-
-function sampleEllipsePoints(
-  cx: number,
-  cy: number,
-  rx: number,
-  ry: number,
-  rot: number,
-  segments = 64,
-): [number, number][] {
-  const pts: [number, number][] = [];
-  const cos = Math.cos(rot);
-  const sin = Math.sin(rot);
-  for (let i = 0; i < segments; i++) {
-    const t = (i / segments) * Math.PI * 2;
-    const lx = rx * Math.cos(t);
-    const ly = ry * Math.sin(t);
-    pts.push([cx + lx * cos - ly * sin, cy + lx * sin + ly * cos]);
-  }
-  return pts;
+function forEachTopo(oc: OcctAny, shape: unknown, shapeEnum: unknown, fn: (cur: OcctAny) => void): void {
+  const exp = new oc.TopExp_Explorer_2(shape, shapeEnum, oc.TopAbs_ShapeEnum.TopAbs_SHAPE);
+  while (exp.More()) { fn(exp.Current()); exp.Next(); }
 }
 
-function sampleArcPoints(
-  cx: number,
-  cy: number,
-  r: number,
-  startAngle: number,
-  endAngle: number,
-  segments = 48,
-): [number, number][] {
-  const pts: [number, number][] = [];
-  let sweep = endAngle - startAngle;
-  if (Math.abs(sweep) < 1e-9) sweep = Math.PI * 2;
-  for (let i = 0; i <= segments; i++) {
-    const a = startAngle + (sweep * i) / segments;
-    pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
-  }
-  return pts;
+function sampleEllipsePoints(cx: number, cy: number, rx: number, ry: number, rot: number, segments = 64): [number, number][] {
+  const cos = Math.cos(rot), sin = Math.sin(rot);
+  return Array.from({ length: segments }, (_, i) => {
+    const t = (i / segments) * Math.PI * 2, lx = rx * Math.cos(t), ly = ry * Math.sin(t);
+    return [cx + lx * cos - ly * sin, cy + lx * sin + ly * cos] as [number, number];
+  });
 }
 
-function polygonAreaAndCentroid(pts: [number, number][]): {
-  area: number;
-  perimeter: number;
-  centroid: [number, number];
-} {
-  if (pts.length < 3) {
-    return { area: 0, perimeter: 0, centroid: [0, 0] };
-  }
-  let signed2 = 0;
-  let cxSum = 0;
-  let cySum = 0;
-  let perimeter = 0;
+function sampleArcPoints(cx: number, cy: number, r: number, start: number, end: number, segments = 48): [number, number][] {
+  const sweep = Math.abs(end - start) < 1e-9 ? Math.PI * 2 : end - start;
+  return Array.from({ length: segments + 1 }, (_, i) => {
+    const a = start + (sweep * i) / segments;
+    return [cx + r * Math.cos(a), cy + r * Math.sin(a)] as [number, number];
+  });
+}
+
+function polygonAreaAndCentroid(pts: [number, number][]) {
+  if (pts.length < 3) return { area: 0, perimeter: 0, centroid: [0, 0] as [number, number] };
+  let signed2 = 0, cxSum = 0, cySum = 0, perimeter = 0;
   for (let i = 0; i < pts.length; i++) {
-    const [x0, y0] = pts[i];
-    const [x1, y1] = pts[(i + 1) % pts.length];
-    const cross = x0 * y1 - x1 * y0;
-    signed2 += cross;
-    cxSum += (x0 + x1) * cross;
-    cySum += (y0 + y1) * cross;
+    const [x0, y0] = pts[i], [x1, y1] = pts[(i + 1) % pts.length], cross = x0 * y1 - x1 * y0;
+    signed2 += cross; cxSum += (x0 + x1) * cross; cySum += (y0 + y1) * cross;
     perimeter += Math.hypot(x1 - x0, y1 - y0);
   }
   const area = Math.abs(signed2) / 2;
   if (area <= 1e-12) {
-    const avgX = pts.reduce((s, p) => s + p[0], 0) / pts.length;
-    const avgY = pts.reduce((s, p) => s + p[1], 0) / pts.length;
-    return { area: 0, perimeter, centroid: [avgX, avgY] };
+    return { area: 0, perimeter, centroid: [pts.reduce((s, p) => s + p[0], 0) / pts.length, pts.reduce((s, p) => s + p[1], 0) / pts.length] as [number, number] };
   }
-  return {
-    area,
-    perimeter,
-    centroid: [cxSum / (3 * signed2), cySum / (3 * signed2)],
-  };
+  return { area, perimeter, centroid: [cxSum / (3 * signed2), cySum / (3 * signed2)] as [number, number] };
 }
 
 export function analyze2dProfile(entity: Entity): Profile2DSummary {
-  const bbox = getBoundingBox3D(entity);
-  const c = entity.coords ?? [];
+  const bbox = getBoundingBox3D(entity), c = entity.coords ?? [];
   switch (entity.type) {
     case "rectangle": {
       const [x = 0, y = 0, w = 0, h = 0] = c;
-      const pts: [number, number][] = [
-        [x, y],
-        [x + w, y],
-        [x + w, y + h],
-        [x, y + h],
-      ];
-      return {
-        area: Math.abs(w * h),
-        perimeter: 2 * (Math.abs(w) + Math.abs(h)),
-        centroid: [x + w / 2, y + h / 2],
-        bbox,
-        points: pts,
-      };
+      return { area: Math.abs(w * h), perimeter: 2 * (Math.abs(w) + Math.abs(h)), centroid: [x + w / 2, y + h / 2], bbox, points: [[x, y], [x + w, y], [x + w, y + h], [x, y + h]] };
     }
     case "circle": {
-      const [cx = 0, cy = 0, r = 0] = c;
-      const ar = Math.abs(r);
-      return {
-        area: Math.PI * ar * ar,
-        perimeter: 2 * Math.PI * ar,
-        centroid: [cx, cy],
-        bbox,
-        points: sampleEllipsePoints(cx, cy, ar, ar, 0, 64),
-      };
+      const [cx = 0, cy = 0, r = 0] = c, ar = Math.abs(r);
+      return { area: Math.PI * ar * ar, perimeter: 2 * Math.PI * ar, centroid: [cx, cy], bbox, points: sampleEllipsePoints(cx, cy, ar, ar, 0) };
     }
     case "ellipse": {
-      const [cx = 0, cy = 0, rx = 0, ry = 0, rot = 0] = c;
-      const a = Math.abs(rx);
-      const b = Math.abs(ry);
+      const [cx = 0, cy = 0, rx = 0, ry = 0, rot = 0] = c, a = Math.abs(rx), b = Math.abs(ry);
       const hVal = ((a - b) * (a - b)) / Math.max(1e-12, (a + b) * (a + b));
-      const perimeter =
-        Math.PI * (a + b) * (1 + (3 * hVal) / (10 + Math.sqrt(4 - 3 * hVal)));
-      return {
-        area: Math.PI * a * b,
-        perimeter,
-        centroid: [cx, cy],
-        bbox,
-        points: sampleEllipsePoints(cx, cy, a, b, rot, 64),
-      };
+      return { area: Math.PI * a * b, perimeter: Math.PI * (a + b) * (1 + (3 * hVal) / (10 + Math.sqrt(4 - 3 * hVal))), centroid: [cx, cy], bbox, points: sampleEllipsePoints(cx, cy, a, b, rot) };
     }
     case "polygon":
     case "polyline": {
       const pts: [number, number][] = [];
       for (let i = 0; i + 1 < c.length; i += 2) {
-        const pt: [number, number] = [c[i], c[i + 1]];
         const prev = pts[pts.length - 1];
-        if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 1e-9) {
-          pts.push(pt);
-        }
+        if (!prev || Math.hypot(c[i] - prev[0], c[i + 1] - prev[1]) > 1e-9) pts.push([c[i], c[i + 1]]);
       }
-      if (
-        pts.length > 2 &&
-        Math.hypot(
-          pts[0][0] - pts[pts.length - 1][0],
-          pts[0][1] - pts[pts.length - 1][1],
-        ) <= 1e-9
-      ) {
-        pts.pop();
-      }
-      const { area, perimeter, centroid } = polygonAreaAndCentroid(pts);
-      return { area, perimeter, centroid, bbox, points: pts };
+      if (pts.length > 2 && Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) <= 1e-9) pts.pop();
+      return { ...polygonAreaAndCentroid(pts), bbox, points: pts };
     }
     case "arc": {
       const [cx = 0, cy = 0, r = 0, start = 0, end = Math.PI * 2] = c;
-      const pts = sampleArcPoints(cx, cy, Math.abs(r), start, end, 48);
-      const { area, perimeter, centroid } = polygonAreaAndCentroid(pts);
-      return { area, perimeter, centroid, bbox, points: pts };
+      const pts = sampleArcPoints(cx, cy, Math.abs(r), start, end);
+      return { ...polygonAreaAndCentroid(pts), bbox, points: pts };
     }
     default:
-      throw new Error(
-        `Unsupported 2D profile entity type "${entity.type}". Expected rectangle, circle, ellipse, polygon, polyline, or arc.`,
-      );
+      throw new Error(`Unsupported 2D profile entity type "${entity.type}". Expected rectangle, circle, ellipse, polygon, polyline, or arc.`);
   }
 }
 
-function getProfileZ(entity: Entity): number {
-  const zProp = entity.properties?.z ?? entity.properties?.elevation;
-  if (typeof zProp === "number" && Number.isFinite(zProp)) {
-    return zProp;
-  }
-  return 0;
-}
-
-function buildPolygonWireOcct(
-  oc: OcctAny,
-  points3d: [number, number, number][],
-  close: boolean,
-): unknown {
+function buildPolygonWireOcct(oc: OcctAny, points3d: Vec3[], close: boolean): unknown {
   const poly = new oc.BRepBuilderAPI_MakePolygon_1();
-  for (const [x, y, z] of points3d) {
-    poly.Add_1(new oc.gp_Pnt_3(x, y, z));
-  }
-  if (close) {
-    poly.Close();
-  }
+  for (const [x, y, z] of points3d) poly.Add_1(new oc.gp_Pnt_3(x, y, z));
+  if (close) poly.Close();
   return poly.Wire();
 }
 
-function buildProfileWireOcct(
-  oc: OcctAny,
-  entity: Entity,
-  zOverride?: number,
-): unknown {
-  const z = zOverride ?? getProfileZ(entity);
-  const c = entity.coords ?? [];
-  switch (entity.type) {
-    case "circle": {
-      const [cx = 0, cy = 0, r = 0] = c;
-      if (r <= 0) throw new Error("Circle profile must have positive radius");
-      const ax2 = new oc.gp_Ax2_3(
-        new oc.gp_Pnt_3(cx, cy, z),
-        new oc.gp_Dir_4(0, 0, 1),
-      );
-      const circ = new oc.gp_Circ_2(ax2, r);
-      const edge = new oc.BRepBuilderAPI_MakeEdge_8(circ).Edge();
-      return new oc.BRepBuilderAPI_MakeWire_2(edge).Wire();
-    }
-    case "ellipse": {
-      const [cx = 0, cy = 0, rx = 0, ry = 0, rot = 0] = c;
-      if (rx <= 0 || ry <= 0) {
-        throw new Error("Ellipse profile must have positive radii");
-      }
-      const major = Math.max(rx, ry);
-      const minor = Math.min(rx, ry);
-      const angle = ry > rx ? rot + Math.PI / 2 : rot;
-      const ax2 = new oc.gp_Ax2_2(
-        new oc.gp_Pnt_3(cx, cy, z),
-        new oc.gp_Dir_4(0, 0, 1),
-        new oc.gp_Dir_4(Math.cos(angle), Math.sin(angle), 0),
-      );
-      const elips = new oc.gp_Elips_2(ax2, major, minor);
-      const edge = new oc.BRepBuilderAPI_MakeEdge_12(elips).Edge();
-      return new oc.BRepBuilderAPI_MakeWire_2(edge).Wire();
-    }
-    case "rectangle": {
-      const [x = 0, y = 0, w = 0, h = 0] = c;
-      if (Math.abs(w) <= 1e-9 || Math.abs(h) <= 1e-9) {
-        throw new Error("Rectangle profile must have non-zero width and height");
-      }
-      return buildPolygonWireOcct(
-        oc,
-        [
-          [x, y, z],
-          [x + w, y, z],
-          [x + w, y + h, z],
-          [x, y + h, z],
-        ],
-        true,
-      );
-    }
-    case "polygon":
-    case "polyline":
-    case "arc": {
-      const summary = analyze2dProfile(entity);
-      if (summary.points.length < 3 || summary.area <= 1e-9) {
-        throw new Error(`Profile "${entity.id}" has zero area or fewer than 3 distinct points`);
-      }
-      return buildPolygonWireOcct(
-        oc,
-        summary.points.map(([px, py]) => [px, py, z]),
-        true,
-      );
-    }
-    default:
-      throw new Error(`Unsupported 2D profile type: ${entity.type}`);
-  }
-}
+/** Unified plane-parameterized profile wire builder (XY at z or arbitrary 3D PlaneFrame). */
+function buildProfileWireOcct(oc: OcctAny, entity: Entity, zOrPlane?: number | PlaneFrame): unknown {
+  const c = entity.coords ?? [], onPlane = typeof zOrPlane === "object";
+  const z = onPlane ? 0 : (zOrPlane ?? getProfileZ(entity));
+  const origin: Vec3 = onPlane ? zOrPlane.origin : [0, 0, z];
+  const n: Vec3 = onPlane ? normalize3(zOrPlane.normal) : [0, 0, 1];
+  const uAxis: Vec3 = onPlane ? normalize3(cross3(Math.abs(n[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0], n)) : [1, 0, 0];
+  const vAxis: Vec3 = onPlane ? cross3(n, uAxis) : [0, 1, 0];
 
-function buildProfileWireOnPlaneOcct(
-  oc: OcctAny,
-  entity: Entity,
-  origin: [number, number, number],
-  normal: [number, number, number],
-): unknown {
-  const n = normalize3(normal);
-  const upRef: [number, number, number] =
-    Math.abs(n[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
-  // uAxis = normalize(upRef x n)
-  const ux0 = upRef[1] * n[2] - upRef[2] * n[1];
-  const uy0 = upRef[2] * n[0] - upRef[0] * n[2];
-  const uz0 = upRef[0] * n[1] - upRef[1] * n[0];
-  const uAxis = normalize3([ux0, uy0, uz0]);
-  // vAxis = n x uAxis
-  const vAxis: [number, number, number] = [
-    n[1] * uAxis[2] - n[2] * uAxis[1],
-    n[2] * uAxis[0] - n[0] * uAxis[2],
-    n[0] * uAxis[1] - n[1] * uAxis[0],
-  ];
-
-  const c = entity.coords ?? [];
   if (entity.type === "circle") {
-    const r = Math.abs(c[2] ?? 0);
+    const r = onPlane ? Math.abs(c[2] ?? 0) : (c[2] ?? 0);
     if (r <= 0) throw new Error("Circle profile must have positive radius");
-    const ax2 = new oc.gp_Ax2_2(
-      new oc.gp_Pnt_3(origin[0], origin[1], origin[2]),
-      new oc.gp_Dir_4(n[0], n[1], n[2]),
-      new oc.gp_Dir_4(uAxis[0], uAxis[1], uAxis[2]),
-    );
-    const circ = new oc.gp_Circ_2(ax2, r);
-    const edge = new oc.BRepBuilderAPI_MakeEdge_8(circ).Edge();
-    return new oc.BRepBuilderAPI_MakeWire_2(edge).Wire();
+    const ctr: Vec3 = onPlane ? origin : [c[0] ?? 0, c[1] ?? 0, z];
+    const ax2 = new oc.gp_Ax2_2(new oc.gp_Pnt_3(...ctr), new oc.gp_Dir_4(...n), new oc.gp_Dir_4(...uAxis));
+    return new oc.BRepBuilderAPI_MakeWire_2(new oc.BRepBuilderAPI_MakeEdge_8(new oc.gp_Circ_2(ax2, r)).Edge()).Wire();
   }
-
+  if (!onPlane && entity.type === "ellipse") {
+    const [cx = 0, cy = 0, rx = 0, ry = 0, rot = 0] = c;
+    if (rx <= 0 || ry <= 0) throw new Error("Ellipse profile must have positive radii");
+    const ang = ry > rx ? rot + Math.PI / 2 : rot;
+    const ax2 = new oc.gp_Ax2_2(new oc.gp_Pnt_3(cx, cy, z), new oc.gp_Dir_4(0, 0, 1), new oc.gp_Dir_4(Math.cos(ang), Math.sin(ang), 0));
+    return new oc.BRepBuilderAPI_MakeWire_2(new oc.BRepBuilderAPI_MakeEdge_12(new oc.gp_Elips_2(ax2, Math.max(rx, ry), Math.min(rx, ry))).Edge()).Wire();
+  }
   const summary = analyze2dProfile(entity);
-  if (summary.points.length < 3 || summary.area <= 1e-9) {
-    throw new Error(`Profile "${entity.id}" has zero area`);
-  }
-  const [pcx, pcy] = summary.centroid;
-  const pts3d: [number, number, number][] = summary.points.map(([px, py]) => {
-    const dx = px - pcx;
-    const dy = py - pcy;
-    return [
-      origin[0] + dx * uAxis[0] + dy * vAxis[0],
-      origin[1] + dx * uAxis[1] + dy * vAxis[1],
-      origin[2] + dx * uAxis[2] + dy * vAxis[2],
-    ];
-  });
-  return buildPolygonWireOcct(oc, pts3d, true);
+  if (summary.points.length < 3 || summary.area <= 1e-9) throw new Error(`Profile "${entity.id}" has zero area or fewer than 3 distinct points`);
+  const [ox, oy] = onPlane ? summary.centroid : [0, 0];
+  return buildPolygonWireOcct(oc, summary.points.map(([px, py]) => {
+    const dx = px - ox, dy = py - oy;
+    return [origin[0] + dx * uAxis[0] + dy * vAxis[0], origin[1] + dx * uAxis[1] + dy * vAxis[1], origin[2] + dx * uAxis[2] + dy * vAxis[2]] as Vec3;
+  }), true);
 }
 
-function buildPathWireOcct(
-  oc: OcctAny,
-  pathEntity: Entity,
-): {
-  wire: unknown;
-  startPoint: [number, number, number];
-  startTangent: [number, number, number];
-} {
-  const z = getProfileZ(pathEntity);
-  const c = pathEntity.coords ?? [];
+function buildPathWireOcct(oc: OcctAny, pathEntity: Entity): { wire: unknown; startPoint: Vec3; startTangent: Vec3 } {
+  const z = getProfileZ(pathEntity), c = pathEntity.coords ?? [];
+  const fromPts = (pts: Vec3[], close: boolean) => ({
+    wire: buildPolygonWireOcct(oc, pts, close),
+    startPoint: pts[0],
+    startTangent: normalize3([pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2]]),
+  });
   switch (pathEntity.type) {
     case "line": {
-      const [x1 = 0, y1 = 0, x2 = 0, y2 = 0] = c;
-      const len = Math.hypot(x2 - x1, y2 - y1);
-      if (len <= 1e-9) {
-        throw new Error("Sweep path line has zero length");
-      }
-      const edge = new oc.BRepBuilderAPI_MakeEdge_3(
-        new oc.gp_Pnt_3(x1, y1, z),
-        new oc.gp_Pnt_3(x2, y2, z),
-      ).Edge();
-      const wire = new oc.BRepBuilderAPI_MakeWire_2(edge).Wire();
-      return {
-        wire,
-        startPoint: [x1, y1, z],
-        startTangent: [(x2 - x1) / len, (y2 - y1) / len, 0],
-      };
+      const [x1 = 0, y1 = 0, x2 = 0, y2 = 0] = c, len = Math.hypot(x2 - x1, y2 - y1);
+      if (len <= 1e-9) throw new Error("Sweep path line has zero length");
+      const edge = new oc.BRepBuilderAPI_MakeEdge_3(new oc.gp_Pnt_3(x1, y1, z), new oc.gp_Pnt_3(x2, y2, z)).Edge();
+      return { wire: new oc.BRepBuilderAPI_MakeWire_2(edge).Wire(), startPoint: [x1, y1, z], startTangent: [(x2 - x1) / len, (y2 - y1) / len, 0] };
     }
     case "polyline":
     case "polygon":
     case "spline": {
-      const pts: [number, number, number][] = [];
+      const pts: Vec3[] = [];
       for (let i = 0; i + 1 < c.length; i += 2) {
-        const pt: [number, number, number] = [c[i], c[i + 1], z];
-        const prev = pts[pts.length - 1];
-        if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1], pt[2] - prev[2]) > 1e-9) {
-          pts.push(pt);
-        }
+        const pt: Vec3 = [c[i], c[i + 1], z], prev = pts[pts.length - 1];
+        if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1], pt[2] - prev[2]) > 1e-9) pts.push(pt);
       }
-      if (pts.length < 2) {
-        throw new Error("Sweep path must contain at least 2 distinct points");
-      }
-      const close =
-        pathEntity.type === "polygon" ||
-        (pathEntity.type === "polyline" && Boolean(pathEntity.closed));
-      const wire = buildPolygonWireOcct(oc, pts, close);
-      const dx = pts[1][0] - pts[0][0];
-      const dy = pts[1][1] - pts[0][1];
-      const dz = pts[1][2] - pts[0][2];
-      return {
-        wire,
-        startPoint: pts[0],
-        startTangent: normalize3([dx, dy, dz]),
-      };
+      if (pts.length < 2) throw new Error("Sweep path must contain at least 2 distinct points");
+      return fromPts(pts, pathEntity.type === "polygon" || (pathEntity.type === "polyline" && Boolean(pathEntity.closed)));
     }
     case "arc": {
       const [cx = 0, cy = 0, r = 0, start = 0, end = Math.PI] = c;
       if (r <= 0) throw new Error("Sweep path arc must have positive radius");
-      const pts = sampleArcPoints(cx, cy, r, start, end, 48).map(
-        ([px, py]) => [px, py, z] as [number, number, number],
-      );
-      const wire = buildPolygonWireOcct(oc, pts, false);
-      const dx = pts[1][0] - pts[0][0];
-      const dy = pts[1][1] - pts[0][1];
-      return {
-        wire,
-        startPoint: pts[0],
-        startTangent: normalize3([dx, dy, 0]),
-      };
+      return fromPts(sampleArcPoints(cx, cy, r, start, end).map(([px, py]) => [px, py, z]), false);
     }
     case "circle": {
       const [cx = 0, cy = 0, r = 0] = c;
       if (r <= 0) throw new Error("Sweep path circle must have positive radius");
-      const ax2 = new oc.gp_Ax2_3(
-        new oc.gp_Pnt_3(cx, cy, z),
-        new oc.gp_Dir_4(0, 0, 1),
-      );
-      const circ = new oc.gp_Circ_2(ax2, r);
-      const edge = new oc.BRepBuilderAPI_MakeEdge_8(circ).Edge();
-      const wire = new oc.BRepBuilderAPI_MakeWire_2(edge).Wire();
-      return {
-        wire,
-        startPoint: [cx + r, cy, z],
-        startTangent: [0, 1, 0],
-      };
+      const ax2 = new oc.gp_Ax2_3(new oc.gp_Pnt_3(cx, cy, z), new oc.gp_Dir_4(0, 0, 1));
+      const wire = new oc.BRepBuilderAPI_MakeWire_2(new oc.BRepBuilderAPI_MakeEdge_8(new oc.gp_Circ_2(ax2, r)).Edge()).Wire();
+      return { wire, startPoint: [cx + r, cy, z], startTangent: [0, 1, 0] };
     }
-    default:
-      throw new Error(`Unsupported sweep path entity type: ${pathEntity.type}`);
+    default: throw new Error(`Unsupported sweep path entity type: ${pathEntity.type}`);
   }
 }
 
 function makeTransformOcct(oc: OcctAny, transform: Transform3D): unknown {
-  const [rx, ry, rz] = transform.rotation;
-  const [tx, ty, tz] = transform.position;
-
-  const trRx = new oc.gp_Trsf_1();
-  if (Math.abs(rx) > 1e-12) {
-    trRx.SetRotation_1(
-      new oc.gp_Ax1_2(new oc.gp_Pnt_3(0, 0, 0), new oc.gp_Dir_4(1, 0, 0)),
-      rx,
-    );
-  }
-  const trRy = new oc.gp_Trsf_1();
-  if (Math.abs(ry) > 1e-12) {
-    trRy.SetRotation_1(
-      new oc.gp_Ax1_2(new oc.gp_Pnt_3(0, 0, 0), new oc.gp_Dir_4(0, 1, 0)),
-      ry,
-    );
-  }
-  const trRz = new oc.gp_Trsf_1();
-  if (Math.abs(rz) > 1e-12) {
-    trRz.SetRotation_1(
-      new oc.gp_Ax1_2(new oc.gp_Pnt_3(0, 0, 0), new oc.gp_Dir_4(0, 0, 1)),
-      rz,
-    );
-  }
-  const trT = new oc.gp_Trsf_1();
+  const [rx, ry, rz] = transform.rotation, [tx, ty, tz] = transform.position;
+  const combined = new oc.gp_Trsf_1(), trT = new oc.gp_Trsf_1();
   trT.SetTranslation_1(new oc.gp_Vec_4(tx, ty, tz));
-
-  // Match rotatePoint order in assemblyAnalysis.ts: Rx then Ry then Rz then Translate
-  // So combined = T * Rz * Ry * Rx
-  const combined = new oc.gp_Trsf_1();
   combined.Multiply(trT);
-  combined.Multiply(trRz);
-  combined.Multiply(trRy);
-  combined.Multiply(trRx);
+  for (const [ang, dir] of [[rz, [0, 0, 1]], [ry, [0, 1, 0]], [rx, [1, 0, 0]]] as Array<[number, Vec3]>) {
+    if (Math.abs(ang) > 1e-12) {
+      const tr = new oc.gp_Trsf_1();
+      tr.SetRotation_1(new oc.gp_Ax1_2(new oc.gp_Pnt_3(0, 0, 0), new oc.gp_Dir_4(...dir)), ang);
+      combined.Multiply(tr);
+    }
+  }
   return combined;
 }
 
-export function extractShapeMeshOcct(
-  oc: OcctAny,
-  shape: unknown,
-  linearDeflection = 0.5,
-  angularDeflection = 0.5,
-): SolidMeshData {
-  new oc.BRepMesh_IncrementalMesh_2(
-    shape,
-    linearDeflection,
-    false,
-    angularDeflection,
-    true,
-  );
-  const positions: number[] = [];
-  const indices: number[] = [];
-
-  const exp = new oc.TopExp_Explorer_2(
-    shape,
-    oc.TopAbs_ShapeEnum.TopAbs_FACE,
-    oc.TopAbs_ShapeEnum.TopAbs_SHAPE,
-  );
-
-  while (exp.More()) {
-    const face = oc.TopoDS.Face_1(exp.Current());
-    const loc = new oc.TopLoc_Location_1();
-    const handle = oc.BRep_Tool.Triangulation(face, loc);
-    if (handle && !handle.IsNull()) {
-      const tri = handle.get();
-      const nbNodes = tri.NbNodes();
-      const nbTris = tri.NbTriangles();
-      const nodes = tri.Nodes();
-      const tris = tri.Triangles();
-      const trsf = loc.Transformation();
-      const isReversed =
-        face.Orientation_1() === oc.TopAbs_Orientation.TopAbs_REVERSED;
-      const baseVertexOffset = positions.length / 3;
-
-      for (let i = 1; i <= nbNodes; i++) {
-        const pt = nodes.Value(i).Transformed(trsf);
-        positions.push(snapZero(pt.X()), snapZero(pt.Y()), snapZero(pt.Z()));
-      }
-
-      for (let i = 1; i <= nbTris; i++) {
-        const t = tris.Value(i);
-        const n1 = t.Value(1) - 1 + baseVertexOffset;
-        const n2 = t.Value(2) - 1 + baseVertexOffset;
-        const n3 = t.Value(3) - 1 + baseVertexOffset;
-        if (isReversed) {
-          indices.push(n1, n3, n2);
-        } else {
-          indices.push(n1, n2, n3);
-        }
-      }
+export function extractShapeMeshOcct(oc: OcctAny, shape: unknown, linearDeflection = 0.5, angularDeflection = 0.5): SolidMeshData {
+  new oc.BRepMesh_IncrementalMesh_2(shape, linearDeflection, false, angularDeflection, true);
+  const positions: number[] = [], indices: number[] = [];
+  forEachTopo(oc, shape, oc.TopAbs_ShapeEnum.TopAbs_FACE, (cur) => {
+    const face = oc.TopoDS.Face_1(cur), loc = new oc.TopLoc_Location_1(), handle = oc.BRep_Tool.Triangulation(face, loc);
+    if (!handle || handle.IsNull()) return;
+    const tri = handle.get(), nodes = tri.Nodes(), tris = tri.Triangles(), trsf = loc.Transformation();
+    const rev = face.Orientation_1() === oc.TopAbs_Orientation.TopAbs_REVERSED, base = positions.length / 3;
+    for (let i = 1; i <= tri.NbNodes(); i++) {
+      const pt = nodes.Value(i).Transformed(trsf);
+      positions.push(snap(pt.X()), snap(pt.Y()), snap(pt.Z()));
     }
-    exp.Next();
-  }
-
+    for (let i = 1; i <= tri.NbTriangles(); i++) {
+      const t = tris.Value(i), n1 = t.Value(1) - 1 + base, n2 = t.Value(2) - 1 + base, n3 = t.Value(3) - 1 + base;
+      if (rev) indices.push(n1, n3, n2); else indices.push(n1, n2, n3);
+    }
+  });
   return { positions, indices };
 }
 
-function classifyAxisFaceName(
-  normal: [number, number, number],
-): string | undefined {
-  const [nx, ny, nz] = normal;
-  if (nx < -0.999) return "left";
-  if (nx > 0.999) return "right";
-  if (ny < -0.999) return "front";
-  if (ny > 0.999) return "back";
-  if (nz < -0.999) return "bottom";
-  if (nz > 0.999) return "top";
+function classifyAxisFaceName([nx, ny, nz]: Vec3): string | undefined {
+  if (nx < -0.999) return "left"; if (nx > 0.999) return "right";
+  if (ny < -0.999) return "front"; if (ny > 0.999) return "back";
+  if (nz < -0.999) return "bottom"; if (nz > 0.999) return "top";
   return undefined;
 }
 
-function extractShapeTopologyOcct(
-  oc: OcctAny,
-  shape: unknown,
-  entityType?: string,
-): {
-  topology: SolidTopologyData;
-  rawFaces: Array<{ id: string; face: unknown; normal: [number, number, number]; center: [number, number, number]; area: number }>;
-  rawEdges: Array<{ id: string; edge: unknown; degenerated: boolean; length: number }>;
-} {
-  const rawFaces: Array<{
-    id: string;
-    face: unknown;
-    normal: [number, number, number];
-    center: [number, number, number];
-    area: number;
-    surfaceType: string;
-  }> = [];
-
-  const faceExp = new oc.TopExp_Explorer_2(
-    shape,
-    oc.TopAbs_ShapeEnum.TopAbs_FACE,
-    oc.TopAbs_ShapeEnum.TopAbs_SHAPE,
-  );
-  const seenFaces: OcctAny[] = [];
-  while (faceExp.More()) {
-    const face = oc.TopoDS.Face_1(faceExp.Current());
-    if (!seenFaces.some((existing) => existing.IsSame(face))) {
-      seenFaces.push(face);
-      const props = new oc.GProp_GProps_1();
-      oc.BRepGProp.SurfaceProperties_1(face, props, false, false);
-      const area = snapZero(props.Mass());
-      const c = props.CentreOfMass();
-      const center = cleanVec3([c.X(), c.Y(), c.Z()]);
-
-      let normal: [number, number, number] = [0, 0, 1];
-      let surfaceType = "surface";
-      try {
-        const surf = new oc.BRepAdaptor_Surface_2(face, true);
-        const uMin = surf.FirstUParameter();
-        const uMax = surf.LastUParameter();
-        const vMin = surf.FirstVParameter();
-        const vMax = surf.LastVParameter();
-        const uMid = Number.isFinite(uMin) && Number.isFinite(uMax) ? (uMin + uMax) / 2 : 0;
-        const vMid = Number.isFinite(vMin) && Number.isFinite(vMax) ? (vMin + vMax) / 2 : 0;
-        const sl = new oc.BRepLProp_SLProps_1(surf, uMid, vMid, 1, 1e-6);
-        if (sl.IsNormalDefined()) {
-          const n = sl.Normal();
-          const sign =
-            face.Orientation_1() === oc.TopAbs_Orientation.TopAbs_REVERSED ? -1 : 1;
-          normal = normalize3([n.X() * sign, n.Y() * sign, n.Z() * sign]);
-        }
-        const stEnum = surf.GetType();
-        if (stEnum === oc.GeomAbs_SurfaceType?.GeomAbs_Plane) surfaceType = "plane";
-        else if (stEnum === oc.GeomAbs_SurfaceType?.GeomAbs_Cylinder) surfaceType = "cylinder";
-        else if (stEnum === oc.GeomAbs_SurfaceType?.GeomAbs_Cone) surfaceType = "cone";
-        else if (stEnum === oc.GeomAbs_SurfaceType?.GeomAbs_Sphere) surfaceType = "sphere";
-        else if (stEnum === oc.GeomAbs_SurfaceType?.GeomAbs_Torus) surfaceType = "torus";
-        else if (stEnum === oc.GeomAbs_SurfaceType?.GeomAbs_BSplineSurface) surfaceType = "bspline";
-      } catch {
-        // Keep fallback normal
+function extractShapeTopologyOcct(oc: OcctAny, shape: unknown, entityType?: string) {
+  const rawFaces: RawFace[] = [], seenFaces: OcctAny[] = [], st = oc.GeomAbs_SurfaceType;
+  const surfNames: Array<[unknown, string]> = [
+    [st?.GeomAbs_Plane, "plane"], [st?.GeomAbs_Cylinder, "cylinder"], [st?.GeomAbs_Cone, "cone"],
+    [st?.GeomAbs_Sphere, "sphere"], [st?.GeomAbs_Torus, "torus"], [st?.GeomAbs_BSplineSurface, "bspline"],
+  ];
+  forEachTopo(oc, shape, oc.TopAbs_ShapeEnum.TopAbs_FACE, (cur) => {
+    const face = oc.TopoDS.Face_1(cur);
+    if (seenFaces.some((f) => f.IsSame(face))) return;
+    seenFaces.push(face);
+    const props = new oc.GProp_GProps_1();
+    oc.BRepGProp.SurfaceProperties_1(face, props, false, false);
+    const c = props.CentreOfMass();
+    let normal: Vec3 = [0, 0, 1], surfaceType = "surface";
+    try {
+      const surf = new oc.BRepAdaptor_Surface_2(face, true);
+      const uMin = surf.FirstUParameter(), uMax = surf.LastUParameter(), vMin = surf.FirstVParameter(), vMax = surf.LastVParameter();
+      const sl = new oc.BRepLProp_SLProps_1(surf, Number.isFinite(uMin) && Number.isFinite(uMax) ? (uMin + uMax) / 2 : 0, Number.isFinite(vMin) && Number.isFinite(vMax) ? (vMin + vMax) / 2 : 0, 1, 1e-6);
+      if (sl.IsNormalDefined()) {
+        const n = sl.Normal(), sign = face.Orientation_1() === oc.TopAbs_Orientation.TopAbs_REVERSED ? -1 : 1;
+        normal = normalize3([n.X() * sign, n.Y() * sign, n.Z() * sign]);
       }
+      surfaceType = surfNames.find(([en]) => en === surf.GetType())?.[1] ?? "surface";
+    } catch { /* keep fallback normal */ }
+    rawFaces.push({ id: `face_${rawFaces.length + 1}`, face, normal, center: cleanVec3([c.X(), c.Y(), c.Z()]), area: snap(props.Mass()), surfaceType });
+  });
 
-      rawFaces.push({
-        id: `face_${rawFaces.length + 1}`,
-        face,
-        normal,
-        center,
-        area,
-        surfaceType,
-      });
-    }
-    faceExp.Next();
-  }
-
-  // Assign canonical human-readable names when unique (e.g. box: left/right/front/back/bottom/top; cylinder: bottom/top/side; cone: bottom/lateral)
   if (entityType === "box" || (rawFaces.length === 6 && rawFaces.every((f) => f.surfaceType === "plane"))) {
-    const axisLabels = rawFaces.map((f) => classifyAxisFaceName(f.normal));
-    const uniqueLabels = new Set(axisLabels.filter(Boolean));
-    if (axisLabels.every(Boolean) && uniqueLabels.size === rawFaces.length) {
-      rawFaces.forEach((f, idx) => {
-        f.id = axisLabels[idx]!;
-      });
-    }
-  } else if (entityType === "cylinder" && rawFaces.length === 3) {
-    rawFaces.forEach((f) => {
-      if (f.surfaceType === "cylinder") f.id = "side";
-      else if (f.normal[2] > 0.99) f.id = "top";
-      else if (f.normal[2] < -0.99) f.id = "bottom";
-    });
-  } else if (entityType === "cone" && (rawFaces.length === 2 || rawFaces.length === 3)) {
-    rawFaces.forEach((f) => {
-      if (f.surfaceType === "cone") f.id = "lateral";
-      else if (f.normal[2] > 0.99) f.id = "top";
-      else if (f.normal[2] < -0.99) f.id = "bottom";
-    });
-  } else if (entityType === "sphere" && rawFaces.length === 1) {
-    rawFaces[0].id = "surface";
-  } else if (entityType === "torus" && rawFaces.length === 1) {
+    const labels = rawFaces.map((f) => classifyAxisFaceName(f.normal));
+    if (labels.every(Boolean) && new Set(labels).size === rawFaces.length) rawFaces.forEach((f, i) => { f.id = labels[i]!; });
+  } else if ((entityType === "cylinder" && rawFaces.length === 3) || (entityType === "cone" && (rawFaces.length === 2 || rawFaces.length === 3))) {
+    const sideType = entityType === "cylinder" ? "cylinder" : "cone", sideName = entityType === "cylinder" ? "side" : "lateral";
+    for (const f of rawFaces) f.id = f.surfaceType === sideType ? sideName : f.normal[2] > 0.99 ? "top" : f.normal[2] < -0.99 ? "bottom" : f.id;
+  } else if ((entityType === "sphere" || entityType === "torus") && rawFaces.length === 1) {
     rawFaces[0].id = "surface";
   }
 
-  // Deduplicate edges
-  const rawEdges: Array<{
-    id: string;
-    edge: unknown;
-    degenerated: boolean;
-    length: number;
-    start: [number, number, number];
-    end: [number, number, number];
-  }> = [];
-  const edgeExp = new oc.TopExp_Explorer_2(
-    shape,
-    oc.TopAbs_ShapeEnum.TopAbs_EDGE,
-    oc.TopAbs_ShapeEnum.TopAbs_SHAPE,
-  );
-  const seenEdges: OcctAny[] = [];
-  while (edgeExp.More()) {
-    const edge = oc.TopoDS.Edge_1(edgeExp.Current());
-    if (!seenEdges.some((existing) => existing.IsSame(edge))) {
-      seenEdges.push(edge);
-      const degenerated = Boolean(oc.BRep_Tool.Degenerated(edge));
-      if (degenerated) {
-        edgeExp.Next();
-        continue;
-      }
-      const lp = new oc.GProp_GProps_1();
-      oc.BRepGProp.LinearProperties(edge, lp, false, false);
-      const length = snapZero(lp.Mass());
-      let start: [number, number, number] = [0, 0, 0];
-      let end: [number, number, number] = [0, 0, 0];
-      try {
-        const vExp = new oc.TopExp_Explorer_2(
-          edge,
-          oc.TopAbs_ShapeEnum.TopAbs_VERTEX,
-          oc.TopAbs_ShapeEnum.TopAbs_SHAPE,
-        );
-        const pts: [number, number, number][] = [];
-        while (vExp.More()) {
-          const v = oc.TopoDS.Vertex_1(vExp.Current());
-          const p = oc.BRep_Tool.Pnt(v);
-          pts.push(cleanVec3([p.X(), p.Y(), p.Z()]));
-          vExp.Next();
-        }
-        if (pts.length >= 1) start = pts[0];
-        if (pts.length >= 2) end = pts[pts.length - 1];
-        else end = start;
-      } catch {
-        // ignore
-      }
-      rawEdges.push({
-        id: `edge_${rawEdges.length + 1}`,
-        edge,
-        degenerated,
-        length,
-        start,
-        end,
-      });
-    }
-    edgeExp.Next();
-  }
+  const rawEdges: RawEdge[] = [], seenEdges: OcctAny[] = [];
+  forEachTopo(oc, shape, oc.TopAbs_ShapeEnum.TopAbs_EDGE, (cur) => {
+    const edge = oc.TopoDS.Edge_1(cur);
+    if (seenEdges.some((e) => e.IsSame(edge)) || oc.BRep_Tool.Degenerated(edge)) return;
+    seenEdges.push(edge);
+    const lp = new oc.GProp_GProps_1();
+    oc.BRepGProp.LinearProperties(edge, lp, false, false);
+    const pts: Vec3[] = [];
+    try { forEachTopo(oc, edge, oc.TopAbs_ShapeEnum.TopAbs_VERTEX, (vc) => { const p = oc.BRep_Tool.Pnt(oc.TopoDS.Vertex_1(vc)); pts.push(cleanVec3([p.X(), p.Y(), p.Z()])); }); } catch { /* ignore */ }
+    const start: Vec3 = pts[0] ?? [0, 0, 0], end: Vec3 = pts.length >= 2 ? pts[pts.length - 1] : start;
+    rawEdges.push({ id: `edge_${rawEdges.length + 1}`, edge, degenerated: false, length: snap(lp.Mass()), start, end });
+  });
 
-  // Deduplicate vertices by position
-  const vertices: [number, number, number][] = [];
-  const vertexKeys = new Set<string>();
-  const vertExp = new oc.TopExp_Explorer_2(
-    shape,
-    oc.TopAbs_ShapeEnum.TopAbs_VERTEX,
-    oc.TopAbs_ShapeEnum.TopAbs_SHAPE,
-  );
-  while (vertExp.More()) {
-    const v = oc.TopoDS.Vertex_1(vertExp.Current());
-    const p = oc.BRep_Tool.Pnt(v);
-    const pt = cleanVec3([p.X(), p.Y(), p.Z()]);
+  const vertices: Vec3[] = [], vKeys = new Set<string>();
+  forEachTopo(oc, shape, oc.TopAbs_ShapeEnum.TopAbs_VERTEX, (vc) => {
+    const p = oc.BRep_Tool.Pnt(oc.TopoDS.Vertex_1(vc)), pt = cleanVec3([p.X(), p.Y(), p.Z()]);
     const key = `${pt[0].toFixed(6)},${pt[1].toFixed(6)},${pt[2].toFixed(6)}`;
-    if (!vertexKeys.has(key)) {
-      vertexKeys.add(key);
-      vertices.push(pt);
-    }
-    vertExp.Next();
-  }
+    if (!vKeys.has(key)) { vKeys.add(key); vertices.push(pt); }
+  });
 
   const topology: SolidTopologyData = {
-    faces: rawFaces.map((f) => ({
-      id: f.id,
-      normal: f.normal,
-      center: f.center,
-      area: f.area,
-      surfaceType: f.surfaceType,
-    })),
-    edges: rawEdges.map((e) => ({
-      id: e.id,
-      start: e.start,
-      end: e.end,
-      length: e.length,
-    })),
+    faces: rawFaces.map(({ id, normal, center, area, surfaceType }) => ({ id, normal, center, area, surfaceType })),
+    edges: rawEdges.map(({ id, start, end, length }) => ({ id, start, end, length })),
     vertices,
   };
-
   return { topology, rawFaces, rawEdges };
 }
 
-export function computeOcctMetricsForShape(
-  oc: OcctAny,
-  shape: unknown,
-  entityType?: string,
-  includeMesh = true,
-): SolidGeometryMetrics {
-  const vp = new oc.GProp_GProps_1();
+export function computeOcctMetricsForShape(oc: OcctAny, shape: unknown, entityType?: string, includeMesh = true): SolidGeometryMetrics {
+  const vp = new oc.GProp_GProps_1(), sp = new oc.GProp_GProps_1(), bnd = new oc.Bnd_Box_1();
   oc.BRepGProp.VolumeProperties_1(shape, vp, true, false, false);
-  const sp = new oc.GProp_GProps_1();
   oc.BRepGProp.SurfaceProperties_1(shape, sp, false, false);
-
-  const volume = Math.max(0, snapZero(vp.Mass()));
-  const surfaceArea = Math.max(0, snapZero(sp.Mass()));
-  const com = vp.CentreOfMass();
-  const centroid = cleanVec3([com.X(), com.Y(), com.Z()]);
-  const mat = vp.MatrixOfInertia();
-  const unitInertiaMm5 = {
-    Ixx: snapZero(mat.Value(1, 1)),
-    Iyy: snapZero(mat.Value(2, 2)),
-    Izz: snapZero(mat.Value(3, 3)),
-    Ixy: snapZero(mat.Value(1, 2)),
-    Ixz: snapZero(mat.Value(1, 3)),
-    Iyz: snapZero(mat.Value(2, 3)),
-  };
-
-  const bnd = new oc.Bnd_Box_1();
   oc.BRepBndLib.AddOptimal(shape, bnd, true, false);
-  const bbox: BoundingBox3D = bnd.IsVoid()
-    ? { min: [0, 0, 0], max: [0, 0, 0] }
-    : {
-        min: cleanVec3([bnd.GetXmin(), bnd.GetYmin(), bnd.GetZmin()]),
-        max: cleanVec3([bnd.GetXmax(), bnd.GetYmax(), bnd.GetZmax()]),
-      };
-
-  const { topology } = extractShapeTopologyOcct(oc, shape, entityType);
-  const mesh = includeMesh ? extractShapeMeshOcct(oc, shape, 0.5, 0.5) : undefined;
-
+  const com = vp.CentreOfMass(), mat = vp.MatrixOfInertia();
   return {
-    volume,
-    surfaceArea,
-    centroid,
-    bbox,
-    unitInertiaMm5,
-    topology,
-    mesh,
+    volume: Math.max(0, snap(vp.Mass())),
+    surfaceArea: Math.max(0, snap(sp.Mass())),
+    centroid: cleanVec3([com.X(), com.Y(), com.Z()]),
+    bbox: bnd.IsVoid() ? { min: [0, 0, 0], max: [0, 0, 0] } : { min: cleanVec3([bnd.GetXmin(), bnd.GetYmin(), bnd.GetZmin()]), max: cleanVec3([bnd.GetXmax(), bnd.GetYmax(), bnd.GetZmax()]) },
+    unitInertiaMm5: { Ixx: snap(mat.Value(1, 1)), Iyy: snap(mat.Value(2, 2)), Izz: snap(mat.Value(3, 3)), Ixy: snap(mat.Value(1, 2)), Ixz: snap(mat.Value(1, 3)), Iyz: snap(mat.Value(2, 3)) },
+    topology: extractShapeTopologyOcct(oc, shape, entityType).topology,
+    mesh: includeMesh ? extractShapeMeshOcct(oc, shape, 0.5, 0.5) : undefined,
   };
 }
 
 let occtTempFilenameSeq = 0;
-
-/**
- * Generate a short (<= 10 chars) filename for Emscripten/opencascade.js@1.1.1 virtual FS.
- * opencascade.js@1.1.1 uses 32-bit libc++ where std::string SSO holds at most 10 bytes;
- * passing >10-char strings through Embind Standard_CString triggers a temporary heap free.
- */
+/** Short (<= 10 chars) filename for opencascade.js@1.1.1 32-bit libc++ SSO limit. */
 export function makeShortOcctFilename(prefix: string, ext: string): string {
   occtTempFilenameSeq = (occtTempFilenameSeq + 1) % 10000;
-  const seq = String(occtTempFilenameSeq).padStart(4, "0");
-  const cleanPrefix = prefix.slice(0, 1) || "f";
-  const cleanExt = ext.slice(0, 3) || "tmp";
-  return `${cleanPrefix}${seq}.${cleanExt}`;
+  return `${prefix.slice(0, 1) || "f"}${String(occtTempFilenameSeq).padStart(4, "0")}.${ext.slice(0, 3) || "tmp"}`;
 }
 
-export function serializeOcctShapeToBrep(
-  oc: OcctAny,
-  shape: unknown,
-): string | undefined {
-  if (!oc || !shape || typeof oc.BRepTools?.Write_2 !== "function") {
-    return undefined;
-  }
-  const filename = makeShortOcctFilename("b", "brp");
+export function withOcctTempFile<T>(oc: OcctAny, prefix: string, ext: string, fn: (filename: string) => T): T {
+  const filename = makeShortOcctFilename(prefix, ext);
+  try { return fn(filename); } finally { try { oc.FS.unlink(`/${filename}`); } catch { /* ignore */ } }
+}
+
+export function serializeOcctShapeToBrep(oc: OcctAny, shape: unknown): string | undefined {
+  if (!oc || !shape || typeof oc.BRepTools?.Write_2 !== "function") return undefined;
   try {
-    const progress = new oc.Handle_Message_ProgressIndicator_1();
-    const ok = oc.BRepTools.Write_2(shape, filename, progress);
-    if (!ok) return undefined;
-    const brep = oc.FS.readFile(`/${filename}`, { encoding: "utf8" }) as string;
-    return typeof brep === "string" && brep.length > 0 ? brep : undefined;
-  } catch {
-    return undefined;
-  } finally {
-    try {
-      oc.FS.unlink(`/${filename}`);
-    } catch {
-      // ignore cleanup failure
-    }
-  }
+    return withOcctTempFile(oc, "b", "brp", (filename) => {
+      if (!oc.BRepTools.Write_2(shape, filename, new oc.Handle_Message_ProgressIndicator_1())) return undefined;
+      const brep = oc.FS.readFile(`/${filename}`, { encoding: "utf8" }) as string;
+      return typeof brep === "string" && brep.length > 0 ? brep : undefined;
+    });
+  } catch { return undefined; }
 }
 
-export function deserializeOcctShapeFromBrep(
-  oc: OcctAny,
-  brepText: string,
-): unknown | undefined {
-  if (
-    !oc ||
-    typeof brepText !== "string" ||
-    brepText.trim().length === 0 ||
-    typeof oc.BRepTools?.Read_2 !== "function"
-  ) {
-    return undefined;
-  }
-  const filename = makeShortOcctFilename("r", "brp");
+export function deserializeOcctShapeFromBrep(oc: OcctAny, brepText: string): unknown | undefined {
+  if (!oc || typeof brepText !== "string" || !brepText.trim() || typeof oc.BRepTools?.Read_2 !== "function") return undefined;
   try {
-    oc.FS.writeFile(`/${filename}`, brepText);
-    const shape = new oc.TopoDS_Shape();
-    const builder = new oc.BRep_Builder();
-    const progress = new oc.Handle_Message_ProgressIndicator_1();
-    const ok = oc.BRepTools.Read_2(shape, filename, builder, progress);
-    if (!ok || (typeof shape.IsNull === "function" && shape.IsNull())) {
-      return undefined;
-    }
-    return shape;
-  } catch {
-    return undefined;
-  } finally {
-    try {
-      oc.FS.unlink(`/${filename}`);
-    } catch {
-      // ignore cleanup failure
-    }
-  }
+    return withOcctTempFile(oc, "r", "brp", (filename) => {
+      oc.FS.writeFile(`/${filename}`, brepText);
+      const shape = new oc.TopoDS_Shape();
+      const ok = oc.BRepTools.Read_2(shape, filename, new oc.BRep_Builder(), new oc.Handle_Message_ProgressIndicator_1());
+      return ok && !(typeof shape.IsNull === "function" && shape.IsNull()) ? shape : undefined;
+    });
+  } catch { return undefined; }
 }
 
-type CachedShapeEntry = {
-  shape: unknown;
-  fingerprint?: string;
-};
+/** Shared primitive OCCT B-Rep builder (used by both GeometryEngine and StepParser). */
+export function buildStandalonePrimitiveShapeOcct(oc: OcctAny, entity: { type: string; coords?: number[]; properties?: Record<string, unknown> }): unknown | undefined {
+  const c = entity.coords ?? [];
+  const zAx2 = (x: number, y: number, z: number) => new oc.gp_Ax2_3(new oc.gp_Pnt_3(x, y, z), new oc.gp_Dir_4(0, 0, 1));
+  if (entity.type === "box") {
+    const [x = 0, y = 0, z = 0, w = 0, h = 0, d = 0] = c;
+    return w > 0 && h > 0 && d > 0 ? new oc.BRepPrimAPI_MakeBox_3(new oc.gp_Pnt_3(x, y, z), new oc.gp_Pnt_3(x + w, y + h, z + d)).Shape() : undefined;
+  }
+  if (entity.type === "sphere") {
+    const [cx = 0, cy = 0, cz = 0, r = 0] = c;
+    return r > 0 ? new oc.BRepPrimAPI_MakeSphere_5(new oc.gp_Pnt_3(cx, cy, cz), r).Shape() : undefined;
+  }
+  if (entity.type === "cylinder") {
+    const [cx = 0, cy = 0, cz = 0, r = 0, h = 0] = c;
+    return r > 0 && h > 0 ? new oc.BRepPrimAPI_MakeCylinder_3(zAx2(cx, cy, cz), r, h).Shape() : undefined;
+  }
+  if (entity.type === "cone") {
+    const [cx = 0, cy = 0, cz = 0, br = 0, tr = 0, h = 0] = c;
+    return h > 0 && (br > 0 || tr > 0) ? new oc.BRepPrimAPI_MakeCone_3(zAx2(cx, cy, cz), br, tr, h).Shape() : undefined;
+  }
+  if (entity.type === "torus") {
+    const [cx = 0, cy = 0, cz = 0, R = 0, r = 0] = c;
+    return R > 0 && r > 0 && r < R ? new oc.BRepPrimAPI_MakeTorus_5(zAx2(cx, cy, cz), R, r).Shape() : undefined;
+  }
+  if (entity.type === "prism") {
+    const pt = entity.properties?.profileType;
+    if ((typeof pt === "string" && pt !== "rectangle") || (typeof entity.properties?.profileId === "string" && !pt)) return undefined;
+    const [x = 0, y = 0, w = 0, h = 0, d = 0] = c;
+    return w > 0 && h > 0 && d > 0 ? new oc.BRepPrimAPI_MakeBox_3(new oc.gp_Pnt_3(x, y, 0), new oc.gp_Pnt_3(x + w, y + h, d)).Shape() : undefined;
+  }
+  return undefined;
+}
+
+const makeOcctPrism = (oc: OcctAny, profile: Entity, height: number) =>
+  new oc.BRepPrimAPI_MakePrism_1(new oc.BRepBuilderAPI_MakeFace_15(buildProfileWireOcct(oc, profile), true).Face(), new oc.gp_Vec_4(0, 0, height), false, true).Shape();
+
+function makeOcctRevol(oc: OcctAny, profile: Entity, x1: number, y1: number, ux: number, uy: number, angle: number): unknown {
+  const face = new oc.BRepBuilderAPI_MakeFace_15(buildProfileWireOcct(oc, profile), true).Face();
+  const ax1 = new oc.gp_Ax1_2(new oc.gp_Pnt_3(x1, y1, 0), new oc.gp_Dir_4(ux, uy, 0));
+  return angle >= Math.PI * 2 - 1e-7 ? new oc.BRepPrimAPI_MakeRevol_2(face, ax1, false).Shape() : new oc.BRepPrimAPI_MakeRevol_1(face, ax1, angle, false).Shape();
+}
+
+const FINGERPRINT_KEYS = [
+  "profileId", "profileType", "axis", "angle", "operation", "operands", "sourceId", "edgeIds", "faceIds",
+  "radius", "distance", "thickness", "openFaces", "direction", "profiles", "guides", "pathId", "autoZSpacing", "id",
+] as const;
+const DIR_NORMALS: Record<string, Vec3> = { left: [-1, 0, 0], right: [1, 0, 0], front: [0, -1, 0], back: [0, 1, 0], bottom: [0, 0, -1], top: [0, 0, 1] };
 
 export class GeometryEngine {
   private readonly occtAdapter = new OpenCascadeAdapter();
-  private readonly shapeCache = new Map<string, CachedShapeEntry>();
-
+  private readonly shapeCache = new Map<string, { shape: unknown; fingerprint?: string }>();
   constructor(private readonly sceneGraph: SceneGraph) {}
 
   private computeEntityShapeFingerprint(entity: Entity3D): string {
-    const props = entity.properties ?? {};
-    const brep = typeof props.occtBrep === "string" ? props.occtBrep : undefined;
-    const brepHash = brep
-      ? createHash("sha256").update(brep).digest("hex").slice(0, 16)
-      : undefined;
-
-    let profileFingerprint: unknown;
-    if (typeof props.profileId === "string") {
-      const profile = this.sceneGraph.getEntity(props.profileId);
-      if (profile) {
-        profileFingerprint = {
-          id: profile.id,
-          type: profile.type,
-          coords: profile.coords,
-          closed: "closed" in profile ? profile.closed : undefined,
-          z: profile.properties?.z,
-          elevation: profile.properties?.elevation,
-        };
-      }
-    }
-
-    const storedMetrics = getStoredOcctMetrics(entity);
-    const metricsSummary = storedMetrics
-      ? {
-          volume: storedMetrics.volume,
-          surfaceArea: storedMetrics.surfaceArea,
-          centroid: storedMetrics.centroid,
-          bbox: storedMetrics.bbox,
-          meshPosLen: storedMetrics.mesh?.positions?.length,
-          meshIdxLen: storedMetrics.mesh?.indices?.length,
-        }
-      : undefined;
-
-    return JSON.stringify({
-      type: entity.type,
-      coords: entity.coords,
-      layer: entity.layer ?? "",
-      props: {
-        occtBrepHash: brepHash,
-        profileId: props.profileId,
-        profileFingerprint,
-        profileType: props.profileType,
-        axis: props.axis,
-        angle: props.angle,
-        operation: props.operation,
-        operands: props.operands,
-        sourceId: props.sourceId,
-        edgeIds: props.edgeIds,
-        faceIds: props.faceIds,
-        radius: props.radius,
-        distance: props.distance,
-        thickness: props.thickness,
-        openFaces: props.openFaces,
-        direction: props.direction,
-        profiles: props.profiles,
-        guides: props.guides,
-        pathId: props.pathId,
-        autoZSpacing: props.autoZSpacing,
-        internalId: props.id,
-        metricsSummary,
-      },
-    });
+    const props = entity.properties ?? {}, brep = typeof props.occtBrep === "string" ? props.occtBrep : undefined;
+    const profile = typeof props.profileId === "string" ? this.sceneGraph.getEntity(props.profileId) : undefined;
+    const m = getStoredOcctMetrics(entity);
+    const picked: Record<string, unknown> = {
+      occtBrepHash: brep ? createHash("sha256").update(brep).digest("hex").slice(0, 16) : undefined,
+      profileFingerprint: profile && { id: profile.id, type: profile.type, coords: profile.coords, closed: "closed" in profile ? profile.closed : undefined, z: profile.properties?.z, elevation: profile.properties?.elevation },
+      metricsSummary: m && { volume: m.volume, surfaceArea: m.surfaceArea, centroid: m.centroid, bbox: m.bbox, meshPosLen: m.mesh?.positions?.length, meshIdxLen: m.mesh?.indices?.length },
+    };
+    for (const k of FINGERPRINT_KEYS) picked[k] = props[k];
+    return JSON.stringify({ type: entity.type, coords: entity.coords, layer: entity.layer ?? "", props: picked });
   }
 
-  async getBackendStatus(): Promise<OpenCascadeStatus> {
-    return this.occtAdapter.getStatus();
-  }
-
+  getBackendStatus(): Promise<OpenCascadeStatus> { return this.occtAdapter.getStatus(); }
+  getLoadedOcctModule(): OpenCascadeModule | null { return this.occtAdapter.getLoadedModule(); }
+  invalidateShape(entityId: string): void { this.shapeCache.delete(entityId); }
+  clearShapeCache(): void { this.shapeCache.clear(); }
+  resetOcctRuntime(): void { this.shapeCache.clear(); this.occtAdapter.reset(); }
+  ensureLayerForCreate(layerName?: string): string { return ensureSceneLayer(this.sceneGraph, layerName); }
+  listSolids(): Entity3D[] { return this.sceneGraph.listEntities().filter(is3dEntity); }
+  measureBoundingBox(entity: Entity3D | Entity): BoundingBox3D { return getBoundingBox3D(entity); }
+  getSolid(id: string): Entity3D | undefined { const e = this.sceneGraph.getEntity(id); return e && is3dEntity(e) ? fastClone(e) : undefined; }
+  async createSolidAsync(entity: NewEntity3D): Promise<string> { await this.ensureOcctModule(); return this.createSolid(entity); }
   async ensureOcctModule(): Promise<OpenCascadeModule | null> {
-    const loaded = this.occtAdapter.getLoadedModule();
-    if (loaded) {
-      return loaded;
-    }
-    const status = await this.occtAdapter.getStatus();
-    return status.available ? this.occtAdapter.getLoadedModule() : null;
+    return this.occtAdapter.getLoadedModule() ?? ((await this.occtAdapter.getStatus()).available ? this.occtAdapter.getLoadedModule() : null);
   }
 
-  getLoadedOcctModule(): OpenCascadeModule | null {
-    return this.occtAdapter.getLoadedModule();
+  private resolveSolidEntity(entityId: string, entity?: Entity3D): Entity3D | undefined {
+    if (entity) return entity;
+    const sg = this.sceneGraph.getEntity(entityId);
+    return sg && is3dEntity(sg) ? sg : undefined;
   }
 
   registerShape(entityId: string, shape: unknown, entity?: Entity3D): void {
-    const resolved =
-      entity ??
-      (() => {
-        const sg = this.sceneGraph.getEntity(entityId);
-        return sg && is3dEntity(sg) ? sg : undefined;
-      })();
-    const fingerprint = resolved
-      ? this.computeEntityShapeFingerprint(resolved)
-      : undefined;
-    this.shapeCache.set(entityId, { shape, fingerprint });
+    const resolved = this.resolveSolidEntity(entityId, entity);
+    this.shapeCache.set(entityId, { shape, fingerprint: resolved ? this.computeEntityShapeFingerprint(resolved) : undefined });
   }
 
   getCachedShape(entityId: string, entity?: Entity3D): unknown | undefined {
     const entry = this.shapeCache.get(entityId);
     if (!entry) return undefined;
-
-    const current =
-      entity ??
-      (() => {
-        const sg = this.sceneGraph.getEntity(entityId);
-        return sg && is3dEntity(sg) ? sg : undefined;
-      })();
-    if (current && entry.fingerprint !== undefined) {
-      const currentFingerprint = this.computeEntityShapeFingerprint(current);
-      if (currentFingerprint !== entry.fingerprint) {
-        this.shapeCache.delete(entityId);
-        return undefined;
-      }
+    const cur = this.resolveSolidEntity(entityId, entity);
+    if (cur && entry.fingerprint !== undefined && this.computeEntityShapeFingerprint(cur) !== entry.fingerprint) {
+      this.shapeCache.delete(entityId);
+      return undefined;
     }
     return entry.shape;
   }
 
-  invalidateShape(entityId: string): void {
-    this.shapeCache.delete(entityId);
-  }
-
-  clearShapeCache(): void {
-    this.shapeCache.clear();
-  }
-
-  resetOcctRuntime(): void {
-    this.shapeCache.clear();
-    this.occtAdapter.reset();
-  }
-
-  private async runWithOcctSafety<T>(
-    operationName: string,
-    fn: (oc: OcctAny) => T,
-  ): Promise<T> {
+  private async runWithOcctSafety<T>(operationName: string, fn: (oc: OcctAny) => T): Promise<T> {
     const oc = (await this.ensureOcctModule()) as OcctAny | null;
-    if (!oc) {
-      throw new Error(`OCCT backend is unavailable for ${operationName}`);
+    if (!oc) throw new Error(`OCCT backend is unavailable for ${operationName}`);
+    try { return fn(oc); } catch (err) { if (isOcctWasmFatalError(err)) this.resetOcctRuntime(); throw err; }
+  }
+
+  private finalizeFeatureResult(
+    oc: OcctAny, shape: unknown, operation: string, layer: string | undefined, extraProps: Record<string, unknown>,
+    opts?: { requireSolid?: boolean; emptyError?: string; ensureLayer?: boolean },
+  ): string {
+    const emptyErr = opts?.emptyError ?? `Feature operation "${operation}" produced an empty or invalid solid`;
+    if (opts?.requireSolid && !new oc.TopExp_Explorer_2(shape, oc.TopAbs_ShapeEnum.TopAbs_SOLID, oc.TopAbs_ShapeEnum.TopAbs_SHAPE).More()) {
+      throw new Error(emptyErr);
     }
-    try {
-      return fn(oc);
-    } catch (err) {
-      if (isOcctWasmFatalError(err)) {
-        this.resetOcctRuntime();
-      }
-      throw err;
-    }
+    const occtBrep = serializeOcctShapeToBrep(oc, shape);
+    const metrics = computeOcctMetricsForShape(oc, shape, "boolean_result", true);
+    if (!metrics.volume || metrics.volume <= 1e-6 || !metrics.bbox) throw new Error(emptyErr);
+    const { min, max } = metrics.bbox;
+    const targetLayer = opts?.ensureLayer === false ? (layer ? this.ensureLayerForCreate(layer) : undefined) : this.ensureLayerForCreate(layer);
+    const id = this.sceneGraph.addEntity({
+      type: "boolean_result",
+      coords: [snap(min[0]), snap(min[1]), snap(min[2]), snap(max[0] - min[0]), snap(max[1] - min[1]), snap(max[2] - min[2])],
+      layer: targetLayer,
+      properties: { operation, ...extraProps, ...(occtBrep ? { occtBrep } : {}), occtMetrics: metrics },
+    });
+    this.registerShape(id, shape);
+    return id;
+  }
+
+  private async runSolidFeature(
+    opName: string, solidId: string,
+    build: (oc: OcctAny, shape: unknown, solid: Entity3D) => { shape: unknown; extraProps: Record<string, unknown> },
+  ): Promise<string> {
+    const solid = this.getSolid(solidId);
+    if (!solid) throw new Error(`${opName} requires a valid 3D solid (not found or not 3D: ${solidId})`);
+    return this.runWithOcctSafety(opName, (oc) => {
+      const shape = this.getOrBuildShapeSync(oc, solid);
+      if (!shape) throw new Error(`Unable to construct B-Rep shape for solid: ${solidId}`);
+      const { shape: resultShape, extraProps } = build(oc, shape, solid);
+      return this.finalizeFeatureResult(oc, resultShape, opName, solid.layer, { sourceId: solidId, ...extraProps });
+    });
   }
 
   buildPrimitiveShapeOcct(oc: OcctAny, entity: Entity3D): unknown | undefined {
-    const c = entity.coords ?? [];
-    switch (entity.type) {
-      case "box": {
-        const [x = 0, y = 0, z = 0, w = 0, h = 0, d = 0] = c;
-        if (w <= 0 || h <= 0 || d <= 0) return undefined;
-        return new oc.BRepPrimAPI_MakeBox_3(
-          new oc.gp_Pnt_3(x, y, z),
-          new oc.gp_Pnt_3(x + w, y + h, z + d),
-        ).Shape();
-      }
-      case "sphere": {
-        const [cx = 0, cy = 0, cz = 0, r = 0] = c;
-        if (r <= 0) return undefined;
-        return new oc.BRepPrimAPI_MakeSphere_5(
-          new oc.gp_Pnt_3(cx, cy, cz),
-          r,
-        ).Shape();
-      }
-      case "cylinder": {
-        const [cx = 0, cy = 0, cz = 0, r = 0, h = 0] = c;
-        if (r <= 0 || h <= 0) return undefined;
-        const ax2 = new oc.gp_Ax2_3(
-          new oc.gp_Pnt_3(cx, cy, cz),
-          new oc.gp_Dir_4(0, 0, 1),
-        );
-        return new oc.BRepPrimAPI_MakeCylinder_3(ax2, r, h).Shape();
-      }
-      case "cone": {
-        const [cx = 0, cy = 0, cz = 0, br = 0, tr = 0, h = 0] = c;
-        if (h <= 0 || (br <= 0 && tr <= 0)) return undefined;
-        const ax2 = new oc.gp_Ax2_3(
-          new oc.gp_Pnt_3(cx, cy, cz),
-          new oc.gp_Dir_4(0, 0, 1),
-        );
-        return new oc.BRepPrimAPI_MakeCone_3(ax2, br, tr, h).Shape();
-      }
-      case "torus": {
-        const [cx = 0, cy = 0, cz = 0, major = 0, minor = 0] = c;
-        if (major <= 0 || minor <= 0 || minor >= major) return undefined;
-        const ax2 = new oc.gp_Ax2_3(
-          new oc.gp_Pnt_3(cx, cy, cz),
-          new oc.gp_Dir_4(0, 0, 1),
-        );
-        return new oc.BRepPrimAPI_MakeTorus_5(ax2, major, minor).Shape();
-      }
-      case "prism": {
-        if (typeof entity.properties?.occtBrep === "string") {
-          const restored = deserializeOcctShapeFromBrep(oc, entity.properties.occtBrep);
-          if (restored) return restored;
-        }
-        const profileId = entity.properties?.profileId;
-        const height = c[4] ?? 0;
-        if (typeof profileId === "string" && height > 0) {
-          const profile = this.sceneGraph.getEntity(profileId);
-          if (profile && !is3dEntity(profile)) {
-            const wire = buildProfileWireOcct(oc, profile);
-            const face = new oc.BRepBuilderAPI_MakeFace_15(wire, true).Face();
-            return new oc.BRepPrimAPI_MakePrism_1(
-              face,
-              new oc.gp_Vec_4(0, 0, height),
-              false,
-              true,
-            ).Shape();
-          }
-        }
-        const profileType = entity.properties?.profileType;
-        if (
-          typeof profileType === "string" &&
-          profileType !== "rectangle"
-        ) {
-          return undefined;
-        }
-        const [x = 0, y = 0, w = 0, h = 0, d = 0] = c;
-        if (w <= 0 || h <= 0 || d <= 0) return undefined;
-        return new oc.BRepPrimAPI_MakeBox_3(
-          new oc.gp_Pnt_3(x, y, 0),
-          new oc.gp_Pnt_3(x + w, y + h, d),
-        ).Shape();
-      }
-      case "revolution": {
-        if (typeof entity.properties?.occtBrep === "string") {
-          const restored = deserializeOcctShapeFromBrep(oc, entity.properties.occtBrep);
-          if (restored) return restored;
-        }
-        const profileId = entity.properties?.profileId;
-        const axisRaw = entity.properties?.axis as
-          | { x1?: number; y1?: number; x2?: number; y2?: number }
-          | undefined;
-        const angleRaw =
-          typeof entity.properties?.angle === "number"
-            ? entity.properties.angle
-            : c[4];
-        if (
-          typeof profileId === "string" &&
-          axisRaw &&
-          typeof axisRaw.x1 === "number" &&
-          typeof axisRaw.y1 === "number" &&
-          typeof axisRaw.x2 === "number" &&
-          typeof axisRaw.y2 === "number" &&
-          typeof angleRaw === "number" &&
-          angleRaw > 0
-        ) {
-          const profile = this.sceneGraph.getEntity(profileId);
-          const adx = axisRaw.x2 - axisRaw.x1;
-          const ady = axisRaw.y2 - axisRaw.y1;
-          const axisLen = Math.hypot(adx, ady);
-          if (profile && !is3dEntity(profile) && axisLen > 1e-9) {
-            const clampedAngle = Math.min(Math.PI * 2, angleRaw);
-            const wire = buildProfileWireOcct(oc, profile);
-            const face = new oc.BRepBuilderAPI_MakeFace_15(wire, true).Face();
-            const ax1 = new oc.gp_Ax1_2(
-              new oc.gp_Pnt_3(axisRaw.x1, axisRaw.y1, 0),
-              new oc.gp_Dir_4(adx / axisLen, ady / axisLen, 0),
-            );
-            return clampedAngle >= Math.PI * 2 - 1e-7
-              ? new oc.BRepPrimAPI_MakeRevol_2(face, ax1, false).Shape()
-              : new oc.BRepPrimAPI_MakeRevol_1(face, ax1, clampedAngle, false).Shape();
-          }
-        }
-        return undefined;
-      }
-      case "boolean_result": {
-        const cached = this.getCachedShape(entity.id, entity);
-        if (cached) return cached;
-        if (typeof entity.properties?.occtBrep === "string") {
-          const restored = deserializeOcctShapeFromBrep(oc, entity.properties.occtBrep);
-          if (restored) return restored;
-        }
-        // Never silently approximate a boolean_result with its axis-aligned bounding box.
-        return undefined;
-      }
-      default:
-        return undefined;
+    const brep = typeof entity.properties?.occtBrep === "string" ? entity.properties.occtBrep : undefined;
+    if (entity.type === "boolean_result") return this.getCachedShape(entity.id, entity) ?? (brep ? deserializeOcctShapeFromBrep(oc, brep) : undefined);
+    if ((entity.type === "prism" || entity.type === "revolution") && brep) {
+      const restored = deserializeOcctShapeFromBrep(oc, brep);
+      if (restored) return restored;
     }
+    if (entity.type === "prism") {
+      const pid = entity.properties?.profileId, height = entity.coords?.[4] ?? 0;
+      if (typeof pid === "string" && height > 0) {
+        const profile = this.sceneGraph.getEntity(pid);
+        if (profile && !is3dEntity(profile)) return makeOcctPrism(oc, profile, height);
+      }
+      return buildStandalonePrimitiveShapeOcct(oc, entity);
+    }
+    if (entity.type === "revolution") {
+      const pid = entity.properties?.profileId, ax = entity.properties?.axis as { x1?: number; y1?: number; x2?: number; y2?: number } | undefined;
+      const ang = typeof entity.properties?.angle === "number" ? entity.properties.angle : entity.coords?.[4];
+      if (typeof pid === "string" && ax && [ax.x1, ax.y1, ax.x2, ax.y2].every((v) => typeof v === "number") && typeof ang === "number" && ang > 0) {
+        const profile = this.sceneGraph.getEntity(pid), len = Math.hypot(ax.x2! - ax.x1!, ax.y2! - ax.y1!);
+        if (profile && !is3dEntity(profile) && len > 1e-9) {
+          return makeOcctRevol(oc, profile, ax.x1!, ax.y1!, (ax.x2! - ax.x1!) / len, (ax.y2! - ax.y1!) / len, Math.min(Math.PI * 2, ang));
+        }
+      }
+      return undefined;
+    }
+    return buildStandalonePrimitiveShapeOcct(oc, entity);
   }
 
   getOrBuildShapeSync(oc: OcctAny, entity: Entity3D): unknown | undefined {
     const cached = this.getCachedShape(entity.id, entity);
     if (cached) return cached;
     const built = this.buildPrimitiveShapeOcct(oc, entity);
-    if (built) {
-      this.registerShape(entity.id, built, entity);
-    }
+    if (built) this.registerShape(entity.id, built, entity);
     return built;
   }
 
   async getOrBuildShapeAsync(entity: Entity3D): Promise<{ oc: OcctAny; shape: unknown } | null> {
     const oc = (await this.ensureOcctModule()) as OcctAny | null;
-    if (!oc) return null;
-    const shape = this.getOrBuildShapeSync(oc, entity);
-    if (!shape) return null;
-    return { oc, shape };
-  }
-
-  ensureLayerForCreate(layerName?: string): string {
-    const target = layerName && layerName.length > 0 ? layerName : "0";
-    if (!this.sceneGraph.getLayers().has(target)) {
-      this.sceneGraph.createLayer(target);
-    }
-    return target;
+    const shape = oc ? this.getOrBuildShapeSync(oc, entity) : undefined;
+    return oc && shape ? { oc, shape } : null;
   }
 
   createSolid(entity: NewEntity3D): string {
     const oc = this.getLoadedOcctModule() as OcctAny | null;
-    let nextEntity: NewEntity3D = entity;
-    let builtShape: unknown;
+    let nextEntity = entity, builtShape: unknown;
     if (oc && !entity.properties?.occtMetrics) {
       try {
-        const tempEntity = { ...entity, id: entity.id ?? "__tmp__" } as Entity3D;
-        builtShape = this.buildPrimitiveShapeOcct(oc, tempEntity);
-        if (builtShape) {
-          const metrics = computeOcctMetricsForShape(oc, builtShape, entity.type, true);
-          nextEntity = {
-            ...entity,
-            properties: {
-              ...(entity.properties ?? {}),
-              occtMetrics: metrics,
-            },
-          };
-        }
-      } catch {
-        // Fallback to analytical representation
-      }
+        builtShape = this.buildPrimitiveShapeOcct(oc, { ...entity, id: entity.id ?? "__tmp__" } as Entity3D);
+        if (builtShape) nextEntity = { ...entity, properties: { ...(entity.properties ?? {}), occtMetrics: computeOcctMetricsForShape(oc, builtShape, entity.type, true) } };
+      } catch { /* fallback to analytical representation */ }
     }
     const id = this.sceneGraph.addEntity(nextEntity);
-    if (builtShape) {
-      this.registerShape(id, builtShape);
-    }
+    if (builtShape) this.registerShape(id, builtShape);
     return id;
   }
 
-  async createSolidAsync(entity: NewEntity3D): Promise<string> {
-    await this.ensureOcctModule();
-    return this.createSolid(entity);
-  }
-
-  getSolid(id: string): Entity3D | undefined {
-    const entity = this.sceneGraph.getEntity(id);
-    if (!entity) {
-      return undefined;
-    }
-    if (is3dEntity(entity)) {
-      return clone(entity);
-    }
-    return undefined;
-  }
-
-  listSolids(): Entity3D[] {
-    return this.sceneGraph.listEntities().filter(is3dEntity);
-  }
-
-  async createPrismAsync(
-    profileId: string,
-    heightMm: number,
-    layer?: string,
-  ): Promise<string> {
-    if (!Number.isFinite(heightMm) || heightMm <= 0) {
-      throw new Error("Prism height must be a positive number");
-    }
+  private require2dProfile(profileId: string, opName: string, verb: string) {
     const profile = this.sceneGraph.getEntity(profileId);
-    if (!profile) {
-      throw new Error(`Profile not found: ${profileId}`);
-    }
-    if (is3dEntity(profile)) {
-      throw new Error(
-        `create_prism requires a 2D profile entity, got 3D "${profile.type}"`,
-      );
-    }
+    if (!profile) throw new Error(`Profile not found: ${profileId}`);
+    if (is3dEntity(profile)) throw new Error(`${opName} requires a 2D profile entity, got 3D "${profile.type}"`);
     const summary = analyze2dProfile(profile);
-    if (summary.area <= 1e-9) {
-      throw new Error(`Profile "${profileId}" has zero area and cannot be extruded`);
-    }
+    if (summary.area <= 1e-9) throw new Error(`Profile "${profileId}" has zero area and cannot be ${verb}`);
+    return { profile, summary };
+  }
 
-    const targetLayer = this.ensureLayerForCreate(layer ?? profile.layer);
+  async createPrismAsync(profileId: string, heightMm: number, layer?: string): Promise<string> {
+    if (!Number.isFinite(heightMm) || heightMm <= 0) throw new Error("Prism height must be a positive number");
+    const { profile, summary } = this.require2dProfile(profileId, "create_prism", "extruded");
     const oc = (await this.ensureOcctModule()) as OcctAny | null;
-
-    let shape: unknown;
-    let occtBrep: string | undefined;
-    let metrics: SolidGeometryMetrics | undefined;
+    let shape: unknown, occtBrep: string | undefined, metrics: SolidGeometryMetrics | undefined;
     if (oc) {
-      const wire = buildProfileWireOcct(oc, profile);
-      const face = new oc.BRepBuilderAPI_MakeFace_15(wire, true).Face();
-      shape = new oc.BRepPrimAPI_MakePrism_1(
-        face,
-        new oc.gp_Vec_4(0, 0, heightMm),
-        false,
-        true,
-      ).Shape();
+      shape = makeOcctPrism(oc, profile, heightMm);
       occtBrep = serializeOcctShapeToBrep(oc, shape);
       metrics = computeOcctMetricsForShape(oc, shape, "prism", true);
     }
-
-    const bbox = metrics?.bbox ?? {
-      min: [summary.bbox.min[0], summary.bbox.min[1], 0] as [number, number, number],
-      max: [summary.bbox.max[0], summary.bbox.max[1], heightMm] as [number, number, number],
-    };
-
+    const bbox = metrics?.bbox ?? { min: [summary.bbox.min[0], summary.bbox.min[1], 0] as Vec3, max: [summary.bbox.max[0], summary.bbox.max[1], heightMm] as Vec3 };
     const id = this.sceneGraph.addEntity({
       type: "prism",
-      coords: [
-        snapZero(bbox.min[0]),
-        snapZero(bbox.min[1]),
-        snapZero(bbox.max[0] - bbox.min[0]),
-        snapZero(bbox.max[1] - bbox.min[1]),
-        snapZero(heightMm),
-      ],
-      layer: targetLayer,
-      properties: {
-        profileId,
-        profileType: profile.type,
-        profileArea: summary.area,
-        profilePerimeter: summary.perimeter,
-        ...(occtBrep ? { occtBrep } : {}),
-        ...(metrics ? { occtMetrics: metrics } : {}),
-      },
+      coords: [snap(bbox.min[0]), snap(bbox.min[1]), snap(bbox.max[0] - bbox.min[0]), snap(bbox.max[1] - bbox.min[1]), snap(heightMm)],
+      layer: this.ensureLayerForCreate(layer ?? profile.layer),
+      properties: { profileId, profileType: profile.type, profileArea: summary.area, profilePerimeter: summary.perimeter, ...(occtBrep ? { occtBrep } : {}), ...(metrics ? { occtMetrics: metrics } : {}) },
     });
-    if (shape) {
-      this.registerShape(id, shape);
-    }
+    if (shape) this.registerShape(id, shape);
     return id;
   }
 
-  async createRevolutionAsync(
-    profileId: string,
-    axisMm: { x1: number; y1: number; x2: number; y2: number },
-    angleRad: number,
-    layer?: string,
-  ): Promise<string> {
-    if (!Number.isFinite(angleRad) || angleRad <= 0) {
-      throw new Error("Revolution angle must be positive");
-    }
-    const clampedAngle = Math.min(Math.PI * 2, angleRad);
-    const adx = axisMm.x2 - axisMm.x1;
-    const ady = axisMm.y2 - axisMm.y1;
-    const axisLen = Math.hypot(adx, ady);
-    if (!Number.isFinite(axisLen) || axisLen <= 1e-9) {
-      throw new Error("Revolution axis must have distinct start and end points");
-    }
-
-    const profile = this.sceneGraph.getEntity(profileId);
-    if (!profile) {
-      throw new Error(`Profile not found: ${profileId}`);
-    }
-    if (is3dEntity(profile)) {
-      throw new Error(
-        `create_revolution requires a 2D profile entity, got 3D "${profile.type}"`,
-      );
-    }
-    const summary = analyze2dProfile(profile);
-    if (summary.area <= 1e-9) {
-      throw new Error(`Profile "${profileId}" has zero area and cannot be revolved`);
-    }
-
-    // Unit direction of revolution axis in XY plane
-    const ux = adx / axisLen;
-    const uy = ady / axisLen;
-    // Signed perpendicular distance from axis line to profile centroid
-    const signedDist = (px: number, py: number) =>
-      (px - axisMm.x1) * -uy + (py - axisMm.y1) * ux;
+  async createRevolutionAsync(profileId: string, axisMm: { x1: number; y1: number; x2: number; y2: number }, angleRad: number, layer?: string): Promise<string> {
+    if (!Number.isFinite(angleRad) || angleRad <= 0) throw new Error("Revolution angle must be positive");
+    const clampedAngle = Math.min(Math.PI * 2, angleRad), adx = axisMm.x2 - axisMm.x1, ady = axisMm.y2 - axisMm.y1, axisLen = Math.hypot(adx, ady);
+    if (!Number.isFinite(axisLen) || axisLen <= 1e-9) throw new Error("Revolution axis must have distinct start and end points");
+    const { profile, summary } = this.require2dProfile(profileId, "create_revolution", "revolved");
+    const ux = adx / axisLen, uy = ady / axisLen;
+    const signedDist = (px: number, py: number) => (px - axisMm.x1) * -uy + (py - axisMm.y1) * ux;
     const centroidRadius = Math.abs(signedDist(summary.centroid[0], summary.centroid[1]));
-    const maxRadius = Math.max(
-      centroidRadius,
-      ...summary.points.map(([px, py]) => Math.abs(signedDist(px, py))),
-    );
-    const axisProjections = summary.points.map(
-      ([px, py]) => (px - axisMm.x1) * ux + (py - axisMm.y1) * uy,
-    );
-    const axialSpan =
-      axisProjections.length > 0
-        ? Math.max(...axisProjections) - Math.min(...axisProjections)
-        : summary.bbox.max[1] - summary.bbox.min[1];
 
-    const targetLayer = this.ensureLayerForCreate(layer ?? profile.layer);
+    let perimMoment = 0, perimLen = 0;
+    for (let i = 0; i < summary.points.length; i++) {
+      const [x0, y0] = summary.points[i], [x1, y1] = summary.points[(i + 1) % summary.points.length], segLen = Math.hypot(x1 - x0, y1 - y0);
+      perimMoment += segLen * Math.abs(signedDist((x0 + x1) * 0.5, (y0 + y1) * 0.5));
+      perimLen += segLen;
+    }
+    const perimeterCentroidRadius = perimLen > 1e-12 ? perimMoment / perimLen : centroidRadius;
+    const maxRadius = Math.max(centroidRadius, ...summary.points.map(([px, py]) => Math.abs(signedDist(px, py))));
+    const projs = summary.points.map(([px, py]) => (px - axisMm.x1) * ux + (py - axisMm.y1) * uy);
+    const axialSpan = projs.length > 0 ? Math.max(...projs) - Math.min(...projs) : summary.bbox.max[1] - summary.bbox.min[1];
+
     const oc = (await this.ensureOcctModule()) as OcctAny | null;
-
-    let shape: unknown;
-    let occtBrep: string | undefined;
-    let metrics: SolidGeometryMetrics | undefined;
+    let shape: unknown, occtBrep: string | undefined, metrics: SolidGeometryMetrics | undefined;
     if (oc) {
       try {
-        const wire = buildProfileWireOcct(oc, profile);
-        const face = new oc.BRepBuilderAPI_MakeFace_15(wire, true).Face();
-        const ax1 = new oc.gp_Ax1_2(
-          new oc.gp_Pnt_3(axisMm.x1, axisMm.y1, 0),
-          new oc.gp_Dir_4(ux, uy, 0),
-        );
-        shape =
-          clampedAngle >= Math.PI * 2 - 1e-7
-            ? new oc.BRepPrimAPI_MakeRevol_2(face, ax1, false).Shape()
-            : new oc.BRepPrimAPI_MakeRevol_1(face, ax1, clampedAngle, false).Shape();
+        shape = makeOcctRevol(oc, profile, axisMm.x1, axisMm.y1, ux, uy, clampedAngle);
         occtBrep = serializeOcctShapeToBrep(oc, shape);
         const computed = computeOcctMetricsForShape(oc, shape, "revolution", true);
-        if ((computed.volume ?? 0) > 1e-9) {
-          metrics = computed;
-        }
-      } catch {
-        // Fallback to analytical Pappus computation below
-      }
+        if ((computed.volume ?? 0) > 1e-9) metrics = computed;
+      } catch { /* fallback to analytical Pappus */ }
     }
-
     const id = this.sceneGraph.addEntity({
       type: "revolution",
-      coords: [
-        snapZero(axisMm.x1),
-        snapZero(axisMm.y1),
-        snapZero(maxRadius),
-        snapZero(axialSpan),
-        snapZero(clampedAngle),
-      ],
-      layer: targetLayer,
+      coords: [snap(axisMm.x1), snap(axisMm.y1), snap(maxRadius), snap(axialSpan), snap(clampedAngle)],
+      layer: this.ensureLayerForCreate(layer ?? profile.layer),
       properties: {
-        profileId,
-        profileType: profile.type,
-        axis: axisMm,
-        angle: clampedAngle,
-        profileArea: summary.area,
-        profilePerimeter: summary.perimeter,
-        centroidRadius,
-        ...(occtBrep ? { occtBrep } : {}),
-        ...(metrics ? { occtMetrics: metrics } : {}),
+        profileId, profileType: profile.type, axis: axisMm, angle: clampedAngle,
+        profileArea: summary.area, profilePerimeter: summary.perimeter, centroidRadius, perimeterCentroidRadius,
+        ...(occtBrep ? { occtBrep } : {}), ...(metrics ? { occtMetrics: metrics } : {}),
       },
     });
-    if (shape) {
-      this.registerShape(id, shape);
-    }
+    if (shape) this.registerShape(id, shape);
     return id;
   }
 
-  private runBooleanWithOcct(
-    oc: OcctAny,
-    operation: "union" | "subtract" | "intersect",
-    entityA: Entity3D,
-    entityB: Entity3D,
-    perturbScale?: number,
-  ): string {
+  private runBooleanWithOcct(oc: OcctAny, operation: "union" | "subtract" | "intersect", entityA: Entity3D, entityB: Entity3D, perturbScale?: number): string {
     const shapeA = this.getOrBuildShapeSync(oc, entityA);
     let shapeB = this.getOrBuildShapeSync(oc, entityB);
     if (!shapeA || !shapeB) {
       const missing = !shapeA ? entityA : entityB;
-      throw new Error(
-        `Cannot perform exact boolean "${operation}": operand "${missing.id}" (${missing.type}) has no exact OCCT B-Rep geometry (cached shape or serialized occtBrep). Refusing to approximate with a bounding box.`,
-      );
+      throw new Error(`Cannot perform exact boolean "${operation}": operand "${missing.id}" (${missing.type}) has no exact OCCT B-Rep geometry (cached shape or serialized occtBrep). Refusing to approximate with a bounding box.`);
     }
-
     if (perturbScale !== undefined && perturbScale !== 1) {
-      const bboxB = this.measureBoundingBox(entityB);
-      const cx = (bboxB.min[0] + bboxB.max[0]) / 2;
-      const cy = (bboxB.min[1] + bboxB.max[1]) / 2;
-      const cz = (bboxB.min[2] + bboxB.max[2]) / 2;
-      const tr = new oc.gp_Trsf_1();
-      tr.SetScale(new oc.gp_Pnt_3(cx, cy, cz), perturbScale);
+      const b = this.measureBoundingBox(entityB), tr = new oc.gp_Trsf_1();
+      tr.SetScale(new oc.gp_Pnt_3((b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, (b.min[2] + b.max[2]) / 2), perturbScale);
       shapeB = new oc.BRepBuilderAPI_Transform_2(shapeB, tr, true).Shape();
     }
-
-    const op =
-      operation === "union"
-        ? new oc.BRepAlgoAPI_Fuse_3(shapeA, shapeB)
-        : operation === "subtract"
-          ? new oc.BRepAlgoAPI_Cut_3(shapeA, shapeB)
-          : new oc.BRepAlgoAPI_Common_3(shapeA, shapeB);
-
-    if (typeof op.IsDone === "function" && !op.IsDone()) {
-      throw new Error(`OCCT boolean ${operation} failed`);
-    }
-
-    const resultShape = op.Shape();
-    const solidCheck = new oc.TopExp_Explorer_2(
-      resultShape,
-      oc.TopAbs_ShapeEnum.TopAbs_SOLID,
-      oc.TopAbs_ShapeEnum.TopAbs_SHAPE,
-    );
-    if (!solidCheck.More()) {
-      throw new Error("Boolean operation result is empty");
-    }
-    const occtBrep = serializeOcctShapeToBrep(oc, resultShape);
-    const metrics = computeOcctMetricsForShape(oc, resultShape, "boolean_result", true);
-    if (!metrics.volume || metrics.volume <= 1e-6 || !metrics.bbox) {
-      throw new Error("Boolean operation result is empty");
-    }
-
-    const bbox = metrics.bbox;
-    const targetLayer = entityA.layer ? this.ensureLayerForCreate(entityA.layer) : undefined;
-
-    const id = this.sceneGraph.addEntity({
-      type: "boolean_result",
-      coords: [
-        snapZero(bbox.min[0]),
-        snapZero(bbox.min[1]),
-        snapZero(bbox.min[2]),
-        snapZero(bbox.max[0] - bbox.min[0]),
-        snapZero(bbox.max[1] - bbox.min[1]),
-        snapZero(bbox.max[2] - bbox.min[2]),
-      ],
-      layer: targetLayer,
-      properties: {
-        operation,
-        operands: [entityA.id, entityB.id],
-        id: randomUUID(),
-        ...(occtBrep ? { occtBrep } : {}),
-        occtMetrics: metrics,
-      },
-    });
-    this.registerShape(id, resultShape);
-    return id;
+    const op = operation === "union" ? new oc.BRepAlgoAPI_Fuse_3(shapeA, shapeB) : operation === "subtract" ? new oc.BRepAlgoAPI_Cut_3(shapeA, shapeB) : new oc.BRepAlgoAPI_Common_3(shapeA, shapeB);
+    assertOcctDone(op, `OCCT boolean ${operation} failed`);
+    return this.finalizeFeatureResult(oc, op.Shape(), operation, entityA.layer, { operands: [entityA.id, entityB.id], id: randomUUID() }, { requireSolid: true, emptyError: "Boolean operation result is empty", ensureLayer: false });
   }
 
-  async createBooleanResultAsync(
-    operation: "union" | "subtract" | "intersect",
-    a: string,
-    b: string,
-  ): Promise<string> {
-    const entityA = this.getSolid(a);
-    const entityB = this.getSolid(b);
-    if (!entityA || !entityB) {
-      throw new Error("Boolean operands must both be 3D solids");
-    }
-    if (operation === "subtract" && a === b) {
-      throw new Error("Boolean operation result is empty");
-    }
+  async createBooleanResultAsync(operation: "union" | "subtract" | "intersect", a: string, b: string): Promise<string> {
+    const entityA = this.getSolid(a), entityB = this.getSolid(b);
+    if (!entityA || !entityB) throw new Error("Boolean operands must both be 3D solids");
+    if (operation === "subtract" && a === b) throw new Error("Boolean operation result is empty");
     const oc = (await this.ensureOcctModule()) as OcctAny | null;
-    if (oc) {
+    if (!oc) return this.createBooleanResult(operation, a, b);
+    try {
+      return this.runBooleanWithOcct(oc, operation, entityA, entityB);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "Boolean operation result is empty" || msg.includes("no exact OCCT B-Rep geometry")) throw err;
+      if (isOcctWasmFatalError(err)) this.resetOcctRuntime();
+      const freshOc = (await this.ensureOcctModule()) as OcctAny | null;
+      if (!freshOc) throw err;
       try {
-        return this.runBooleanWithOcct(oc, operation, entityA, entityB);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (
-          msg === "Boolean operation result is empty" ||
-          msg.includes("no exact OCCT B-Rep geometry")
-        ) {
-          throw err;
-        }
-        // Recover from any WASM exception/stack corruption and retry once with
-        // micro-scale tolerance to resolve exact-tangency BOP singularities.
-        if (isOcctWasmFatalError(err)) {
-          this.resetOcctRuntime();
-        }
-        const freshOc = (await this.ensureOcctModule()) as OcctAny | null;
-        if (!freshOc) {
-          throw err;
-        }
-        try {
-          return this.runBooleanWithOcct(
-            freshOc,
-            operation,
-            entityA,
-            entityB,
-            operation === "subtract" ? 1 + 1e-5 : 1 - 1e-5,
-          );
-        } catch (retryErr) {
-          if (isOcctWasmFatalError(retryErr)) {
-            this.resetOcctRuntime();
-          }
-          throw retryErr;
-        }
+        return this.runBooleanWithOcct(freshOc, operation, entityA, entityB, operation === "subtract" ? 1 + 1e-5 : 1 - 1e-5);
+      } catch (retryErr) {
+        if (isOcctWasmFatalError(retryErr)) this.resetOcctRuntime();
+        throw retryErr;
       }
     }
-    return this.createBooleanResult(operation, a, b);
   }
 
-  createBooleanResult(
-    operation: "union" | "subtract" | "intersect",
-    a: string,
-    b: string,
-  ): string {
-    const entityA = this.getSolid(a);
-    const entityB = this.getSolid(b);
-    if (!entityA || !entityB) {
-      throw new Error("Boolean operands must both be 3D solids");
-    }
-
+  createBooleanResult(operation: "union" | "subtract" | "intersect", a: string, b: string): string {
+    const entityA = this.getSolid(a), entityB = this.getSolid(b);
+    if (!entityA || !entityB) throw new Error("Boolean operands must both be 3D solids");
     const oc = this.getLoadedOcctModule() as OcctAny | null;
-    if (oc) {
-      return this.runBooleanWithOcct(oc, operation, entityA, entityB);
-    }
-
-    const bboxA = this.measureBoundingBox(entityA);
-    const bboxB = this.measureBoundingBox(entityB);
-    const result =
-      operation === "union"
-        ? {
-            min: [
-              Math.min(bboxA.min[0], bboxB.min[0]),
-              Math.min(bboxA.min[1], bboxB.min[1]),
-              Math.min(bboxA.min[2], bboxB.min[2]),
-            ] as [number, number, number],
-            max: [
-              Math.max(bboxA.max[0], bboxB.max[0]),
-              Math.max(bboxA.max[1], bboxB.max[1]),
-              Math.max(bboxA.max[2], bboxB.max[2]),
-            ] as [number, number, number],
-          }
-        : operation === "intersect"
-          ? {
-              min: [
-                Math.max(bboxA.min[0], bboxB.min[0]),
-                Math.max(bboxA.min[1], bboxB.min[1]),
-                Math.max(bboxA.min[2], bboxB.min[2]),
-              ] as [number, number, number],
-              max: [
-                Math.min(bboxA.max[0], bboxB.max[0]),
-                Math.min(bboxA.max[1], bboxB.max[1]),
-                Math.min(bboxA.max[2], bboxB.max[2]),
-              ] as [number, number, number],
-            }
-          : this.approximateSubtractBoundingBox(bboxA, bboxB);
-
-    if (
-      result.max[0] <= result.min[0] ||
-      result.max[1] <= result.min[1] ||
-      result.max[2] <= result.min[2]
-    ) {
-      throw new Error("Boolean operation result is empty");
-    }
+    if (oc) return this.runBooleanWithOcct(oc, operation, entityA, entityB);
+    const bA = this.measureBoundingBox(entityA), bB = this.measureBoundingBox(entityB);
+    const res = operation === "union"
+      ? { min: [0, 1, 2].map((i) => Math.min(bA.min[i], bB.min[i])) as Vec3, max: [0, 1, 2].map((i) => Math.max(bA.max[i], bB.max[i])) as Vec3 }
+      : operation === "intersect"
+        ? { min: [0, 1, 2].map((i) => Math.max(bA.min[i], bB.min[i])) as Vec3, max: [0, 1, 2].map((i) => Math.min(bA.max[i], bB.max[i])) as Vec3 }
+        : this.approximateSubtractBoundingBox(bA, bB);
+    if (res.max[0] <= res.min[0] || res.max[1] <= res.min[1] || res.max[2] <= res.min[2]) throw new Error("Boolean operation result is empty");
     return this.createSolid({
       type: "boolean_result",
-      coords: [
-        result.min[0],
-        result.min[1],
-        result.min[2],
-        result.max[0] - result.min[0],
-        result.max[1] - result.min[1],
-        result.max[2] - result.min[2],
-      ],
+      coords: [res.min[0], res.min[1], res.min[2], res.max[0] - res.min[0], res.max[1] - res.min[1], res.max[2] - res.min[2]],
       layer: entityA.layer,
-      properties: {
-        operation,
-        operands: [a, b],
-        id: randomUUID(),
-      },
+      properties: { operation, operands: [a, b], id: randomUUID() },
     });
   }
 
-  private storeFeatureResult(
-    oc: OcctAny,
-    shape: unknown,
-    operation: string,
-    layer: string | undefined,
-    extraProps: Record<string, unknown>,
-  ): string {
-    const occtBrep = serializeOcctShapeToBrep(oc, shape);
-    const metrics = computeOcctMetricsForShape(oc, shape, "boolean_result", true);
-    if (!metrics.volume || metrics.volume <= 1e-6 || !metrics.bbox) {
-      throw new Error(`Feature operation "${operation}" produced an empty or invalid solid`);
-    }
-    const bbox = metrics.bbox;
-    const targetLayer = this.ensureLayerForCreate(layer);
-    const id = this.sceneGraph.addEntity({
-      type: "boolean_result",
-      coords: [
-        snapZero(bbox.min[0]),
-        snapZero(bbox.min[1]),
-        snapZero(bbox.min[2]),
-        snapZero(bbox.max[0] - bbox.min[0]),
-        snapZero(bbox.max[1] - bbox.min[1]),
-        snapZero(bbox.max[2] - bbox.min[2]),
-      ],
-      layer: targetLayer,
-      properties: {
-        operation,
-        ...extraProps,
-        ...(occtBrep ? { occtBrep } : {}),
-        occtMetrics: metrics,
-      },
-    });
-    this.registerShape(id, shape);
-    return id;
-  }
-
-  private resolveTargetFacesOcct(
-    rawFaces: Array<{
-      id: string;
-      face: unknown;
-      normal: [number, number, number];
-      center: [number, number, number];
-      area: number;
-    }>,
-    faceIds?: string[],
-  ): Array<{
-    id: string;
-    face: unknown;
-    normal: [number, number, number];
-    center: [number, number, number];
-    area: number;
-  }> {
-    if (!faceIds || faceIds.length === 0) {
-      return [];
-    }
-    const byId = new Map(rawFaces.map((f) => [f.id, f]));
-    const matched: typeof rawFaces = [];
-    const directionalNormals: Record<string, [number, number, number]> = {
-      left: [-1, 0, 0],
-      right: [1, 0, 0],
-      front: [0, -1, 0],
-      back: [0, 1, 0],
-      bottom: [0, 0, -1],
-      top: [0, 0, 1],
-    };
-
+  private resolveTargetFacesOcct(rawFaces: RawFace[], faceIds?: string[]): RawFace[] {
+    if (!faceIds?.length) return [];
+    const byId = new Map(rawFaces.map((f) => [f.id, f])), matched: RawFace[] = [];
     for (const fid of faceIds) {
       const exact = byId.get(fid);
-      if (exact) {
-        if (!matched.includes(exact)) matched.push(exact);
-        continue;
-      }
-      const dir = directionalNormals[fid];
+      if (exact) { if (!matched.includes(exact)) matched.push(exact); continue; }
+      const dir = DIR_NORMALS[fid];
       if (dir) {
-        // Pick the face with highest dot product + furthest center along dir
-        let best: (typeof rawFaces)[number] | undefined;
-        let bestScore = -Infinity;
+        let best: RawFace | undefined, bestScore = -Infinity;
         for (const f of rawFaces) {
           const dot = f.normal[0] * dir[0] + f.normal[1] * dir[1] + f.normal[2] * dir[2];
           if (dot > 0.7) {
-            const proj =
-              f.center[0] * dir[0] + f.center[1] * dir[1] + f.center[2] * dir[2];
-            const score = dot * 1000 + proj;
-            if (score > bestScore) {
-              bestScore = score;
-              best = f;
-            }
+            const score = dot * 1000 + f.center[0] * dir[0] + f.center[1] * dir[1] + f.center[2] * dir[2];
+            if (score > bestScore) { bestScore = score; best = f; }
           }
         }
-        if (best && !matched.includes(best)) {
-          matched.push(best);
-          continue;
-        }
+        if (best && !matched.includes(best)) { matched.push(best); continue; }
       }
       throw new Error(`Face not found on solid: ${fid}`);
     }
     return matched;
   }
 
-  async filletSolidAsync(
-    solidId: string,
-    radius: number,
-    edgeIds?: string[],
-  ): Promise<string> {
-    if (!Number.isFinite(radius) || radius <= 0) {
-      throw new Error("fillet_3d requires a positive radius");
-    }
-    const solid = this.getSolid(solidId);
-    if (!solid) {
-      throw new Error(`fillet_3d requires a valid 3D solid (not found or not 3D: ${solidId})`);
-    }
-    return this.runWithOcctSafety("fillet_3d", (oc) => {
-      const shape = this.getOrBuildShapeSync(oc, solid);
-      if (!shape) {
-        throw new Error(`Unable to construct B-Rep shape for solid: ${solidId}`);
+  private async applyEdgeModifierAsync(kind: "fillet_3d" | "chamfer_3d", solidId: string, size: number, edgeIds?: string[]): Promise<string> {
+    const param = kind === "fillet_3d" ? "radius" : "distance", verb = kind === "fillet_3d" ? "fillet" : "chamfer";
+    if (!Number.isFinite(size) || size <= 0) throw new Error(`${kind} requires a positive ${param}`);
+    return this.runSolidFeature(kind, solidId, (oc, shape, solid) => {
+      const selectable = extractShapeTopologyOcct(oc, shape, solid.type).rawEdges.filter((e) => !e.degenerated && e.length > 1e-6);
+      if (!selectable.length || solid.type === "sphere" || solid.type === "torus") {
+        throw new Error(`Cannot ${verb} solid "${solidId}" (${solid.type}): solid has no sharp edges to ${verb}`);
       }
-
-      const { rawEdges } = extractShapeTopologyOcct(oc, shape, solid.type);
-      const selectableEdges = rawEdges.filter((e) => !e.degenerated && e.length > 1e-6);
-      if (selectableEdges.length === 0 || solid.type === "sphere" || solid.type === "torus") {
-        throw new Error(
-          `Cannot fillet solid "${solidId}" (${solid.type}): solid has no sharp edges to fillet`,
-        );
-      }
-
-      const targetEdges =
-        edgeIds && edgeIds.length > 0
-          ? edgeIds.map((eid) => {
-              const found = selectableEdges.find((e) => e.id === eid);
-              if (!found) {
-                throw new Error(`Edge not found on solid "${solidId}": ${eid}`);
-              }
-              return found;
-            })
-          : selectableEdges;
-
-      const fillet = new oc.BRepFilletAPI_MakeFillet(
-        shape,
-        oc.ChFi3d_FilletShape.ChFi3d_Rational,
-      );
-      for (const edge of targetEdges) {
-        fillet.Add_2(radius, edge.edge);
-      }
-      fillet.Build();
-      if (typeof fillet.IsDone === "function" && !fillet.IsDone()) {
-        throw new Error(
-          `fillet_3d failed (radius ${radius} may be too large or edges are smooth)`,
-        );
-      }
-      const resultShape = fillet.Shape();
-      return this.storeFeatureResult(oc, resultShape, "fillet_3d", solid.layer, {
-        sourceId: solidId,
-        edgeIds: targetEdges.map((e) => e.id),
-        radius,
-      });
+      const targets = edgeIds?.length
+        ? edgeIds.map((eid) => { const f = selectable.find((e) => e.id === eid); if (!f) throw new Error(`Edge not found on solid "${solidId}": ${eid}`); return f; })
+        : selectable;
+      const op = kind === "fillet_3d" ? new oc.BRepFilletAPI_MakeFillet(shape, oc.ChFi3d_FilletShape.ChFi3d_Rational) : new oc.BRepFilletAPI_MakeChamfer(shape);
+      for (const edge of targets) op.Add_2(size, edge.edge);
+      op.Build();
+      assertOcctDone(op, `${kind} failed (${param} ${size} may be too large or edges are smooth)`);
+      return { shape: op.Shape(), extraProps: { edgeIds: targets.map((e) => e.id), [param]: size } };
     });
   }
 
-  async chamferSolidAsync(
-    solidId: string,
-    distance: number,
-    edgeIds?: string[],
-  ): Promise<string> {
-    if (!Number.isFinite(distance) || distance <= 0) {
-      throw new Error("chamfer_3d requires a positive distance");
-    }
-    const solid = this.getSolid(solidId);
-    if (!solid) {
-      throw new Error(`chamfer_3d requires a valid 3D solid (not found or not 3D: ${solidId})`);
-    }
-    return this.runWithOcctSafety("chamfer_3d", (oc) => {
-      const shape = this.getOrBuildShapeSync(oc, solid);
-      if (!shape) {
-        throw new Error(`Unable to construct B-Rep shape for solid: ${solidId}`);
-      }
+  async filletSolidAsync(solidId: string, radius: number, edgeIds?: string[]): Promise<string> { return this.applyEdgeModifierAsync("fillet_3d", solidId, radius, edgeIds); }
+  async chamferSolidAsync(solidId: string, distance: number, edgeIds?: string[]): Promise<string> { return this.applyEdgeModifierAsync("chamfer_3d", solidId, distance, edgeIds); }
 
-      const { rawEdges } = extractShapeTopologyOcct(oc, shape, solid.type);
-      const selectableEdges = rawEdges.filter((e) => !e.degenerated && e.length > 1e-6);
-      if (selectableEdges.length === 0 || solid.type === "sphere" || solid.type === "torus") {
-        throw new Error(
-          `Cannot chamfer solid "${solidId}" (${solid.type}): solid has no sharp edges to chamfer`,
-        );
-      }
-
-      const targetEdges =
-        edgeIds && edgeIds.length > 0
-          ? edgeIds.map((eid) => {
-              const found = selectableEdges.find((e) => e.id === eid);
-              if (!found) {
-                throw new Error(`Edge not found on solid "${solidId}": ${eid}`);
-              }
-              return found;
-            })
-          : selectableEdges;
-
-      const chamfer = new oc.BRepFilletAPI_MakeChamfer(shape);
-      for (const edge of targetEdges) {
-        chamfer.Add_2(distance, edge.edge);
-      }
-      chamfer.Build();
-      if (typeof chamfer.IsDone === "function" && !chamfer.IsDone()) {
-        throw new Error(
-          `chamfer_3d failed (distance ${distance} may be too large or edges are smooth)`,
-        );
-      }
-      const resultShape = chamfer.Shape();
-      return this.storeFeatureResult(oc, resultShape, "chamfer_3d", solid.layer, {
-        sourceId: solidId,
-        edgeIds: targetEdges.map((e) => e.id),
-        distance,
-      });
-    });
-  }
-
-  async shellSolidAsync(
-    solidId: string,
-    thickness: number,
-    openFaces?: string[],
-  ): Promise<string> {
-    if (!Number.isFinite(thickness) || thickness <= 0) {
-      throw new Error("shell requires a positive thickness");
-    }
-    const solid = this.getSolid(solidId);
-    if (!solid) {
-      throw new Error(`shell requires a valid 3D solid (not found or not 3D: ${solidId})`);
-    }
-    return this.runWithOcctSafety("shell", (oc) => {
-      const shape = this.getOrBuildShapeSync(oc, solid);
-      if (!shape) {
-        throw new Error(`Unable to construct B-Rep shape for solid: ${solidId}`);
-      }
-
-      const { rawFaces } = extractShapeTopologyOcct(oc, shape, solid.type);
-      const facesToRemove = new oc.TopTools_ListOfShape_1();
-      const matchedFaces = this.resolveTargetFacesOcct(rawFaces, openFaces);
-      for (const f of matchedFaces) {
-        facesToRemove.Append_1(f.face);
-      }
-
+  async shellSolidAsync(solidId: string, thickness: number, openFaces?: string[]): Promise<string> {
+    if (!Number.isFinite(thickness) || thickness <= 0) throw new Error("shell requires a positive thickness");
+    return this.runSolidFeature("shell", solidId, (oc, shape, solid) => {
+      const matched = this.resolveTargetFacesOcct(extractShapeTopologyOcct(oc, shape, solid.type).rawFaces, openFaces);
+      const mode = oc.BRepOffset_Mode.BRepOffset_Skin, join = oc.GeomAbs_JoinType.GeomAbs_Arc;
       let resultShape: unknown;
-      if (matchedFaces.length > 0) {
+      if (matched.length > 0) {
+        const list = new oc.TopTools_ListOfShape_1();
+        for (const f of matched) list.Append_1(f.face);
         const thick = new oc.BRepOffsetAPI_MakeThickSolid_1();
-        thick.MakeThickSolidByJoin(
-          shape,
-          facesToRemove,
-          -thickness,
-          1e-3,
-          oc.BRepOffset_Mode.BRepOffset_Skin,
-          false,
-          false,
-          oc.GeomAbs_JoinType.GeomAbs_Arc,
-          false,
-        );
-        if (typeof thick.IsDone === "function" && !thick.IsDone()) {
-          throw new Error(`shell operation failed for thickness ${thickness}`);
-        }
+        thick.MakeThickSolidByJoin(shape, list, -thickness, 1e-3, mode, false, false, join, false);
+        assertOcctDone(thick, `shell operation failed for thickness ${thickness}`);
         resultShape = thick.Shape();
       } else {
-        // Closed hollow shell: offset inward and cut cavity from outer solid
         const offsetOp = new oc.BRepOffsetAPI_MakeOffsetShape_1();
-        offsetOp.PerformByJoin(
-          shape,
-          -thickness,
-          1e-3,
-          oc.BRepOffset_Mode.BRepOffset_Skin,
-          false,
-          false,
-          oc.GeomAbs_JoinType.GeomAbs_Arc,
-          false,
-        );
-        const inner = offsetOp.Shape();
-        const cutOp = new oc.BRepAlgoAPI_Cut_3(shape, inner);
-        resultShape = cutOp.Shape();
+        offsetOp.PerformByJoin(shape, -thickness, 1e-3, mode, false, false, join, false);
+        resultShape = new oc.BRepAlgoAPI_Cut_3(shape, offsetOp.Shape()).Shape();
       }
-
-      return this.storeFeatureResult(oc, resultShape, "shell", solid.layer, {
-        sourceId: solidId,
-        thickness,
-        openFaces: matchedFaces.map((f) => f.id),
-      });
+      return { shape: resultShape, extraProps: { thickness, openFaces: matched.map((f) => f.id) } };
     });
   }
 
-  async draftAngleSolidAsync(
-    solidId: string,
-    angleDegrees: number,
-    faceIds?: string[],
-    direction?: number[],
-  ): Promise<string> {
-    if (!Number.isFinite(angleDegrees) || angleDegrees <= 0 || angleDegrees >= 89) {
-      throw new Error("draft_angle requires an angle in degrees between 0 and 89");
-    }
-    const solid = this.getSolid(solidId);
-    if (!solid) {
-      throw new Error(`draft_angle requires a valid 3D solid (not found or not 3D: ${solidId})`);
-    }
-    const dirRaw: [number, number, number] =
-      direction && direction.length >= 3
-        ? [direction[0], direction[1], direction[2]]
-        : [0, 0, 1];
-    const dirLen = Math.hypot(dirRaw[0], dirRaw[1], dirRaw[2]);
-    if (!Number.isFinite(dirLen) || dirLen <= 1e-12) {
-      throw new Error("draft_angle direction vector must be non-zero");
-    }
-    const dirVec: [number, number, number] = [
-      dirRaw[0] / dirLen,
-      dirRaw[1] / dirLen,
-      dirRaw[2] / dirLen,
-    ];
+  async draftAngleSolidAsync(solidId: string, angleDegrees: number, faceIds?: string[], direction?: number[]): Promise<string> {
+    if (!Number.isFinite(angleDegrees) || angleDegrees <= 0 || angleDegrees >= 89) throw new Error("draft_angle requires an angle in degrees between 0 and 89");
+    const raw: Vec3 = direction && direction.length >= 3 ? [direction[0], direction[1], direction[2]] : [0, 0, 1], len = Math.hypot(...raw);
+    if (!Number.isFinite(len) || len <= 1e-12) throw new Error("draft_angle direction vector must be non-zero");
+    const dirVec: Vec3 = [raw[0] / len, raw[1] / len, raw[2] / len];
 
-    return this.runWithOcctSafety("draft_angle", (oc) => {
-      const shape = this.getOrBuildShapeSync(oc, solid);
-      if (!shape) {
-        throw new Error(`Unable to construct B-Rep shape for solid: ${solidId}`);
-      }
-
-      const { rawFaces } = extractShapeTopologyOcct(oc, shape, solid.type);
-      const bbox = getBoundingBox3D(solid);
-      const neutralPt: [number, number, number] = [
-        dirVec[0] < 0 ? bbox.max[0] : bbox.min[0],
-        dirVec[1] < 0 ? bbox.max[1] : bbox.min[1],
-        dirVec[2] < 0 ? bbox.max[2] : bbox.min[2],
-      ];
-
-      const targetFaces =
-        faceIds && faceIds.length > 0
-          ? this.resolveTargetFacesOcct(rawFaces, faceIds)
-          : rawFaces.filter((f) => {
-              const dot =
-                f.normal[0] * dirVec[0] +
-                f.normal[1] * dirVec[1] +
-                f.normal[2] * dirVec[2];
-              return Math.abs(dot) < 0.5;
-            });
-
-      if (targetFaces.length === 0) {
-        throw new Error("draft_angle found no valid side faces perpendicular to pull direction");
-      }
-
-      const angleRad = (angleDegrees * Math.PI) / 180;
-      const ocDir = new oc.gp_Dir_4(dirVec[0], dirVec[1], dirVec[2]);
-      const neutralPlane = new oc.gp_Pln_3(
-        new oc.gp_Pnt_3(neutralPt[0], neutralPt[1], neutralPt[2]),
-        ocDir,
-      );
+    return this.runSolidFeature("draft_angle", solidId, (oc, shape, solid) => {
+      const { rawFaces } = extractShapeTopologyOcct(oc, shape, solid.type), b = getBoundingBox3D(solid);
+      const neutralPt: Vec3 = [dirVec[0] < 0 ? b.max[0] : b.min[0], dirVec[1] < 0 ? b.max[1] : b.min[1], dirVec[2] < 0 ? b.max[2] : b.min[2]];
+      const targets = faceIds?.length
+        ? this.resolveTargetFacesOcct(rawFaces, faceIds)
+        : rawFaces.filter((f) => Math.abs(f.normal[0] * dirVec[0] + f.normal[1] * dirVec[1] + f.normal[2] * dirVec[2]) < 0.5);
+      if (!targets.length) throw new Error("draft_angle found no valid side faces perpendicular to pull direction");
+      const ocDir = new oc.gp_Dir_4(...dirVec), neutralPlane = new oc.gp_Pln_3(new oc.gp_Pnt_3(...neutralPt), ocDir);
       const draft = new oc.BRepOffsetAPI_DraftAngle_2(shape);
-      for (const f of targetFaces) {
-        draft.Add(f.face, ocDir, angleRad, neutralPlane, true);
-      }
+      for (const f of targets) draft.Add(f.face, ocDir, (angleDegrees * Math.PI) / 180, neutralPlane, true);
       draft.Build();
-      if (typeof draft.IsDone === "function" && !draft.IsDone()) {
-        throw new Error(`draft_angle failed for angle ${angleDegrees} deg`);
-      }
-      const resultShape = draft.Shape();
-      return this.storeFeatureResult(oc, resultShape, "draft_angle", solid.layer, {
-        sourceId: solidId,
-        faceIds: targetFaces.map((f) => f.id),
-        angle: angleDegrees,
-        direction: dirVec,
-      });
+      assertOcctDone(draft, `draft_angle failed for angle ${angleDegrees} deg`);
+      return { shape: draft.Shape(), extraProps: { faceIds: targets.map((f) => f.id), angle: angleDegrees, direction: dirVec } };
     });
   }
 
-  async loftProfilesAsync(
-    profileIds: string[],
-    guides?: string[],
-  ): Promise<string> {
-    if (!profileIds || profileIds.length < 2) {
-      throw new Error("loft requires at least 2 profile entity IDs");
-    }
-    const profiles: Entity[] = [];
-    for (const pid of profileIds) {
-      const entity = this.sceneGraph.getEntity(pid);
-      if (!entity) {
-        throw new Error(`Profile not found: ${pid}`);
-      }
-      if (is3dEntity(entity)) {
-        throw new Error(`loft requires 2D profile entities, got 3D "${entity.type}" (${pid})`);
-      }
-      const summary = analyze2dProfile(entity);
-      if (summary.area <= 1e-9) {
-        throw new Error(`Profile "${pid}" has zero area and cannot be lofted`);
-      }
-      profiles.push(entity);
-    }
-
-    if (guides) {
-      for (const gid of guides) {
-        if (!this.sceneGraph.getEntity(gid)) {
-          throw new Error(`Guide entity not found: ${gid}`);
-        }
-      }
-    }
-
+  async loftProfilesAsync(profileIds: string[], guides?: string[]): Promise<string> {
+    if (!profileIds || profileIds.length < 2) throw new Error("loft requires at least 2 profile entity IDs");
+    const profiles = profileIds.map((pid) => this.require2dProfile(pid, "loft", "lofted").profile);
+    for (const gid of guides ?? []) if (!this.sceneGraph.getEntity(gid)) throw new Error(`Guide entity not found: ${gid}`);
     return this.runWithOcctSafety("loft", (oc) => {
-      // Check Z elevations of profiles. If all profiles lie on the exact same Z plane,
-      // separate them along Z by a default spacing (10mm per step) so 2D sketch profiles form a valid 3D solid.
-      const rawZs = profiles.map(getProfileZ);
-      const allSameZ = rawZs.every((z) => Math.abs(z - rawZs[0]) <= 1e-9);
-      const defaultSpacing = 10;
-      const zValues = allSameZ
-        ? profiles.map((_, index) => rawZs[0] + index * defaultSpacing)
-        : rawZs;
-
+      const rawZs = profiles.map(getProfileZ), allSameZ = rawZs.every((z) => Math.abs(z - rawZs[0]) <= 1e-9), spacing = 10;
       const loft = new oc.BRepOffsetAPI_ThruSections(true, false, 1e-6);
-      for (let i = 0; i < profiles.length; i++) {
-        const wire = buildProfileWireOcct(oc, profiles[i], zValues[i]);
-        loft.AddWire(wire);
-      }
+      profiles.forEach((p, i) => loft.AddWire(buildProfileWireOcct(oc, p, allSameZ ? rawZs[0] + i * spacing : rawZs[i])));
       loft.Build();
-      if (typeof loft.IsDone === "function" && !loft.IsDone()) {
-        throw new Error("OCCT loft (ThruSections) failed to build solid");
-      }
-      const resultShape = loft.Shape();
-      return this.storeFeatureResult(
-        oc,
-        resultShape,
-        "loft",
-        profiles[0].layer,
-        {
-          profiles: [...profileIds],
-          guides: guides ? [...guides] : undefined,
-          ...(allSameZ ? { autoZSpacing: defaultSpacing } : {}),
-        },
-      );
+      assertOcctDone(loft, "OCCT loft (ThruSections) failed to build solid");
+      return this.finalizeFeatureResult(oc, loft.Shape(), "loft", profiles[0].layer, { profiles: [...profileIds], guides: guides ? [...guides] : undefined, ...(allSameZ ? { autoZSpacing: spacing } : {}) });
     });
   }
 
-  async sweepProfileAsync(
-    profileId: string,
-    pathId: string,
-  ): Promise<string> {
-    const profile = this.sceneGraph.getEntity(profileId);
-    if (!profile) {
-      throw new Error(`Profile not found: ${profileId}`);
-    }
-    if (is3dEntity(profile)) {
-      throw new Error(`sweep requires a 2D profile entity, got 3D "${profile.type}"`);
-    }
+  async sweepProfileAsync(profileId: string, pathId: string): Promise<string> {
+    const { profile } = this.require2dProfile(profileId, "sweep", "swept");
     const pathEntity = this.sceneGraph.getEntity(pathId);
-    if (!pathEntity) {
-      throw new Error(`Sweep path not found: ${pathId}`);
-    }
-    if (is3dEntity(pathEntity)) {
-      throw new Error(`sweep requires a 2D curve path entity, got 3D "${pathEntity.type}"`);
-    }
-
-    const summary = analyze2dProfile(profile);
-    if (summary.area <= 1e-9) {
-      throw new Error(`Profile "${profileId}" has zero area and cannot be swept`);
-    }
-
+    if (!pathEntity) throw new Error(`Sweep path not found: ${pathId}`);
+    if (is3dEntity(pathEntity)) throw new Error(`sweep requires a 2D curve path entity, got 3D "${pathEntity.type}"`);
     return this.runWithOcctSafety("sweep", (oc) => {
       const { wire: pathWire, startPoint, startTangent } = buildPathWireOcct(oc, pathEntity);
-      // Orient profile wire perpendicular to path tangent at path start point
-      const profileWire = buildProfileWireOnPlaneOcct(
-        oc,
-        profile,
-        startPoint,
-        startTangent,
-      );
-      const profileFace = new oc.BRepBuilderAPI_MakeFace_15(profileWire, true).Face();
-      const pipe = new oc.BRepOffsetAPI_MakePipe_1(pathWire, profileFace);
+      const face = new oc.BRepBuilderAPI_MakeFace_15(buildProfileWireOcct(oc, profile, { origin: startPoint, normal: startTangent }), true).Face();
+      const pipe = new oc.BRepOffsetAPI_MakePipe_1(pathWire, face);
       pipe.Build();
-      if (typeof pipe.IsDone === "function" && !pipe.IsDone()) {
-        throw new Error("OCCT sweep (MakePipe) failed to build solid");
-      }
-      const resultShape = pipe.Shape();
-      return this.storeFeatureResult(oc, resultShape, "sweep", profile.layer, {
-        profileId,
-        pathId,
-      });
+      assertOcctDone(pipe, "OCCT sweep (MakePipe) failed to build solid");
+      return this.finalizeFeatureResult(oc, pipe.Shape(), "sweep", profile.layer, { profileId, pathId });
     });
   }
 
   async getTopologyAsync(solid: Entity3D): Promise<SolidTopologyData> {
     const stored = getStoredOcctMetrics(solid)?.topology;
-    if (stored && stored.faces.length > 0) {
-      return stored;
-    }
+    if (stored?.faces.length) return stored;
     const loaded = await this.getOrBuildShapeAsync(solid);
     if (loaded) {
-      const { topology } = extractShapeTopologyOcct(
-        loaded.oc,
-        loaded.shape,
-        solid.type,
-      );
-      if (topology.faces.length > 0) {
-        return topology;
-      }
+      const { topology } = extractShapeTopologyOcct(loaded.oc, loaded.shape, solid.type);
+      if (topology.faces.length) return topology;
     }
     return buildAnalyticalTopology(solid);
   }
 
-  async measureMinimumDistanceAsync(
-    entityA: Entity3D,
-    entityB: Entity3D,
-    transformA?: Transform3D,
-    transformB?: Transform3D,
-  ): Promise<number | null> {
+  async measureMinimumDistanceAsync(entityA: Entity3D, entityB: Entity3D, transformA?: Transform3D, transformB?: Transform3D): Promise<number | null> {
     const oc = (await this.ensureOcctModule()) as OcctAny | null;
     if (!oc) return null;
-    let shapeA = this.getOrBuildShapeSync(oc, entityA);
-    let shapeB = this.getOrBuildShapeSync(oc, entityB);
+    let shapeA = this.getOrBuildShapeSync(oc, entityA), shapeB = this.getOrBuildShapeSync(oc, entityB);
     if (!shapeA || !shapeB) {
       const missing = !shapeA ? entityA : entityB;
       if (missing.type === "boolean_result") {
-        throw new Error(
-          `Cannot compute exact minimum distance: operand "${missing.id}" (boolean_result) has no exact OCCT B-Rep geometry (cached shape or serialized occtBrep). Refusing to approximate with a bounding box.`,
-        );
+        throw new Error(`Cannot compute exact minimum distance: operand "${missing.id}" (boolean_result) has no exact OCCT B-Rep geometry (cached shape or serialized occtBrep). Refusing to approximate with a bounding box.`);
       }
       return null;
     }
-
     try {
-      if (transformA) {
-        const trA = makeTransformOcct(oc, transformA);
-        shapeA = new oc.BRepBuilderAPI_Transform_2(shapeA, trA, true).Shape();
-      }
-      if (transformB) {
-        const trB = makeTransformOcct(oc, transformB);
-        shapeB = new oc.BRepBuilderAPI_Transform_2(shapeB, trB, true).Shape();
-      }
-      const distCalc = new oc.BRepExtrema_DistShapeShape_2(
-        shapeA,
-        shapeB,
-        oc.Extrema_ExtFlag.Extrema_ExtFlag_MINMAX,
-        oc.Extrema_ExtAlgo.Extrema_ExtAlgo_Grad,
-      );
-      if (distCalc.IsDone()) {
-        return Math.max(0, snapZero(distCalc.Value()));
-      }
+      if (transformA) shapeA = new oc.BRepBuilderAPI_Transform_2(shapeA, makeTransformOcct(oc, transformA), true).Shape();
+      if (transformB) shapeB = new oc.BRepBuilderAPI_Transform_2(shapeB, makeTransformOcct(oc, transformB), true).Shape();
+      const calc = new oc.BRepExtrema_DistShapeShape_2(shapeA, shapeB, oc.Extrema_ExtFlag.Extrema_ExtFlag_MINMAX, oc.Extrema_ExtAlgo.Extrema_ExtAlgo_Grad);
+      return calc.IsDone() ? Math.max(0, snap(calc.Value())) : null;
     } catch (err) {
-      if (isOcctWasmFatalError(err)) {
-        this.resetOcctRuntime();
-      }
+      if (isOcctWasmFatalError(err)) this.resetOcctRuntime();
       return null;
     }
-    return null;
   }
 
-  private approximateSubtractBoundingBox(
-    left: { min: [number, number, number]; max: [number, number, number] },
-    right: { min: [number, number, number]; max: [number, number, number] },
-  ): { min: [number, number, number]; max: [number, number, number] } {
-    const overlapMin: [number, number, number] = [
-      Math.max(left.min[0], right.min[0]),
-      Math.max(left.min[1], right.min[1]),
-      Math.max(left.min[2], right.min[2]),
-    ];
-    const overlapMax: [number, number, number] = [
-      Math.min(left.max[0], right.max[0]),
-      Math.min(left.max[1], right.max[1]),
-      Math.min(left.max[2], right.max[2]),
-    ];
-
-    if (
-      overlapMax[0] <= overlapMin[0] ||
-      overlapMax[1] <= overlapMin[1] ||
-      overlapMax[2] <= overlapMin[2]
-    ) {
-      return { min: [...left.min], max: [...left.max] };
-    }
-
-    const next = {
-      min: [...left.min] as [number, number, number],
-      max: [...left.max] as [number, number, number],
-    };
-
-    const axisCandidates = [0, 1, 2]
-      .map((index) => ({
-        index,
-        overlap: overlapMax[index] - overlapMin[index],
-        span: left.max[index] - left.min[index],
-      }))
-      .filter((item) => item.overlap < item.span);
-
-    if (axisCandidates.length === 0) {
-      return {
-        min: [...left.min],
-        max: [...left.min],
-      };
-    }
-
-    const axis = axisCandidates.sort(
-      (a, b) => b.overlap / b.span - a.overlap / a.span,
-    )[0].index;
-
-    const touchesMin = overlapMin[axis] <= left.min[axis];
-    const touchesMax = overlapMax[axis] >= left.max[axis];
-
-    if (touchesMin && !touchesMax) {
-      next.min[axis] = overlapMax[axis];
-    } else if (touchesMax && !touchesMin) {
-      next.max[axis] = overlapMin[axis];
-    } else {
-      const keepLower = overlapMin[axis] - left.min[axis];
-      const keepUpper = left.max[axis] - overlapMax[axis];
-      if (keepLower >= keepUpper) {
-        next.max[axis] = overlapMin[axis];
-      } else {
-        next.min[axis] = overlapMax[axis];
-      }
-    }
-
+  private approximateSubtractBoundingBox(left: BoundingBox3D, right: BoundingBox3D): BoundingBox3D {
+    const oMin: Vec3 = [Math.max(left.min[0], right.min[0]), Math.max(left.min[1], right.min[1]), Math.max(left.min[2], right.min[2])];
+    const oMax: Vec3 = [Math.min(left.max[0], right.max[0]), Math.min(left.max[1], right.max[1]), Math.min(left.max[2], right.max[2])];
+    if (oMax[0] <= oMin[0] || oMax[1] <= oMin[1] || oMax[2] <= oMin[2]) return { min: [...left.min], max: [...left.max] };
+    const cands = [0, 1, 2].map((i) => ({ i, ov: oMax[i] - oMin[i], sp: left.max[i] - left.min[i] })).filter((c) => c.ov < c.sp).sort((a, b) => b.ov / b.sp - a.ov / a.sp);
+    if (!cands.length) return { min: [...left.min], max: [...left.min] };
+    const ax = cands[0].i, next: BoundingBox3D = { min: [...left.min], max: [...left.max] };
+    const tMin = oMin[ax] <= left.min[ax], tMax = oMax[ax] >= left.max[ax];
+    if (tMin && !tMax) next.min[ax] = oMax[ax];
+    else if (tMax && !tMin) next.max[ax] = oMin[ax];
+    else if (oMin[ax] - left.min[ax] >= left.max[ax] - oMax[ax]) next.max[ax] = oMin[ax];
+    else next.min[ax] = oMax[ax];
     return next;
-  }
-
-  measureBoundingBox(entity: Entity3D | Entity): BoundingBox3D {
-    return getBoundingBox3D(entity);
   }
 }
 
 export function buildAnalyticalTopology(solid: Entity3D): SolidTopologyData {
   const c = solid.coords ?? [];
-  switch (solid.type) {
-    case "sphere": {
-      const [cx = 0, cy = 0, cz = 0, r = 0] = c;
-      const area = 4 * Math.PI * r * r;
-      return {
-        faces: [
-          {
-            id: "surface",
-            normal: [0, 0, 1],
-            center: [cx, cy, cz + r],
-            area,
-            surfaceType: "sphere",
-          },
-        ],
-        edges: [
-          {
-            id: "edge_1",
-            start: [cx, cy, cz - r],
-            end: [cx, cy, cz + r],
-            length: Math.PI * r,
-          },
-        ],
-        vertices: [
-          [cx, cy, cz - r],
-          [cx, cy, cz + r],
-        ],
-      };
-    }
-    case "cylinder": {
-      const [cx = 0, cy = 0, cz = 0, r = 0, h = 0] = c;
-      return {
-        faces: [
-          {
-            id: "side",
-            normal: [1, 0, 0],
-            center: [cx + r, cy, cz + h / 2],
-            area: 2 * Math.PI * r * h,
-            surfaceType: "cylinder",
-          },
-          {
-            id: "bottom",
-            normal: [0, 0, -1],
-            center: [cx, cy, cz],
-            area: Math.PI * r * r,
-            surfaceType: "plane",
-          },
-          {
-            id: "top",
-            normal: [0, 0, 1],
-            center: [cx, cy, cz + h],
-            area: Math.PI * r * r,
-            surfaceType: "plane",
-          },
-        ],
-        edges: [
-          {
-            id: "edge_1",
-            start: [cx + r, cy, cz],
-            end: [cx + r, cy, cz],
-            length: 2 * Math.PI * r,
-          },
-          {
-            id: "edge_2",
-            start: [cx + r, cy, cz + h],
-            end: [cx + r, cy, cz + h],
-            length: 2 * Math.PI * r,
-          },
-          {
-            id: "edge_3",
-            start: [cx + r, cy, cz],
-            end: [cx + r, cy, cz + h],
-            length: h,
-          },
-        ],
-        vertices: [
-          [cx + r, cy, cz],
-          [cx + r, cy, cz + h],
-        ],
-      };
-    }
-    case "cone": {
-      const [cx = 0, cy = 0, cz = 0, br = 0, tr = 0, h = 0] = c;
-      const slant = Math.hypot(h, br - tr);
-      const faces: SolidFaceInfo[] = [
-        {
-          id: "lateral",
-          normal: normalize3([h, 0, br - tr]),
-          center: [cx + (br + tr) / 2, cy, cz + h / 2],
-          area: Math.PI * (br + tr) * slant,
-          surfaceType: "cone",
-        },
-      ];
-      const edges: SolidEdgeInfo[] = [];
-      const vertices: [number, number, number][] = [];
-      if (br > 0) {
-        faces.push({
-          id: "bottom",
-          normal: [0, 0, -1],
-          center: [cx, cy, cz],
-          area: Math.PI * br * br,
-          surfaceType: "plane",
-        });
-        edges.push({
-          id: `edge_${edges.length + 1}`,
-          start: [cx + br, cy, cz],
-          end: [cx + br, cy, cz],
-          length: 2 * Math.PI * br,
-        });
-        vertices.push([cx + br, cy, cz]);
-      } else {
-        vertices.push([cx, cy, cz]);
-      }
-      if (tr > 0) {
-        faces.push({
-          id: "top",
-          normal: [0, 0, 1],
-          center: [cx, cy, cz + h],
-          area: Math.PI * tr * tr,
-          surfaceType: "plane",
-        });
-        edges.push({
-          id: `edge_${edges.length + 1}`,
-          start: [cx + tr, cy, cz + h],
-          end: [cx + tr, cy, cz + h],
-          length: 2 * Math.PI * tr,
-        });
-        vertices.push([cx + tr, cy, cz + h]);
-      } else {
-        vertices.push([cx, cy, cz + h]);
-      }
-      edges.push({
-        id: `edge_${edges.length + 1}`,
-        start: [cx + br, cy, cz],
-        end: [cx + tr, cy, cz + h],
-        length: slant,
-      });
-      return { faces, edges, vertices };
-    }
-    case "torus": {
-      const [cx = 0, cy = 0, cz = 0, R = 0, r = 0] = c;
-      return {
-        faces: [
-          {
-            id: "surface",
-            normal: [1, 0, 0],
-            center: [cx + R + r, cy, cz],
-            area: 4 * Math.PI * Math.PI * R * r,
-            surfaceType: "torus",
-          },
-        ],
-        edges: [
-          {
-            id: "edge_1",
-            start: [cx + R + r, cy, cz],
-            end: [cx + R + r, cy, cz],
-            length: 2 * Math.PI * (R + r),
-          },
-          {
-            id: "edge_2",
-            start: [cx + R + r, cy, cz],
-            end: [cx + R + r, cy, cz],
-            length: 2 * Math.PI * r,
-          },
-        ],
-        vertices: [[cx + R + r, cy, cz]],
-      };
-    }
-    default: {
-      const bbox = getBoundingBox3D(solid);
-      const [x0, y0, z0] = bbox.min;
-      const [x1, y1, z1] = bbox.max;
-      const w = x1 - x0;
-      const h = y1 - y0;
-      const d = z1 - z0;
-      const mx = (x0 + x1) / 2;
-      const my = (y0 + y1) / 2;
-      const mz = (z0 + z1) / 2;
-      const vertices: [number, number, number][] = [
-        [x0, y0, z0],
-        [x1, y0, z0],
-        [x1, y1, z0],
-        [x0, y1, z0],
-        [x0, y0, z1],
-        [x1, y0, z1],
-        [x1, y1, z1],
-        [x0, y1, z1],
-      ];
-      const edgePairs: [number, number][] = [
-        [0, 1], [1, 2], [2, 3], [3, 0],
-        [4, 5], [5, 6], [6, 7], [7, 4],
-        [0, 4], [1, 5], [2, 6], [3, 7],
-      ];
-      return {
-        faces: [
-          { id: "left", normal: [-1, 0, 0], center: [x0, my, mz], area: h * d, surfaceType: "plane" },
-          { id: "right", normal: [1, 0, 0], center: [x1, my, mz], area: h * d, surfaceType: "plane" },
-          { id: "front", normal: [0, -1, 0], center: [mx, y0, mz], area: w * d, surfaceType: "plane" },
-          { id: "back", normal: [0, 1, 0], center: [mx, y1, mz], area: w * d, surfaceType: "plane" },
-          { id: "bottom", normal: [0, 0, -1], center: [mx, my, z0], area: w * h, surfaceType: "plane" },
-          { id: "top", normal: [0, 0, 1], center: [mx, my, z1], area: w * h, surfaceType: "plane" },
-        ],
-        edges: edgePairs.map(([a, b], idx) => {
-          const va = vertices[a];
-          const vb = vertices[b];
-          return {
-            id: `edge_${idx + 1}`,
-            start: va,
-            end: vb,
-            length: Math.hypot(vb[0] - va[0], vb[1] - va[1], vb[2] - va[2]),
-          };
-        }),
-        vertices,
-      };
-    }
+  const mkF = (id: string, normal: Vec3, center: Vec3, area: number, surfaceType: string): SolidFaceInfo => ({ id, normal, center, area, surfaceType });
+  const mkE = (id: string, start: Vec3, end: Vec3, length: number): SolidEdgeInfo => ({ id, start, end, length });
+  if (solid.type === "sphere") {
+    const [cx = 0, cy = 0, cz = 0, r = 0] = c;
+    return { faces: [mkF("surface", [0, 0, 1], [cx, cy, cz + r], 4 * Math.PI * r * r, "sphere")], edges: [mkE("edge_1", [cx, cy, cz - r], [cx, cy, cz + r], Math.PI * r)], vertices: [[cx, cy, cz - r], [cx, cy, cz + r]] };
   }
+  if (solid.type === "cylinder") {
+    const [cx = 0, cy = 0, cz = 0, r = 0, h = 0] = c, circ = 2 * Math.PI * r, cap = Math.PI * r * r, p0: Vec3 = [cx + r, cy, cz], p1: Vec3 = [cx + r, cy, cz + h];
+    return {
+      faces: [mkF("side", [1, 0, 0], [cx + r, cy, cz + h / 2], circ * h, "cylinder"), mkF("bottom", [0, 0, -1], [cx, cy, cz], cap, "plane"), mkF("top", [0, 0, 1], [cx, cy, cz + h], cap, "plane")],
+      edges: [mkE("edge_1", p0, p0, circ), mkE("edge_2", p1, p1, circ), mkE("edge_3", p0, p1, h)],
+      vertices: [p0, p1],
+    };
+  }
+  if (solid.type === "cone") {
+    const [cx = 0, cy = 0, cz = 0, br = 0, tr = 0, h = 0] = c, slant = Math.hypot(h, br - tr);
+    const faces = [mkF("lateral", normalize3([h, 0, br - tr]), [cx + (br + tr) / 2, cy, cz + h / 2], Math.PI * (br + tr) * slant, "cone")];
+    const edges: SolidEdgeInfo[] = [], vertices: Vec3[] = [];
+    for (const [rad, zPos, id, nz] of [[br, cz, "bottom", -1], [tr, cz + h, "top", 1]] as Array<[number, number, string, number]>) {
+      if (rad > 0) {
+        faces.push(mkF(id, [0, 0, nz], [cx, cy, zPos], Math.PI * rad * rad, "plane"));
+        edges.push(mkE(`edge_${edges.length + 1}`, [cx + rad, cy, zPos], [cx + rad, cy, zPos], 2 * Math.PI * rad));
+        vertices.push([cx + rad, cy, zPos]);
+      } else vertices.push([cx, cy, zPos]);
+    }
+    edges.push(mkE(`edge_${edges.length + 1}`, [cx + br, cy, cz], [cx + tr, cy, cz + h], slant));
+    return { faces, edges, vertices };
+  }
+  if (solid.type === "torus") {
+    const [cx = 0, cy = 0, cz = 0, R = 0, r = 0] = c, pt: Vec3 = [cx + R + r, cy, cz];
+    return { faces: [mkF("surface", [1, 0, 0], pt, 4 * Math.PI * Math.PI * R * r, "torus")], edges: [mkE("edge_1", pt, pt, 2 * Math.PI * (R + r)), mkE("edge_2", pt, pt, 2 * Math.PI * r)], vertices: [pt] };
+  }
+  const { min: [x0, y0, z0], max: [x1, y1, z1] } = getBoundingBox3D(solid);
+  const w = x1 - x0, h = y1 - y0, d = z1 - z0, mx = (x0 + x1) / 2, my = (y0 + y1) / 2, mz = (z0 + z1) / 2;
+  const v: Vec3[] = [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]];
+  const pairs: [number, number][] = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]];
+  return {
+    faces: [
+      mkF("left", [-1, 0, 0], [x0, my, mz], h * d, "plane"), mkF("right", [1, 0, 0], [x1, my, mz], h * d, "plane"),
+      mkF("front", [0, -1, 0], [mx, y0, mz], w * d, "plane"), mkF("back", [0, 1, 0], [mx, y1, mz], w * d, "plane"),
+      mkF("bottom", [0, 0, -1], [mx, my, z0], w * h, "plane"), mkF("top", [0, 0, 1], [mx, my, z1], w * h, "plane"),
+    ],
+    edges: pairs.map(([a, b], i) => mkE(`edge_${i + 1}`, v[a], v[b], Math.hypot(v[b][0] - v[a][0], v[b][1] - v[a][1], v[b][2] - v[a][2]))),
+    vertices: v,
+  };
 }

@@ -1,17 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type {
-  BlockDefinition,
-  Entity,
-  GroupRecord,
-  OrganizationState,
-} from "./types.js";
+import type { BlockDefinition, Entity, GroupRecord, OrganizationState } from "./types.js";
+import { fastClone } from "../utils/common.js";
 
 export interface BlockDefinitionWithTemplates extends BlockDefinition {
   entityTemplates?: Entity[];
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
 }
 
 export class OrganizationManager {
@@ -20,74 +12,50 @@ export class OrganizationManager {
 
   exportState(): OrganizationState {
     return {
-      blocks: Array.from(this.blocks.values()).map(clone),
-      groups: Array.from(this.groups.values()).map(clone),
+      blocks: this.blocks.size === 0 ? [] : Array.from(this.blocks.values(), fastClone),
+      groups: this.groups.size === 0 ? [] : Array.from(this.groups.values(), fastClone),
     };
   }
 
   restoreState(state: OrganizationState): void {
     this.blocks.clear();
     this.groups.clear();
-    for (const block of state.blocks) {
-      this.blocks.set(block.name, clone(block as BlockDefinitionWithTemplates));
-    }
-    for (const group of state.groups) {
-      this.groups.set(group.id, clone(group));
-    }
+    for (const b of state.blocks) this.blocks.set(b.name, fastClone(b as BlockDefinitionWithTemplates));
+    for (const g of state.groups) this.groups.set(g.id, fastClone(g));
   }
 
-  createBlock(
-    definition: BlockDefinitionWithTemplates,
-  ): BlockDefinitionWithTemplates {
+  createBlock(definition: BlockDefinitionWithTemplates): BlockDefinitionWithTemplates {
     const existing = this.blocks.get(definition.name);
-    const next: BlockDefinitionWithTemplates = clone({
+    const next = fastClone({
       ...definition,
-      attributes:
-        definition.attributes !== undefined
-          ? definition.attributes
-          : existing?.attributes,
+      attributes: definition.attributes !== undefined ? definition.attributes : existing?.attributes,
     });
     this.blocks.set(next.name, next);
-    return clone(next);
+    return fastClone(next);
   }
 
   updateBlock(
     blockName: string,
-    patch: {
-      entities?: string[];
-      entityTemplates?: Entity[];
-      basePoint?: { x: number; y: number; z?: number };
-      attributes?: Array<{ tag: string; prompt: string; defaultValue: string }>;
-    },
+    patch: Partial<Pick<BlockDefinitionWithTemplates, "entities" | "entityTemplates" | "basePoint" | "attributes">>,
   ): BlockDefinitionWithTemplates {
     const existing = this.blocks.get(blockName);
-    if (!existing) {
-      throw new Error(`Block not found: ${blockName}`);
-    }
-    const next: BlockDefinitionWithTemplates = clone({
+    if (!existing) throw new Error(`Block not found: ${blockName}`);
+    const next = fastClone({
       ...existing,
-      entities: patch.entities !== undefined ? patch.entities : existing.entities,
-      entityTemplates:
-        patch.entityTemplates !== undefined
-          ? patch.entityTemplates
-          : existing.entityTemplates,
-      basePoint:
-        patch.basePoint !== undefined ? patch.basePoint : existing.basePoint,
-      attributes:
-        patch.attributes !== undefined ? patch.attributes : existing.attributes,
+      ...(patch.entities !== undefined ? { entities: patch.entities } : {}),
+      ...(patch.entityTemplates !== undefined ? { entityTemplates: patch.entityTemplates } : {}),
+      ...(patch.basePoint !== undefined ? { basePoint: patch.basePoint } : {}),
+      ...(patch.attributes !== undefined ? { attributes: patch.attributes } : {}),
     });
     this.blocks.set(blockName, next);
-    return clone(next);
+    return fastClone(next);
   }
 
-  listBlocks(): BlockDefinitionWithTemplates[] {
-    return Array.from(this.blocks.values()).map(clone);
-  }
-
-  getBlock(name: string): BlockDefinitionWithTemplates | undefined {
-    const block = this.blocks.get(name);
-    return block ? clone(block) : undefined;
-  }
+  listBlocks = (): BlockDefinitionWithTemplates[] => Array.from(this.blocks.values(), fastClone);
+  getBlock = (name: string): BlockDefinitionWithTemplates | undefined => {
+    const b = this.blocks.get(name);
+    return b ? fastClone(b) : undefined;
+  };
 
   defineAttribute(
     blockName: string,
@@ -96,41 +64,29 @@ export class OrganizationManager {
     defaultValue: string,
   ): BlockDefinitionWithTemplates {
     const block = this.blocks.get(blockName);
-    if (!block) {
-      throw new Error(`Block not found: ${blockName}`);
-    }
-    const next = clone(block);
+    if (!block) throw new Error(`Block not found: ${blockName}`);
+    const next = fastClone(block);
     const attrs = [...(next.attributes ?? [])];
-    const existingIndex = attrs.findIndex((attr) => attr.tag === tag);
+    const idx = attrs.findIndex((a) => a.tag === tag);
     const entry = { tag, prompt, defaultValue };
-    if (existingIndex >= 0) {
-      attrs[existingIndex] = entry;
-    } else {
-      attrs.push(entry);
-    }
+    if (idx >= 0) attrs[idx] = entry;
+    else attrs.push(entry);
     next.attributes = attrs;
     this.blocks.set(blockName, next);
-    return clone(next);
+    return fastClone(next);
   }
 
   createGroup(entityIds: string[], name?: string): GroupRecord {
-    const group: GroupRecord = {
-      id: randomUUID(),
-      name,
-      entityIds: [...entityIds],
-    };
+    const group: GroupRecord = { id: randomUUID(), name, entityIds: [...entityIds] };
     this.groups.set(group.id, group);
-    return clone(group);
+    return fastClone(group);
   }
 
-  removeGroup(groupId: string): boolean {
-    return this.groups.delete(groupId);
-  }
-
-  getGroup(groupId: string): GroupRecord | undefined {
-    const group = this.groups.get(groupId);
-    return group ? clone(group) : undefined;
-  }
+  removeGroup = (groupId: string): boolean => this.groups.delete(groupId);
+  getGroup = (groupId: string): GroupRecord | undefined => {
+    const g = this.groups.get(groupId);
+    return g ? fastClone(g) : undefined;
+  };
 
   removeEntityFromGroups(entityId: string): void {
     for (const group of this.groups.values()) {
@@ -142,10 +98,8 @@ export class OrganizationManager {
 
   pruneGroupEntities(groupId: string, existingIds: ReadonlySet<string>): GroupRecord | undefined {
     const group = this.groups.get(groupId);
-    if (!group) {
-      return undefined;
-    }
+    if (!group) return undefined;
     group.entityIds = group.entityIds.filter((id) => existingIds.has(id));
-    return clone(group);
+    return fastClone(group);
   }
 }
