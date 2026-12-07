@@ -1,111 +1,62 @@
 import type { Entity } from "../core/types.js";
 import { materialsLibraryPlaceholder } from "../resources/libraries.js";
 
-export type MaterialDefinition = {
-  id: string;
-  name: string;
-  densityKgM3: number;
-};
+export type MaterialDefinition = { id: string; name: string; densityKgM3: number };
 
-const CUBIC_MILLIMETRES_PER_CUBIC_METRE = 1_000_000_000;
+const CUBIC_MM_PER_M3 = 1_000_000_000;
+const norm = (v: string) => v.trim().toLowerCase();
 
-function normalizeMaterialToken(value: string): string {
-  return value.trim().toLowerCase();
+function parsePositiveDensity(value: unknown, allowString = false): number | undefined {
+  const n = typeof value === "number" ? value : allowString && typeof value === "string" ? Number(value) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
 export function cubicMillimetresToCubicMetres(volumeMm3: number): number {
-  return volumeMm3 / CUBIC_MILLIMETRES_PER_CUBIC_METRE;
+  return volumeMm3 / CUBIC_MM_PER_M3;
 }
 
-export function findMaterialDefinition(
-  value: string | undefined,
-): MaterialDefinition | undefined {
-  if (!value) {
-    return undefined;
-  }
-  const token = normalizeMaterialToken(value);
-  return materialsLibraryPlaceholder.materials.find(
-    (material) =>
-      normalizeMaterialToken(material.id) === token ||
-      normalizeMaterialToken(material.name) === token,
-  );
+export function findMaterialDefinition(value: string | undefined): MaterialDefinition | undefined {
+  if (!value) return undefined;
+  const token = norm(value);
+  return materialsLibraryPlaceholder.materials.find((m) => norm(m.id) === token || norm(m.name) === token);
 }
 
-export function buildMaterialPropertiesPatch(
-  value: string,
-  customDensityKgM3?: number,
-): Record<string, unknown> {
+export function buildMaterialPropertiesPatch(value: string, customDensityKgM3?: number): Record<string, unknown> {
   const material = findMaterialDefinition(value);
-  if (!material) {
-    const patch: Record<string, unknown> = {
-      material: value,
-      materialId: undefined,
-      densityKgM3:
-        typeof customDensityKgM3 === "number" &&
-        Number.isFinite(customDensityKgM3) &&
-        customDensityKgM3 > 0
-          ? customDensityKgM3
-          : undefined,
-    };
-    return patch;
-  }
-  return {
-    material: material.name,
-    materialId: material.id,
-    densityKgM3:
-      typeof customDensityKgM3 === "number" &&
-      Number.isFinite(customDensityKgM3) &&
-      customDensityKgM3 > 0
-        ? customDensityKgM3
-        : material.densityKgM3,
-  };
+  const custom = parsePositiveDensity(customDensityKgM3);
+  return material
+    ? { material: material.name, materialId: material.id, densityKgM3: custom ?? material.densityKgM3 }
+    : { material: value, materialId: undefined, densityKgM3: custom };
 }
 
 export function applyMaterialProperties(
   existingProperties: Record<string, unknown> | undefined,
   materialName: string,
   customDensityKgM3?: number,
-): {
-  properties: Record<string, unknown>;
-  known: boolean;
-  densityKgM3?: number;
-  warning?: string;
-} {
+): { properties: Record<string, unknown>; known: boolean; densityKgM3?: number; warning?: string } {
   const next: Record<string, unknown> = { ...(existingProperties ?? {}) };
-  // Clear previous material metadata so switching to an unknown material never leaks stale values.
   delete next.materialId;
   delete next.densityKgM3;
 
   const material = findMaterialDefinition(materialName);
-  const validCustomDensity =
-    typeof customDensityKgM3 === "number" &&
-    Number.isFinite(customDensityKgM3) &&
-    customDensityKgM3 > 0
-      ? customDensityKgM3
-      : undefined;
-
+  const custom = parsePositiveDensity(customDensityKgM3);
   if (material) {
-    const density = validCustomDensity ?? material.densityKgM3;
+    const density = custom ?? material.densityKgM3;
     next.material = material.name;
     next.materialId = material.id;
     next.densityKgM3 = density;
     return { properties: next, known: true, densityKgM3: density };
   }
-
   next.material = materialName;
-  if (validCustomDensity !== undefined) {
-    next.densityKgM3 = validCustomDensity;
-    return {
-      properties: next,
-      known: false,
-      densityKgM3: validCustomDensity,
-    };
+  if (custom !== undefined) {
+    next.densityKgM3 = custom;
+    return { properties: next, known: false, densityKgM3: custom };
   }
-
+  const knownIds = materialsLibraryPlaceholder.materials.map((m) => m.id).join(", ");
   return {
     properties: next,
     known: false,
-    warning: `Unknown material "${materialName}": density is not in built-in library. Provide density_kg_m3 or use a known material (${materialsLibraryPlaceholder.materials.map((m) => m.id).join(", ")}).`,
+    warning: `Unknown material "${materialName}": density is not in built-in library. Provide density_kg_m3 or use a known material (${knownIds}).`,
   };
 }
 
@@ -115,52 +66,14 @@ export function resolveMaterialInfo(entity: Entity): {
   materialName?: string;
   warning?: string;
 } {
-  const materialName =
-    typeof entity.properties?.material === "string"
-      ? entity.properties.material
-      : typeof entity.properties?.materialId === "string"
-        ? entity.properties.materialId
-        : undefined;
-
-  const explicitDensity = entity.properties?.densityKgM3;
-  if (
-    typeof explicitDensity === "number" &&
-    Number.isFinite(explicitDensity) &&
-    explicitDensity > 0
-  ) {
-    return {
-      densityKgM3: explicitDensity,
-      source: "explicit",
-      materialName,
-    };
-  }
-  if (typeof explicitDensity === "string") {
-    const parsed = Number(explicitDensity);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return {
-        densityKgM3: parsed,
-        source: "explicit",
-        materialName,
-      };
-    }
-  }
-
-  const materialToken =
-    typeof entity.properties?.materialId === "string"
-      ? entity.properties.materialId
-      : typeof entity.properties?.material === "string"
-        ? entity.properties.material
-        : undefined;
-
-  const matched = findMaterialDefinition(materialToken);
-  if (matched) {
-    return {
-      densityKgM3: matched.densityKgM3,
-      source: "library",
-      materialName: matched.name,
-    };
-  }
-
+  const props = entity.properties;
+  const mat = typeof props?.material === "string" ? props.material : undefined;
+  const matId = typeof props?.materialId === "string" ? props.materialId : undefined;
+  const materialName = mat ?? matId;
+  const explicit = parsePositiveDensity(props?.densityKgM3, true);
+  if (explicit !== undefined) return { densityKgM3: explicit, source: "explicit", materialName };
+  const matched = findMaterialDefinition(matId ?? mat);
+  if (matched) return { densityKgM3: matched.densityKgM3, source: "library", materialName: matched.name };
   return {
     densityKgM3: 1,
     source: "default",

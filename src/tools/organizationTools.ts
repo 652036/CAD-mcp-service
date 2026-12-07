@@ -1,521 +1,215 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import type { SceneGraph } from "../core/SceneGraph.js";
 import type { Entity, Entity2D, NewEntity, NewEntity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
+import { assertLayerUnlocked, DEFAULT_LAYER, pointSchema, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
+import { mcpJson, type ToolPayload } from "./mcpJson.js";
 import { rotateEntity2D, translateEntity2D } from "./modify2dTools.js";
-import { mcpJson } from "./mcpJson.js";
 
-function toolError(err: unknown): ReturnType<typeof mcpJson> {
-  const msg = err instanceof Error ? err.message : String(err);
-  return mcpJson({ success: false, error: msg });
-}
+const idStr = z.string().min(1);
+const point3dSchema = z.object({ x: z.number(), y: z.number(), z: z.number().optional() });
 
-function scaleEntity2DOrigin(entity: Entity2D, scaleValue: number): NewEntity2D {
-  if (scaleValue === 1) {
-    const { id: _id, ...rest } = entity;
-    return { ...rest, coords: [...entity.coords] } as NewEntity2D;
-  }
+function scaleEntity2DOrigin(entity: Entity2D, s: number): NewEntity2D {
+  const { id: _id, ...base } = entity;
+  if (s === 1) return { ...base, coords: [...entity.coords] } as NewEntity2D;
   const props = entity.properties ? { ...entity.properties } : undefined;
+  const c = entity.coords;
   switch (entity.type) {
-    case "point":
-    case "line":
-    case "polygon":
-    case "polyline":
-    case "spline":
-      return {
-        ...entity,
-        id: undefined,
-        coords: entity.coords.map((v) => v * scaleValue),
-      };
-    case "circle":
-      return {
-        ...entity,
-        id: undefined,
-        coords: [
-          entity.coords[0] * scaleValue,
-          entity.coords[1] * scaleValue,
-          entity.coords[2] * scaleValue,
-        ],
-      };
-    case "arc":
-      return {
-        ...entity,
-        id: undefined,
-        coords: [
-          entity.coords[0] * scaleValue,
-          entity.coords[1] * scaleValue,
-          entity.coords[2] * scaleValue,
-          entity.coords[3],
-          entity.coords[4],
-        ],
-      };
-    case "ellipse":
-      return {
-        ...entity,
-        id: undefined,
-        coords: [
-          entity.coords[0] * scaleValue,
-          entity.coords[1] * scaleValue,
-          entity.coords[2] * scaleValue,
-          entity.coords[3] * scaleValue,
-          entity.coords[4] ?? 0,
-        ],
-      };
-    case "rectangle": {
-      if (props && typeof props.cornerRadius === "number") {
-        props.cornerRadius = props.cornerRadius * scaleValue;
-      }
-      return {
-        ...entity,
-        id: undefined,
-        coords: [
-          entity.coords[0] * scaleValue,
-          entity.coords[1] * scaleValue,
-          entity.coords[2] * scaleValue,
-          entity.coords[3] * scaleValue,
-        ],
-        properties: props,
-      };
-    }
-    default: {
-      if (props && typeof props.height === "number") {
-        props.height = props.height * scaleValue;
-      }
-      return {
-        ...entity,
-        id: undefined,
-        coords: entity.coords.map((v) => v * scaleValue),
-        properties: props,
-      };
-    }
+    case "point": case "line": case "polygon": case "polyline": case "spline":
+      return { ...base, coords: c.map((v) => v * s) } as NewEntity2D;
+    case "circle": return { ...base, coords: [c[0] * s, c[1] * s, c[2] * s] } as NewEntity2D;
+    case "arc": return { ...base, coords: [c[0] * s, c[1] * s, c[2] * s, c[3], c[4]] } as NewEntity2D;
+    case "ellipse": return { ...base, coords: [c[0] * s, c[1] * s, c[2] * s, c[3] * s, c[4] ?? 0] } as NewEntity2D;
+    case "rectangle":
+      if (props && typeof props.cornerRadius === "number") props.cornerRadius *= s;
+      return { ...base, coords: [c[0] * s, c[1] * s, c[2] * s, c[3] * s], properties: props } as NewEntity2D;
+    default:
+      if (props && typeof props.height === "number") props.height *= s;
+      return { ...base, coords: c.map((v) => v * s), properties: props } as NewEntity2D;
   }
 }
 
 function cloneEntityForBlockInsert(
-  entity: Entity,
-  basePoint: { x: number; y: number; z?: number },
-  position: { x: number; y: number },
-  scaleValue: number,
-  rotation: number,
-  blockName: string,
-  attributeValues?: Record<string, string>,
+  entity: Entity, basePoint: { x: number; y: number; z?: number }, position: { x: number; y: number },
+  scaleValue: number, rotation: number, blockName: string, attributeValues?: Record<string, string>,
 ): NewEntity {
   const extraProps: Record<string, unknown> = {
     blockName,
-    ...(attributeValues && Object.keys(attributeValues).length > 0
-      ? { blockAttributes: { ...attributeValues } }
-      : {}),
+    ...(attributeValues && Object.keys(attributeValues).length > 0 ? { blockAttributes: { ...attributeValues } } : {}),
   };
-
   if (!is2dEntity(entity)) {
     const { id: _id, ...rest } = entity;
     return {
-      ...rest,
-      coords: [...entity.coords],
-      properties: {
-        ...(entity.properties ?? {}),
-        ...extraProps,
-        insertedAt: position,
-        scale: scaleValue,
-        rotation,
-      },
+      ...rest, coords: [...entity.coords],
+      properties: { ...(entity.properties ?? {}), ...extraProps, insertedAt: position, scale: scaleValue, rotation },
     } as NewEntity;
   }
-
-  // 1. Shift into block-local space relative to basePoint
   let next: NewEntity2D = translateEntity2D(entity, -basePoint.x, -basePoint.y);
-  // 2. Scale per entity type around local origin (0, 0)
-  if (scaleValue !== 1) {
-    next = scaleEntity2DOrigin({ ...next, id: entity.id } as Entity2D, scaleValue);
-  }
-  // 3. Rotate around local origin (0, 0)
-  if (rotation !== 0) {
-    next = rotateEntity2D({ ...next, id: entity.id } as Entity2D, { x: 0, y: 0 }, rotation);
-  }
-  // 4. Translate to target insertion position
+  if (scaleValue !== 1) next = scaleEntity2DOrigin({ ...next, id: entity.id } as Entity2D, scaleValue);
+  if (rotation !== 0) next = rotateEntity2D({ ...next, id: entity.id } as Entity2D, { x: 0, y: 0 }, rotation);
   next = translateEntity2D({ ...next, id: entity.id } as Entity2D, position.x, position.y);
+  return { ...next, properties: { ...(next.properties ?? {}), ...extraProps } } as NewEntity;
+}
 
-  return {
-    ...next,
-    properties: {
-      ...(next.properties ?? {}),
-      ...extraProps,
-    },
-  } as NewEntity;
+function resolveEntities(sceneGraph: SceneGraph, ids: readonly string[]): Entity[] {
+  return ids.map((id) => {
+    const entity = sceneGraph.getEntity(id);
+    if (!entity) throw new Error(`Entity not found: ${id}`);
+    return entity;
+  });
 }
 
 export const ORGANIZATION_TOOL_NAMES = [
-  "create_block",
-  "insert_block",
-  "explode_block",
-  "list_blocks",
-  "edit_block",
-  "define_attribute",
-  "create_group",
-  "ungroup",
-  "select_group",
+  "create_block", "insert_block", "explode_block", "list_blocks",
+  "edit_block", "define_attribute", "create_group", "ungroup", "select_group",
 ] as const;
 
-export function registerOrganizationTools(
-  server: McpServer,
-  session: CadSession,
-): void {
+export function registerOrganizationTools(server: McpServer, session: CadSession): void {
+  const { sceneGraph, organizationManager: org } = session;
+  const run = (fn: () => ToolPayload) => {
+    try { return mcpJson(fn()); } catch (err) { return toolError(err); }
+  };
+
   server.registerTool(
     "create_block",
     {
-      description:
-        "Create or update a block definition from existing entity ids, storing deep-cloned geometry templates relative to base_point.",
-      inputSchema: {
-        name: z.string().min(1),
-        entities: z.array(z.string().min(1)).min(1),
-        base_point: z.object({
-          x: z.number(),
-          y: z.number(),
-          z: z.number().optional(),
-        }),
-      },
+      description: "Create or update a block definition from existing entity ids, storing deep-cloned geometry templates relative to base_point.",
+      inputSchema: { name: idStr, entities: z.array(idStr).min(1), base_point: point3dSchema },
     },
-    async (args) => {
-      try {
-        const templates: Entity[] = [];
-        for (const id of args.entities) {
-          const entity = session.sceneGraph.getEntity(id);
-          if (!entity) {
-            return mcpJson({
-              success: false,
-              error: `Entity not found: ${id}`,
-            });
-          }
-          templates.push(entity);
-        }
-        const block = session.organizationManager.createBlock({
-          name: args.name,
-          entities: [...args.entities],
-          entityTemplates: templates,
-          basePoint: args.base_point,
-        });
-        return mcpJson({ success: true, data: { block } });
-      } catch (err) {
-        return toolError(err);
-      }
-    },
+    async ({ name, entities, base_point }) => run(() => {
+      const entityTemplates = resolveEntities(sceneGraph, entities);
+      return { success: true, data: { block: org.createBlock({ name, entities: [...entities], entityTemplates, basePoint: base_point }) } };
+    }),
   );
 
   server.registerTool(
     "insert_block",
     {
-      description:
-        "Insert a block definition at position with optional scale, rotation (radians), and attribute value overrides.",
+      description: "Insert a block definition at position with optional scale, rotation (radians), and attribute value overrides.",
       inputSchema: {
-        block_name: z.string().min(1),
-        position: z.object({ x: z.number(), y: z.number() }),
-        scale: z.number().positive().optional(),
-        rotation: z.number().optional(),
+        block_name: idStr, position: pointSchema,
+        scale: z.number().positive().optional(), rotation: z.number().optional(),
         attributes: z.record(z.string(), z.string()).optional(),
       },
     },
-    async (args) => {
-      try {
-        const block = session.organizationManager.getBlock(args.block_name);
-        if (!block) {
-          return mcpJson({
-            success: false,
-            error: `Block not found: ${args.block_name}`,
-          });
-        }
+    async ({ block_name, position, scale = 1, rotation = 0, attributes }) => run(() => {
+      const block = org.getBlock(block_name);
+      if (!block) return { success: false, error: `Block not found: ${block_name}` };
 
-        // Prefer stored templates; fall back to live scene entities for legacy snapshots
-        const templates: Entity[] =
-          block.entityTemplates && block.entityTemplates.length > 0
-            ? block.entityTemplates
-            : block.entities
-                .map((memberId) => session.sceneGraph.getEntity(memberId))
-                .filter((e): e is Entity => e !== undefined);
+      const templates: Entity[] = block.entityTemplates?.length
+        ? block.entityTemplates
+        : block.entities.map((id) => sceneGraph.getEntity(id)).filter((e): e is Entity => e !== undefined);
+      if (templates.length === 0) return { success: false, error: `Block "${block_name}" has no insertable entities` };
 
-        if (templates.length === 0) {
-          return mcpJson({
-            success: false,
-            error: `Block "${args.block_name}" has no insertable entities`,
-          });
-        }
-
-        // Resolve block attributes (defaults + caller overrides)
-        const resolvedAttributes: Record<string, string> = {};
-        for (const attr of block.attributes ?? []) {
-          resolvedAttributes[attr.tag] =
-            args.attributes?.[attr.tag] ?? attr.defaultValue;
-        }
-        if (args.attributes) {
-          for (const [k, v] of Object.entries(args.attributes)) {
-            if (!(k in resolvedAttributes)) {
-              resolvedAttributes[k] = v;
-            }
-          }
-        }
-
-        // Atomic layer lock & existence check before adding entities
-        const layers = session.sceneGraph.getLayers();
-        const toAdd: NewEntity[] = [];
-        for (const template of templates) {
-          const targetLayer =
-            template.layer && layers.has(template.layer) ? template.layer : "0";
-          if (layers.get(targetLayer)?.locked) {
-            throw new Error(`Layer "${targetLayer}" is locked`);
-          }
-          const cloned = cloneEntityForBlockInsert(
-            { ...template, layer: targetLayer },
-            block.basePoint,
-            args.position,
-            args.scale ?? 1,
-            args.rotation ?? 0,
-            args.block_name,
-            resolvedAttributes,
-          );
-          toAdd.push(cloned);
-        }
-
-        const entityIds = toAdd.map((item) => session.sceneGraph.addEntity(item));
-        const group = session.organizationManager.createGroup(
-          entityIds,
-          `block:${args.block_name}`,
-        );
-        return mcpJson({
-          success: true,
-          entity_ids: entityIds,
-          data: {
-            group_id: group.id,
-            block_name: args.block_name,
-            attributes: resolvedAttributes,
-          },
-        });
-      } catch (err) {
-        return toolError(err);
+      const resolvedAttributes: Record<string, string> = {};
+      for (const attr of block.attributes ?? []) {
+        resolvedAttributes[attr.tag] = attributes?.[attr.tag] ?? attr.defaultValue;
       }
-    },
+      for (const [k, v] of Object.entries(attributes ?? {})) {
+        if (!(k in resolvedAttributes)) resolvedAttributes[k] = v;
+      }
+
+      const layers = sceneGraph.getLayers();
+      const toAdd = templates.map((template) => {
+        const targetLayer = template.layer && layers.has(template.layer) ? template.layer : DEFAULT_LAYER;
+        assertLayerUnlocked(sceneGraph, targetLayer);
+        return cloneEntityForBlockInsert(
+          { ...template, layer: targetLayer },
+          block.basePoint, position, scale, rotation, block_name, resolvedAttributes,
+        );
+      });
+      const entityIds = toAdd.map((item) => sceneGraph.addEntity(item));
+      const group = org.createGroup(entityIds, `block:${block_name}`);
+      return { success: true, entity_ids: entityIds, data: { group_id: group.id, block_name, attributes: resolvedAttributes } };
+    }),
   );
 
   server.registerTool(
     "explode_block",
-    {
-      description: "Explode an inserted block instance group back into loose entities.",
-      inputSchema: { instance_id: z.string().min(1) },
-    },
-    async (args) => {
-      try {
-        const group = session.organizationManager.getGroup(args.instance_id);
-        if (!group) {
-          return mcpJson({
-            success: false,
-            error: `Block instance not found: ${args.instance_id}`,
-          });
-        }
-        if (!group.name?.startsWith("block:")) {
-          return mcpJson({
-            success: false,
-            error: `Group "${args.instance_id}" is not a block instance`,
-          });
-        }
-        session.organizationManager.removeGroup(args.instance_id);
-        return mcpJson({
-          success: true,
-          entity_ids: group.entityIds,
-          data: { exploded: args.instance_id },
-        });
-      } catch (err) {
-        return toolError(err);
-      }
-    },
+    { description: "Explode an inserted block instance group back into loose entities.", inputSchema: { instance_id: idStr } },
+    async ({ instance_id }) => run(() => {
+      const group = org.getGroup(instance_id);
+      if (!group) return { success: false, error: `Block instance not found: ${instance_id}` };
+      if (!group.name?.startsWith("block:")) return { success: false, error: `Group "${instance_id}" is not a block instance` };
+      org.removeGroup(instance_id);
+      return { success: true, entity_ids: group.entityIds, data: { exploded: instance_id } };
+    }),
   );
 
   server.registerTool(
     "list_blocks",
-    {
-      description: "List block definitions.",
-      inputSchema: {},
-    },
-    async () =>
-      mcpJson({
-        success: true,
-        data: { blocks: session.organizationManager.listBlocks() },
-      }),
+    { description: "List block definitions.", inputSchema: {} },
+    async () => mcpJson({ success: true, data: { blocks: org.listBlocks() } }),
   );
 
   server.registerTool(
     "edit_block",
     {
-      description:
-        "Inspect or edit an existing block definition (entities, base_point, and/or attributes).",
+      description: "Inspect or edit an existing block definition (entities, base_point, and/or attributes).",
       inputSchema: {
-        block_name: z.string().min(1),
-        entities: z.array(z.string().min(1)).min(1).optional(),
-        base_point: z
-          .object({ x: z.number(), y: z.number(), z: z.number().optional() })
-          .optional(),
-        attributes: z
-          .array(
-            z.object({
-              tag: z.string().min(1),
-              prompt: z.string().min(1),
-              default_value: z.string(),
-            }),
-          )
-          .optional(),
+        block_name: idStr,
+        entities: z.array(idStr).min(1).optional(),
+        base_point: point3dSchema.optional(),
+        attributes: z.array(z.object({ tag: idStr, prompt: idStr, default_value: z.string() })).optional(),
       },
     },
-    async (args) => {
-      try {
-        const existing = session.organizationManager.getBlock(args.block_name);
-        if (!existing) {
-          return mcpJson({
-            success: false,
-            error: `Block not found: ${args.block_name}`,
-          });
-        }
-        let entityTemplates: Entity[] | undefined;
-        if (args.entities !== undefined) {
-          entityTemplates = [];
-          for (const id of args.entities) {
-            const entity = session.sceneGraph.getEntity(id);
-            if (!entity) {
-              return mcpJson({
-                success: false,
-                error: `Entity not found: ${id}`,
-              });
-            }
-            entityTemplates.push(entity);
-          }
-        }
-        const attributes = args.attributes?.map((a) => ({
-          tag: a.tag,
-          prompt: a.prompt,
-          defaultValue: a.default_value,
-        }));
-        const hasEdits =
-          args.entities !== undefined ||
-          args.base_point !== undefined ||
-          attributes !== undefined;
-        const block = hasEdits
-          ? session.organizationManager.updateBlock(args.block_name, {
-              entities: args.entities,
-              entityTemplates,
-              basePoint: args.base_point,
-              attributes,
-            })
-          : existing;
-        return mcpJson({ success: true, data: { block } });
-      } catch (err) {
-        return toolError(err);
-      }
-    },
+    async ({ block_name, entities, base_point, attributes }) => run(() => {
+      const existing = org.getBlock(block_name);
+      if (!existing) return { success: false, error: `Block not found: ${block_name}` };
+      const entityTemplates = entities !== undefined ? resolveEntities(sceneGraph, entities) : undefined;
+      const mappedAttrs = attributes?.map((a) => ({ tag: a.tag, prompt: a.prompt, defaultValue: a.default_value }));
+      const hasEdits = entities !== undefined || base_point !== undefined || mappedAttrs !== undefined;
+      const block = hasEdits
+        ? org.updateBlock(block_name, { entities, entityTemplates, basePoint: base_point, attributes: mappedAttrs })
+        : existing;
+      return { success: true, data: { block } };
+    }),
   );
 
   server.registerTool(
     "define_attribute",
     {
-      description:
-        "Define or update an attribute (deduplicated by tag) on a block definition.",
-      inputSchema: {
-        block_name: z.string().min(1),
-        tag: z.string().min(1),
-        prompt: z.string().min(1),
-        default_value: z.string(),
-      },
+      description: "Define or update an attribute (deduplicated by tag) on a block definition.",
+      inputSchema: { block_name: idStr, tag: idStr, prompt: idStr, default_value: z.string() },
     },
-    async (args) => {
-      try {
-        const block = session.organizationManager.defineAttribute(
-          args.block_name,
-          args.tag,
-          args.prompt,
-          args.default_value,
-        );
-        return mcpJson({ success: true, data: { block } });
-      } catch (err) {
-        return toolError(err);
-      }
-    },
+    async ({ block_name, tag, prompt, default_value }) => run(() => ({
+      success: true,
+      data: { block: org.defineAttribute(block_name, tag, prompt, default_value) },
+    })),
   );
 
   server.registerTool(
     "create_group",
     {
       description: "Create a named group from existing entity ids.",
-      inputSchema: {
-        entity_ids: z.array(z.string().min(1)).min(1),
-        name: z.string().optional(),
-      },
+      inputSchema: { entity_ids: z.array(idStr).min(1), name: z.string().optional() },
     },
-    async (args) => {
-      try {
-        for (const id of args.entity_ids) {
-          if (!session.sceneGraph.getEntity(id)) {
-            return mcpJson({
-              success: false,
-              error: `Entity not found: ${id}`,
-            });
-          }
-        }
-        const uniqueIds = Array.from(new Set(args.entity_ids));
-        return mcpJson({
-          success: true,
-          data: {
-            group: session.organizationManager.createGroup(uniqueIds, args.name),
-          },
-        });
-      } catch (err) {
-        return toolError(err);
-      }
-    },
+    async ({ entity_ids, name }) => run(() => {
+      resolveEntities(sceneGraph, entity_ids);
+      return { success: true, data: { group: org.createGroup(Array.from(new Set(entity_ids)), name) } };
+    }),
   );
 
   server.registerTool(
     "ungroup",
-    {
-      description: "Remove a group by id.",
-      inputSchema: { group_id: z.string().min(1) },
-    },
-    async (args) => {
-      const removed = session.organizationManager.removeGroup(args.group_id);
-      if (!removed) {
-        return mcpJson({
-          success: false,
-          error: `Group not found: ${args.group_id}`,
-          data: { group_id: args.group_id },
-        });
-      }
-      return mcpJson({
-        success: true,
-        data: { group_id: args.group_id },
-      });
-    },
+    { description: "Remove a group by id.", inputSchema: { group_id: idStr } },
+    async ({ group_id }) =>
+      org.removeGroup(group_id)
+        ? mcpJson({ success: true, data: { group_id } })
+        : mcpJson({ success: false, error: `Group not found: ${group_id}`, data: { group_id } }),
   );
 
   server.registerTool(
     "select_group",
-    {
-      description: "Return live entities in a group.",
-      inputSchema: { group_id: z.string().min(1) },
-    },
-    async (args) => {
-      const existingIds = new Set(
-        session.sceneGraph.listEntities().map((e) => e.id),
-      );
-      const group = session.organizationManager.pruneGroupEntities(
-        args.group_id,
-        existingIds,
-      );
-      if (!group) {
-        return mcpJson({
-          success: false,
-          error: `Group not found: ${args.group_id}`,
-        });
-      }
-      return mcpJson({
-        success: true,
-        entity_ids: group.entityIds,
-        data: { group },
-      });
+    { description: "Return live entities in a group.", inputSchema: { group_id: idStr } },
+    async ({ group_id }) => {
+      const existingIds = new Set(sceneGraph.listEntities().map((e) => e.id));
+      const group = org.pruneGroupEntities(group_id, existingIds);
+      return group
+        ? mcpJson({ success: true, entity_ids: group.entityIds, data: { group } })
+        : mcpJson({ success: false, error: `Group not found: ${group_id}` });
     },
   );
 }

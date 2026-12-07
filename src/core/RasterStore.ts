@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { fastClone } from "../utils/common.js";
 
 export type RasterLayerMetadata = {
   id: string;
@@ -27,9 +28,7 @@ export class RasterStore {
 
   attach(input: AttachRasterInput): RasterLayerMetadata {
     const id = input.id ?? `raster_${randomUUID()}`;
-    if (this.layers.has(id)) {
-      throw new Error(`Raster layer id already exists: ${id}`);
-    }
+    if (this.layers.has(id)) throw new Error(`Raster layer id already exists: ${id}`);
     const layer: RasterLayerMetadata = {
       ...input,
       id,
@@ -40,54 +39,36 @@ export class RasterStore {
     return layer;
   }
 
-  list(): RasterLayerMetadata[] {
-    return Array.from(this.layers.values());
-  }
-
-  get(id: string): RasterLayerMetadata | undefined {
-    return this.layers.get(id);
-  }
-
-  remove(id: string): boolean {
-    return this.layers.delete(id);
-  }
+  list = (): RasterLayerMetadata[] => Array.from(this.layers.values());
+  get = (id: string): RasterLayerMetadata | undefined => this.layers.get(id);
+  remove = (id: string): boolean => this.layers.delete(id);
+  clear = (): void => this.layers.clear();
 
   setVisible(id: string, visible: boolean): RasterLayerMetadata {
     const layer = this.layers.get(id);
-    if (!layer) {
-      throw new Error(`Raster layer not found: ${id}`);
-    }
+    if (!layer) throw new Error(`Raster layer not found: ${id}`);
     layer.visible = visible;
     return layer;
   }
 
   rename(id: string, name: string): RasterLayerMetadata {
     const layer = this.layers.get(id);
-    if (!layer) {
-      throw new Error(`Raster layer not found: ${id}`);
-    }
+    if (!layer) throw new Error(`Raster layer not found: ${id}`);
     layer.name = name;
     return layer;
   }
 
   exportSnapshot(): RasterLayerMetadata[] {
-    return Array.from(this.layers.values()).map(
-      (layer) => JSON.parse(JSON.stringify(layer)) as RasterLayerMetadata,
-    );
+    if (this.layers.size === 0) return [];
+    return Array.from(this.layers.values(), fastClone);
   }
 
   restoreSnapshot(layers?: readonly RasterLayerMetadata[]): void {
     this.layers.clear();
-    if (!layers) {
-      return;
-    }
+    if (!layers) return;
     for (const layer of layers) {
-      const cloned = JSON.parse(JSON.stringify(layer)) as RasterLayerMetadata;
+      const cloned = fastClone(layer);
       this.layers.set(cloned.id, cloned);
     }
-  }
-
-  clear(): void {
-    this.layers.clear();
   }
 }

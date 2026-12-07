@@ -24,11 +24,7 @@ export function normalizeProjectOrigin(origin: {
   y: number;
   z?: number;
 }): ProjectOrigin {
-  return {
-    x: origin.x,
-    y: origin.y,
-    z: origin.z,
-  };
+  return { x: origin.x, y: origin.y, z: origin.z };
 }
 
 export function normalizeProjectExtent(extent: {
@@ -51,25 +47,21 @@ export function transformBetweenLocalAndWorld(
   direction: "local_to_world" | "world_to_local",
 ): { x: number; y: number; z?: number } {
   const scale = meta.drawingScale ?? 1;
+  // INV-23: Scale must be strictly positive and finite for a bijective transform
+  if (!Number.isFinite(scale) || scale <= 0) {
+    throw new Error(`Invalid drawingScale: ${scale} (must be finite and > 0)`);
+  }
   const origin = meta.origin ?? { x: 0, y: 0, z: 0 };
-
   if (direction === "local_to_world") {
     return {
       x: point.x * scale + origin.x,
       y: point.y * scale + origin.y,
-      z:
-        point.z === undefined
-          ? undefined
-          : point.z * scale + (origin.z ?? 0),
+      z: point.z === undefined ? undefined : point.z * scale + (origin.z ?? 0),
     };
   }
-
   return {
     x: (point.x - origin.x) / scale,
     y: (point.y - origin.y) / scale,
-    z:
-      point.z === undefined
-        ? undefined
-        : (point.z - (origin.z ?? 0)) / scale,
+    z: point.z === undefined ? undefined : (point.z - (origin.z ?? 0)) / scale,
   };
 }

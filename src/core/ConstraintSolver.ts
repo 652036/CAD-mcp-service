@@ -2,263 +2,144 @@ import { randomUUID } from "node:crypto";
 import type { ConstraintRecord, Entity, Entity2D } from "./types.js";
 import type { SceneGraph } from "./SceneGraph.js";
 import { ParametricEngine } from "./ParametricEngine.js";
+import { cloneEntityFast, DEFAULT_LAYER } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import {
-  distance,
-  mirrorPointAcrossLine,
-  normalizeAngle,
-  point,
-  pointsFromCoords,
-  coordsFromPoints,
-  sub,
-  type Point2D,
+  coordsFromPoints, distance, mirrorPointAcrossLine, normalizeAngle,
+  point, pointsFromCoords, sub, type Point2D,
 } from "../utils/math2d.js";
 
 const EPS = 1e-9;
+const EMPTY_SOLVE: SolveResult = { converged: true, iterations: 0, maxResidual: 0, updatedEntityIds: [] };
 
-export interface SolveResult {
-  converged: boolean;
-  iterations: number;
-  maxResidual: number;
-  updatedEntityIds: string[];
+export interface SolveResult { converged: boolean; iterations: number; maxResidual: number; updatedEntityIds: string[]; }
+
+const isCircular = (e: Entity2D): boolean => e.type === "circle" || e.type === "arc";
+const lineLength = (e: Entity2D): number => Math.hypot(e.coords[2] - e.coords[0], e.coords[3] - e.coords[1]);
+const lineUnit = (e: Entity2D): [number, number, number] => {
+  const len = lineLength(e);
+  return len > EPS ? [(e.coords[2] - e.coords[0]) / len, (e.coords[3] - e.coords[1]) / len, len] : [1, 0, len];
+};
+const pickRefMov = (a: Entity2D, b: Entity2D, fixedIds: ReadonlySet<string>): [Entity2D, Entity2D] =>
+  fixedIds.has(b.id) && !fixedIds.has(a.id) ? [b, a] : [a, b];
+
+function setLineEnd(line: Entity2D, tx: number, ty: number, fixedIds: ReadonlySet<string>): number {
+  const delta = Math.hypot(tx - line.coords[2], ty - line.coords[3]);
+  if (!fixedIds.has(line.id)) [line.coords[2], line.coords[3]] = [tx, ty];
+  return delta;
 }
 
 function getAnchorPoint(entity: Entity2D, key?: string): Point2D {
   const k = (key ?? "").toLowerCase();
-  switch (entity.type) {
-    case "point":
-      return point(entity.coords[0], entity.coords[1]);
-    case "line":
-      if (k === "end" || k === "p2" || k === "1") {
-        return point(entity.coords[2], entity.coords[3]);
-      }
-      if (k === "mid" || k === "midpoint") {
-        return point(
-          (entity.coords[0] + entity.coords[2]) / 2,
-          (entity.coords[1] + entity.coords[3]) / 2,
-        );
-      }
-      return point(entity.coords[0], entity.coords[1]);
-    case "circle":
-    case "ellipse":
-      return point(entity.coords[0], entity.coords[1]);
-    case "arc":
-      if (k === "start") {
-        return point(
-          entity.coords[0] + entity.coords[2] * Math.cos(entity.coords[3]),
-          entity.coords[1] + entity.coords[2] * Math.sin(entity.coords[3]),
-        );
-      }
-      if (k === "end") {
-        return point(
-          entity.coords[0] + entity.coords[2] * Math.cos(entity.coords[4]),
-          entity.coords[1] + entity.coords[2] * Math.sin(entity.coords[4]),
-        );
-      }
-      return point(entity.coords[0], entity.coords[1]);
-    case "rectangle":
-      if (k === "center") {
-        return point(
-          entity.coords[0] + entity.coords[2] / 2,
-          entity.coords[1] + entity.coords[3] / 2,
-        );
-      }
-      return point(entity.coords[0], entity.coords[1]);
-    default:
-      return point(entity.coords[0] ?? 0, entity.coords[1] ?? 0);
+  const c = entity.coords;
+  if (entity.type === "line") {
+    if (k === "end" || k === "p2" || k === "1") return point(c[2], c[3]);
+    if (k === "mid" || k === "midpoint") return point((c[0] + c[2]) / 2, (c[1] + c[3]) / 2);
+    return point(c[0], c[1]);
   }
+  if (entity.type === "arc" && (k === "start" || k === "end")) {
+    const a = k === "start" ? c[3] : c[4];
+    return point(c[0] + c[2] * Math.cos(a), c[1] + c[2] * Math.sin(a));
+  }
+  return entity.type === "rectangle" && k === "center"
+    ? point(c[0] + c[2] / 2, c[1] + c[3] / 2)
+    : point(c[0] ?? 0, c[1] ?? 0);
 }
 
 function translateWorkingEntity(entity: Entity2D, dx: number, dy: number): number {
   const delta = Math.hypot(dx, dy);
-  if (delta <= 1e-12) {
-    return 0;
+  if (delta <= 1e-12) return 0;
+  if (entity.type === "point" || entity.type === "line" || entity.type === "polygon" || entity.type === "polyline" || entity.type === "spline") {
+    for (let i = 0; i + 1 < entity.coords.length; i += 2) {
+      entity.coords[i] += dx;
+      entity.coords[i + 1] += dy;
+    }
+  } else if (entity.coords.length >= 2) {
+    entity.coords[0] += dx;
+    entity.coords[1] += dy;
   }
-  switch (entity.type) {
-    case "point":
-    case "line":
-    case "polygon":
-    case "polyline":
-    case "spline":
-      for (let i = 0; i + 1 < entity.coords.length; i += 2) {
-        entity.coords[i] += dx;
-        entity.coords[i + 1] += dy;
-      }
-      return delta;
-    case "circle":
-    case "arc":
-    case "ellipse":
-    case "rectangle":
-      entity.coords[0] += dx;
-      entity.coords[1] += dy;
-      return delta;
-    default:
-      if (entity.coords.length >= 2) {
-        entity.coords[0] += dx;
-        entity.coords[1] += dy;
-      }
-      return delta;
-  }
+  return delta;
 }
 
 function moveAnchorPoint(entity: Entity2D, key: string | undefined, target: Point2D): number {
   const k = (key ?? "").toLowerCase();
   if (entity.type === "line") {
-    if (k === "end" || k === "p2" || k === "1") {
-      const d = Math.hypot(target.x - entity.coords[2], target.y - entity.coords[3]);
-      entity.coords[2] = target.x;
-      entity.coords[3] = target.y;
-      return d;
-    }
-    if (k === "start" || k === "p1" || k === "0" || k === "") {
-      const d = Math.hypot(target.x - entity.coords[0], target.y - entity.coords[1]);
-      entity.coords[0] = target.x;
-      entity.coords[1] = target.y;
+    const idx = k === "end" || k === "p2" || k === "1" ? 2 : (k === "start" || k === "p1" || k === "0" || k === "" ? 0 : -1);
+    if (idx >= 0) {
+      const d = Math.hypot(target.x - entity.coords[idx], target.y - entity.coords[idx + 1]);
+      [entity.coords[idx], entity.coords[idx + 1]] = [target.x, target.y];
       return d;
     }
   }
-  const current = getAnchorPoint(entity, key);
-  return translateWorkingEntity(entity, target.x - current.x, target.y - current.y);
-}
-
-function lineLength(entity: Entity2D): number {
-  return Math.hypot(
-    entity.coords[2] - entity.coords[0],
-    entity.coords[3] - entity.coords[1],
-  );
+  const cur = getAnchorPoint(entity, key);
+  return translateWorkingEntity(entity, target.x - cur.x, target.y - cur.y);
 }
 
 function mirrorCoords(entity: Entity2D, axisA: Point2D, axisB: Point2D): number[] {
+  const mir = (p: Point2D) => mirrorPointAcrossLine(p, axisA, axisB);
+  const c = entity.coords;
   switch (entity.type) {
-    case "point": {
-      const p = mirrorPointAcrossLine(point(entity.coords[0], entity.coords[1]), axisA, axisB);
-      return [p.x, p.y];
-    }
-    case "line":
-    case "polygon":
-    case "polyline":
-    case "spline": {
-      const pts = pointsFromCoords(entity.coords).map((p) =>
-        mirrorPointAcrossLine(p, axisA, axisB),
-      );
-      return coordsFromPoints(pts);
-    }
-    case "circle": {
-      const c = mirrorPointAcrossLine(point(entity.coords[0], entity.coords[1]), axisA, axisB);
-      return [c.x, c.y, entity.coords[2]];
-    }
+    case "point": case "line": case "polygon": case "polyline": case "spline":
+      return coordsFromPoints(pointsFromCoords(c).map(mir));
+    case "circle": { const ctr = mir(point(c[0], c[1])); return [ctr.x, ctr.y, c[2]]; }
     case "arc": {
-      const c = mirrorPointAcrossLine(point(entity.coords[0], entity.coords[1]), axisA, axisB);
-      const r = entity.coords[2];
-      const s = mirrorPointAcrossLine(
-        point(entity.coords[0] + r * Math.cos(entity.coords[3]), entity.coords[1] + r * Math.sin(entity.coords[3])),
-        axisA,
-        axisB,
-      );
-      const e = mirrorPointAcrossLine(
-        point(entity.coords[0] + r * Math.cos(entity.coords[4]), entity.coords[1] + r * Math.sin(entity.coords[4])),
-        axisA,
-        axisB,
-      );
-      return [
-        c.x,
-        c.y,
-        r,
-        normalizeAngle(Math.atan2(e.y - c.y, e.x - c.x)),
-        normalizeAngle(Math.atan2(s.y - c.y, s.x - c.x)),
-      ];
+      const ctr = mir(point(c[0], c[1]));
+      const s = mir(point(c[0] + c[2] * Math.cos(c[3]), c[1] + c[2] * Math.sin(c[3])));
+      const e = mir(point(c[0] + c[2] * Math.cos(c[4]), c[1] + c[2] * Math.sin(c[4])));
+      return [ctr.x, ctr.y, c[2], normalizeAngle(Math.atan2(e.y - ctr.y, e.x - ctr.x)), normalizeAngle(Math.atan2(s.y - ctr.y, s.x - ctr.x))];
     }
     case "ellipse": {
-      const c = mirrorPointAcrossLine(point(entity.coords[0], entity.coords[1]), axisA, axisB);
-      const rot = entity.coords[4] ?? 0;
-      const tip = mirrorPointAcrossLine(
-        point(
-          entity.coords[0] + entity.coords[2] * Math.cos(rot),
-          entity.coords[1] + entity.coords[2] * Math.sin(rot),
-        ),
-        axisA,
-        axisB,
-      );
-      return [
-        c.x,
-        c.y,
-        entity.coords[2],
-        entity.coords[3],
-        normalizeAngle(Math.atan2(tip.y - c.y, tip.x - c.x)),
-      ];
+      const rot = c[4] ?? 0;
+      const ctr = mir(point(c[0], c[1]));
+      const tip = mir(point(c[0] + c[2] * Math.cos(rot), c[1] + c[2] * Math.sin(rot)));
+      return [ctr.x, ctr.y, c[2], c[3], normalizeAngle(Math.atan2(tip.y - ctr.y, tip.x - ctr.x))];
     }
     case "rectangle": {
-      const [x, y, w, h] = entity.coords;
-      const corners = [
-        point(x, y),
-        point(x + w, y),
-        point(x + w, y + h),
-        point(x, y + h),
-      ].map((p) => mirrorPointAcrossLine(p, axisA, axisB));
-      const minX = Math.min(...corners.map((p) => p.x));
-      const minY = Math.min(...corners.map((p) => p.y));
-      const maxX = Math.max(...corners.map((p) => p.x));
-      const maxY = Math.max(...corners.map((p) => p.y));
+      const [x, y, w, h] = c;
+      const pts = [point(x, y), point(x + w, y), point(x + w, y + h), point(x, y + h)].map(mir);
+      const [minX, maxX] = [Math.min(...pts.map((p) => p.x)), Math.max(...pts.map((p) => p.x))];
+      const [minY, maxY] = [Math.min(...pts.map((p) => p.y)), Math.max(...pts.map((p) => p.y))];
       return [minX, minY, maxX - minX, maxY - minY];
     }
-    default:
-      return [...entity.coords];
+    default: return [...c];
   }
 }
 
 export class ConstraintSolver {
-  constructor(
-    private readonly parametricEngine: ParametricEngine,
-    private readonly sceneGraph?: SceneGraph,
-  ) {}
+  constructor(private readonly parametricEngine: ParametricEngine, private readonly sceneGraph?: SceneGraph) {}
 
-  addConstraint(
-    type: string,
-    entities: string[],
-    data?: Record<string, unknown>,
-  ): ConstraintRecord {
-    const prevEntities = new Map<string, Entity>();
-    if (this.sceneGraph) {
-      const referencedIds = new Set<string>(entities);
-      for (const existing of this.parametricEngine.listConstraints()) {
-        for (const id of existing.entities) {
-          referencedIds.add(id);
-        }
-      }
-      for (const id of referencedIds) {
-        const ent = this.sceneGraph.getEntity(id);
-        if (ent && is2dEntity(ent)) {
-          prevEntities.set(id, JSON.parse(JSON.stringify(ent)) as Entity);
-        }
-      }
+  private snapshotReferencedEntities(extraIds?: readonly string[]): Map<string, Entity> {
+    const prev = new Map<string, Entity>();
+    if (!this.sceneGraph) return prev;
+    const ids = new Set<string>(extraIds ?? []);
+    for (const c of this.parametricEngine.listConstraints()) c.entities.forEach((id) => ids.add(id));
+    for (const id of ids) {
+      const ent = this.sceneGraph.getEntityRef(id);
+      if (ent && is2dEntity(ent)) prev.set(id, cloneEntityFast(ent));
     }
-    const record = this.parametricEngine.addConstraint({
-      id: randomUUID(),
-      type,
-      entities: [...entities],
-      data,
-    });
+    return prev;
+  }
+
+  private restoreEntities(prev: Map<string, Entity>, ids?: readonly string[]): void {
+    if (!this.sceneGraph || prev.size === 0) return;
+    const list = ids ? ids.map((id) => prev.get(id)).filter((e): e is Entity => e !== undefined) : Array.from(prev.values());
+    if (list.length > 0) this.sceneGraph.replaceEntities(list);
+  }
+
+  addConstraint(type: string, entities: string[], data?: Record<string, unknown>): ConstraintRecord {
+    const prevEntities = this.snapshotReferencedEntities(entities);
+    const record = this.parametricEngine.addConstraint({ id: randomUUID(), type, entities: [...entities], data });
     if (this.sceneGraph) {
       try {
         const result = this.solveAll();
         if (!result.converged) {
-          this.parametricEngine.deleteConstraint(record.id);
-          if (result.updatedEntityIds.length > 0) {
-            const toRestore: Entity[] = [];
-            for (const id of result.updatedEntityIds) {
-              const prev = prevEntities.get(id);
-              if (prev) toRestore.push(prev);
-            }
-            if (toRestore.length > 0) {
-              this.sceneGraph.replaceEntities(toRestore);
-            }
-          }
           throw new Error(
             `Constraint "${type}" cannot be satisfied on fixed/locked or conflicting geometry (residual=${result.maxResidual.toFixed(6)})`,
           );
         }
       } catch (err) {
         this.parametricEngine.deleteConstraint(record.id);
+        this.restoreEntities(prevEntities);
         throw err;
       }
     }
@@ -270,61 +151,46 @@ export class ConstraintSolver {
   }
 
   applyParameterUpdate(parameterName: string, newValue: number): SolveResult {
-    const constraints = this.parametricEngine.listConstraints();
+    const prevConstraints: ConstraintRecord[] = [];
+    const prevEntities = this.snapshotReferencedEntities();
     let updatedAny = false;
-    for (const c of constraints) {
+    for (const c of this.parametricEngine.listConstraints()) {
       const data = c.data ?? {};
-      const linkedParam =
-        typeof data.parameter === "string"
-          ? data.parameter
-          : typeof data.label === "string"
-            ? data.label
-            : undefined;
-      if (linkedParam === parameterName) {
-        this.parametricEngine.updateConstraint({
-          ...c,
-          data: { ...data, value: newValue },
-        });
+      const linked = typeof data.parameter === "string" ? data.parameter : typeof data.label === "string" ? data.label : undefined;
+      if (linked === parameterName) {
+        prevConstraints.push(c);
+        this.parametricEngine.updateConstraint({ ...c, data: { ...data, value: newValue } });
         updatedAny = true;
       }
     }
-    if (!updatedAny && !this.sceneGraph) {
-      return { converged: true, iterations: 0, maxResidual: 0, updatedEntityIds: [] };
+    if (!updatedAny && !this.sceneGraph) return { ...EMPTY_SOLVE };
+    const result = this.solveAll();
+    if (!result.converged) {
+      for (const prev of prevConstraints) this.parametricEngine.updateConstraint(prev);
+      this.restoreEntities(prevEntities, result.updatedEntityIds);
+      return { ...result, updatedEntityIds: [] };
     }
-    return this.solveAll();
+    return result;
   }
 
   solveAll(maxIterations = 40, tolerance = 1e-6): SolveResult {
-    if (!this.sceneGraph) {
-      return { converged: true, iterations: 0, maxResidual: 0, updatedEntityIds: [] };
-    }
-    const constraints = this.parametricEngine.listConstraints();
-    if (constraints.length === 0) {
-      return { converged: true, iterations: 0, maxResidual: 0, updatedEntityIds: [] };
-    }
+    const constraints = this.sceneGraph ? this.parametricEngine.listConstraints() : [];
+    if (!this.sceneGraph || constraints.length === 0) return { ...EMPTY_SOLVE };
 
     const fixedIds = new Set<string>();
     const layers = this.sceneGraph.getLayers();
     const working = new Map<string, Entity2D>();
     const originalCoords = new Map<string, number[]>();
-
     for (const c of constraints) {
-      if (c.type === "fixed") {
-        for (const id of c.entities) {
-          fixedIds.add(id);
-        }
-      }
+      if (c.type === "fixed") c.entities.forEach((id) => fixedIds.add(id));
       for (const id of c.entities) {
-        if (!working.has(id)) {
-          const ent = this.sceneGraph.getEntity(id);
-          if (ent && is2dEntity(ent)) {
-            const cloned = JSON.parse(JSON.stringify(ent)) as Entity2D;
-            working.set(id, cloned);
-            originalCoords.set(id, [...cloned.coords]);
-            if (layers.get(cloned.layer ?? "0")?.locked) {
-              fixedIds.add(id);
-            }
-          }
+        if (working.has(id)) continue;
+        const ent = this.sceneGraph.getEntityRef(id);
+        if (ent && is2dEntity(ent)) {
+          const cloned = cloneEntityFast(ent) as Entity2D;
+          working.set(id, cloned);
+          originalCoords.set(id, cloned.coords.slice());
+          if (layers.get(cloned.layer ?? DEFAULT_LAYER)?.locked) fixedIds.add(id);
         }
       }
     }
@@ -334,397 +200,155 @@ export class ConstraintSolver {
     for (let iter = 0; iter < maxIterations; iter++) {
       iterations = iter + 1;
       maxResidual = 0;
-      for (const c of constraints) {
-        const delta = this.projectConstraint(c, working, fixedIds);
-        if (delta > maxResidual) {
-          maxResidual = delta;
-        }
-      }
-      if (maxResidual <= tolerance) {
-        break;
-      }
+      for (const c of constraints) maxResidual = Math.max(maxResidual, this.projectConstraint(c, working, fixedIds));
+      if (maxResidual <= tolerance) break;
     }
 
     const changed: Entity[] = [];
-    for (const [id, ent] of working.entries()) {
+    for (const [id, ent] of working) {
       const orig = originalCoords.get(id)!;
-      const modified =
-        orig.length !== ent.coords.length ||
-        orig.some((v, idx) => Math.abs(v - ent.coords[idx]) > 1e-9);
-      if (modified) {
-        changed.push(ent);
-      }
+      if (orig.length !== ent.coords.length || orig.some((v, i) => Math.abs(v - ent.coords[i]) > EPS)) changed.push(ent);
     }
-
-    if (changed.length > 0) {
-      this.sceneGraph.replaceEntities(changed);
-    }
-
-    return {
-      converged: maxResidual <= tolerance,
-      iterations,
-      maxResidual,
-      updatedEntityIds: changed.map((e) => e.id),
-    };
+    if (changed.length > 0) this.sceneGraph.replaceEntities(changed);
+    return { converged: maxResidual <= tolerance, iterations, maxResidual, updatedEntityIds: changed.map((e) => e.id) };
   }
 
-  private projectConstraint(
-    c: ConstraintRecord,
-    working: Map<string, Entity2D>,
-    fixedIds: ReadonlySet<string>,
-  ): number {
+  private projectConstraint(c: ConstraintRecord, working: Map<string, Entity2D>, fixedIds: ReadonlySet<string>): number {
     const data = c.data ?? {};
+    const a = working.get(c.entities[0]);
+    const b = working.get(c.entities[1]);
+
     switch (c.type) {
-      case "fixed":
-        return 0;
-
-      case "horizontal": {
-        const line = working.get(c.entities[0]);
-        if (!line || line.type !== "line") return 0;
-        const len = lineLength(line);
+      case "fixed": return 0;
+      case "horizontal": case "vertical": {
+        if (!a || a.type !== "line") return 0;
+        const len = lineLength(a);
         if (len <= EPS) return 0;
-        if (fixedIds.has(line.id)) {
-          return Math.abs(line.coords[3] - line.coords[1]);
-        }
-        const dir = line.coords[2] >= line.coords[0] ? 1 : -1;
-        const targetX = line.coords[0] + dir * len;
-        const targetY = line.coords[1];
-        const delta = Math.hypot(targetX - line.coords[2], targetY - line.coords[3]);
-        line.coords[2] = targetX;
-        line.coords[3] = targetY;
-        return delta;
+        const isVert = c.type === "vertical";
+        if (fixedIds.has(a.id)) return Math.abs(isVert ? a.coords[2] - a.coords[0] : a.coords[3] - a.coords[1]);
+        const dir = isVert ? (a.coords[3] >= a.coords[1] ? 1 : -1) : (a.coords[2] >= a.coords[0] ? 1 : -1);
+        return setLineEnd(a, isVert ? a.coords[0] : a.coords[0] + dir * len, isVert ? a.coords[1] + dir * len : a.coords[1], fixedIds);
       }
-
-      case "vertical": {
-        const line = working.get(c.entities[0]);
-        if (!line || line.type !== "line") return 0;
-        const len = lineLength(line);
-        if (len <= EPS) return 0;
-        if (fixedIds.has(line.id)) {
-          return Math.abs(line.coords[2] - line.coords[0]);
-        }
-        const dir = line.coords[3] >= line.coords[1] ? 1 : -1;
-        const targetX = line.coords[0];
-        const targetY = line.coords[1] + dir * len;
-        const delta = Math.hypot(targetX - line.coords[2], targetY - line.coords[3]);
-        line.coords[2] = targetX;
-        line.coords[3] = targetY;
-        return delta;
-      }
-
-      case "parallel": {
-        const a = working.get(c.entities[0]);
-        const b = working.get(c.entities[1]);
+      case "parallel": case "perpendicular": {
         if (!a || !b || a.type !== "line" || b.type !== "line") return 0;
-        const ref = fixedIds.has(b.id) && !fixedIds.has(a.id) ? b : a;
-        const mov = ref === a ? b : a;
-        const refLen = lineLength(ref);
+        const [ref, mov] = pickRefMov(a, b, fixedIds);
+        const [ux, uy, refLen] = lineUnit(ref);
         const movLen = lineLength(mov);
         if (refLen <= EPS || movLen <= EPS) return 0;
-        const ux = (ref.coords[2] - ref.coords[0]) / refLen;
-        const uy = (ref.coords[3] - ref.coords[1]) / refLen;
-        const mvx = mov.coords[2] - mov.coords[0];
-        const mvy = mov.coords[3] - mov.coords[1];
-        const sign = mvx * ux + mvy * uy >= 0 ? 1 : -1;
-        const tx = mov.coords[0] + sign * movLen * ux;
-        const ty = mov.coords[1] + sign * movLen * uy;
-        const delta = Math.hypot(tx - mov.coords[2], ty - mov.coords[3]);
-        if (fixedIds.has(mov.id)) return delta;
-        mov.coords[2] = tx;
-        mov.coords[3] = ty;
-        return delta;
+        const [dx, dy] = c.type === "perpendicular" ? [-uy, ux] : [ux, uy];
+        const sign = (mov.coords[2] - mov.coords[0]) * dx + (mov.coords[3] - mov.coords[1]) * dy >= 0 ? 1 : -1;
+        return setLineEnd(mov, mov.coords[0] + sign * movLen * dx, mov.coords[1] + sign * movLen * dy, fixedIds);
       }
-
-      case "perpendicular": {
-        const a = working.get(c.entities[0]);
-        const b = working.get(c.entities[1]);
-        if (!a || !b || a.type !== "line" || b.type !== "line") return 0;
-        const ref = fixedIds.has(b.id) && !fixedIds.has(a.id) ? b : a;
-        const mov = ref === a ? b : a;
-        const refLen = lineLength(ref);
-        const movLen = lineLength(mov);
-        if (refLen <= EPS || movLen <= EPS) return 0;
-        const ux = (ref.coords[2] - ref.coords[0]) / refLen;
-        const uy = (ref.coords[3] - ref.coords[1]) / refLen;
-        const n1x = -uy;
-        const n1y = ux;
-        const mvx = mov.coords[2] - mov.coords[0];
-        const mvy = mov.coords[3] - mov.coords[1];
-        const sign = mvx * n1x + mvy * n1y >= 0 ? 1 : -1;
-        const tx = mov.coords[0] + sign * movLen * n1x;
-        const ty = mov.coords[1] + sign * movLen * n1y;
-        const delta = Math.hypot(tx - mov.coords[2], ty - mov.coords[3]);
-        if (fixedIds.has(mov.id)) return delta;
-        mov.coords[2] = tx;
-        mov.coords[3] = ty;
-        return delta;
-      }
-
       case "concentric": {
-        const a = working.get(c.entities[0]);
-        const b = working.get(c.entities[1]);
         if (!a || !b) return 0;
-        const ref = fixedIds.has(b.id) && !fixedIds.has(a.id) ? b : a;
-        const mov = ref === a ? b : a;
-        const dx = ref.coords[0] - mov.coords[0];
-        const dy = ref.coords[1] - mov.coords[1];
-        if (fixedIds.has(mov.id)) {
-          return Math.hypot(dx, dy);
-        }
-        return translateWorkingEntity(mov, dx, dy);
+        const [ref, mov] = pickRefMov(a, b, fixedIds);
+        const [dx, dy] = [ref.coords[0] - mov.coords[0], ref.coords[1] - mov.coords[1]];
+        return fixedIds.has(mov.id) ? Math.hypot(dx, dy) : translateWorkingEntity(mov, dx, dy);
       }
-
       case "equal": {
-        const a = working.get(c.entities[0]);
-        const b = working.get(c.entities[1]);
         if (!a || !b) return 0;
-        const ref = fixedIds.has(b.id) && !fixedIds.has(a.id) ? b : a;
-        const mov = ref === a ? b : a;
+        const [ref, mov] = pickRefMov(a, b, fixedIds);
         if (ref.type === "line" && mov.type === "line") {
           const targetLen = lineLength(ref);
-          const curLen = lineLength(mov);
-          if (fixedIds.has(mov.id)) {
-            return Math.abs(targetLen - curLen);
-          }
-          const ux = curLen > EPS ? (mov.coords[2] - mov.coords[0]) / curLen : 1;
-          const uy = curLen > EPS ? (mov.coords[3] - mov.coords[1]) / curLen : 0;
-          const tx = mov.coords[0] + ux * targetLen;
-          const ty = mov.coords[1] + uy * targetLen;
-          const delta = Math.hypot(tx - mov.coords[2], ty - mov.coords[3]);
-          mov.coords[2] = tx;
-          mov.coords[3] = ty;
-          return delta;
+          const [ux, uy, curLen] = lineUnit(mov);
+          if (fixedIds.has(mov.id)) return Math.abs(targetLen - curLen);
+          return setLineEnd(mov, mov.coords[0] + ux * targetLen, mov.coords[1] + uy * targetLen, fixedIds);
         }
-        if (
-          (ref.type === "circle" || ref.type === "arc") &&
-          (mov.type === "circle" || mov.type === "arc")
-        ) {
+        if (isCircular(ref) && isCircular(mov)) {
           const delta = Math.abs(ref.coords[2] - mov.coords[2]);
-          if (fixedIds.has(mov.id)) return delta;
-          mov.coords[2] = ref.coords[2];
+          if (!fixedIds.has(mov.id)) mov.coords[2] = ref.coords[2];
           return delta;
         }
         return 0;
       }
-
       case "coincident": {
-        const a = working.get(c.entities[0]);
-        const b = working.get(c.entities[1]);
         if (!a || !b) return 0;
-        const keyA = typeof data.point_a === "string" ? data.point_a : undefined;
-        const keyB = typeof data.point_b === "string" ? data.point_b : undefined;
-        const aFixed = fixedIds.has(a.id);
-        const bFixed = fixedIds.has(b.id);
-        if (aFixed && bFixed) {
-          return distance(getAnchorPoint(a, keyA), getAnchorPoint(b, keyB));
-        }
-        if (bFixed && !aFixed) {
-          return moveAnchorPoint(a, keyA, getAnchorPoint(b, keyB));
-        }
-        return moveAnchorPoint(b, keyB, getAnchorPoint(a, keyA));
+        const [keyA, keyB] = [typeof data.point_a === "string" ? data.point_a : undefined, typeof data.point_b === "string" ? data.point_b : undefined];
+        const [aFix, bFix] = [fixedIds.has(a.id), fixedIds.has(b.id)];
+        if (aFix && bFix) return distance(getAnchorPoint(a, keyA), getAnchorPoint(b, keyB));
+        return bFix && !aFix ? moveAnchorPoint(a, keyA, getAnchorPoint(b, keyB)) : moveAnchorPoint(b, keyB, getAnchorPoint(a, keyA));
       }
-
       case "midpoint": {
-        const pt = working.get(c.entities[0]);
-        const line = working.get(c.entities[1]);
-        if (!pt || !line || pt.type !== "point" || line.type !== "line") return 0;
-        const midX = (line.coords[0] + line.coords[2]) / 2;
-        const midY = (line.coords[1] + line.coords[3]) / 2;
-        if (!fixedIds.has(pt.id)) {
-          const d = Math.hypot(midX - pt.coords[0], midY - pt.coords[1]);
-          pt.coords[0] = midX;
-          pt.coords[1] = midY;
-          return d;
-        }
-        if (!fixedIds.has(line.id)) {
-          return translateWorkingEntity(line, pt.coords[0] - midX, pt.coords[1] - midY);
-        }
-        return Math.hypot(midX - pt.coords[0], midY - pt.coords[1]);
+        if (!a || !b || a.type !== "point" || b.type !== "line") return 0;
+        const [midX, midY] = [(b.coords[0] + b.coords[2]) / 2, (b.coords[1] + b.coords[3]) / 2];
+        if (!fixedIds.has(a.id)) return translateWorkingEntity(a, midX - a.coords[0], midY - a.coords[1]);
+        if (!fixedIds.has(b.id)) return translateWorkingEntity(b, a.coords[0] - midX, a.coords[1] - midY);
+        return Math.hypot(midX - a.coords[0], midY - a.coords[1]);
       }
-
       case "symmetric": {
-        const a = working.get(c.entities[0]);
-        const b = working.get(c.entities[1]);
         const axis = working.get(c.entities[2]);
         if (!a || !b || !axis || axis.type !== "line") return 0;
-        const axisA = point(axis.coords[0], axis.coords[1]);
-        const axisB = point(axis.coords[2], axis.coords[3]);
+        const [axisA, axisB] = [point(axis.coords[0], axis.coords[1]), point(axis.coords[2], axis.coords[3])];
         if (distance(axisA, axisB) <= EPS) return 0;
-        const ref = fixedIds.has(b.id) && !fixedIds.has(a.id) ? b : a;
-        const mov = ref === a ? b : a;
+        const [ref, mov] = pickRefMov(a, b, fixedIds);
         if (ref.type !== mov.type) return 0;
-        const nextCoords = mirrorCoords(ref, axisA, axisB);
+        const next = mirrorCoords(ref, axisA, axisB);
         let maxDiff = 0;
-        for (let i = 0; i < Math.min(mov.coords.length, nextCoords.length); i++) {
-          maxDiff = Math.max(maxDiff, Math.abs(mov.coords[i] - nextCoords[i]));
-        }
-        if (fixedIds.has(mov.id)) return maxDiff;
-        mov.coords = nextCoords;
+        for (let i = 0; i < Math.min(mov.coords.length, next.length); i++) maxDiff = Math.max(maxDiff, Math.abs(mov.coords[i] - next[i]));
+        if (!fixedIds.has(mov.id)) mov.coords = next;
         return maxDiff;
       }
-
       case "tangent": {
-        const a = working.get(c.entities[0]);
-        const b = working.get(c.entities[1]);
         if (!a || !b) return 0;
-        const isCircular = (e: Entity2D) => e.type === "circle" || e.type === "arc";
-        if (
-          (a.type === "line" && isCircular(b)) ||
-          (b.type === "line" && isCircular(a))
-        ) {
-          const line = a.type === "line" ? a : b;
-          const circ = a.type === "line" ? b : a;
-          const lLen = lineLength(line);
+        if ((a.type === "line" && isCircular(b)) || (b.type === "line" && isCircular(a))) {
+          const [line, circ] = a.type === "line" ? [a, b] : [b, a];
+          const [ux, uy, lLen] = lineUnit(line);
           if (lLen <= EPS) return 0;
-          const ux = (line.coords[2] - line.coords[0]) / lLen;
-          const uy = (line.coords[3] - line.coords[1]) / lLen;
-          const nx = -uy;
-          const ny = ux;
-          const cx = circ.coords[0];
-          const cy = circ.coords[1];
-          const r = circ.coords[2];
-          const sd = (cx - line.coords[0]) * nx + (cy - line.coords[1]) * ny;
-          const sign = sd >= 0 ? 1 : -1;
-          const diff = sign * r - sd;
-          if (!fixedIds.has(circ.id)) {
-            return translateWorkingEntity(circ, nx * diff, ny * diff);
-          }
-          if (!fixedIds.has(line.id)) {
-            return translateWorkingEntity(line, -nx * diff, -ny * diff);
-          }
+          const [nx, ny] = [-uy, ux];
+          const sd = (circ.coords[0] - line.coords[0]) * nx + (circ.coords[1] - line.coords[1]) * ny;
+          const diff = (sd >= 0 ? 1 : -1) * circ.coords[2] - sd;
+          if (!fixedIds.has(circ.id)) return translateWorkingEntity(circ, nx * diff, ny * diff);
+          if (!fixedIds.has(line.id)) return translateWorkingEntity(line, -nx * diff, -ny * diff);
           return Math.abs(diff);
         }
         if (isCircular(a) && isCircular(b)) {
-          const ref = fixedIds.has(b.id) && !fixedIds.has(a.id) ? b : a;
-          const mov = ref === a ? b : a;
-          const dx = mov.coords[0] - ref.coords[0];
-          const dy = mov.coords[1] - ref.coords[1];
+          const [ref, mov] = pickRefMov(a, b, fixedIds);
+          const [dx, dy] = [mov.coords[0] - ref.coords[0], mov.coords[1] - ref.coords[1]];
           const d = Math.hypot(dx, dy);
-          const rSum = ref.coords[2] + mov.coords[2];
-          const rDiff = Math.abs(ref.coords[2] - mov.coords[2]);
-          const target =
-            rDiff > EPS && d < (rSum + rDiff) / 2 ? rDiff : rSum;
-          if (fixedIds.has(mov.id)) {
-            return rDiff > EPS
-              ? Math.min(Math.abs(d - rSum), Math.abs(d - rDiff))
-              : Math.abs(d - rSum);
-          }
-          const ux = d > EPS ? dx / d : 1;
-          const uy = d > EPS ? dy / d : 0;
-          const tx = ref.coords[0] + ux * target;
-          const ty = ref.coords[1] + uy * target;
-          return translateWorkingEntity(mov, tx - mov.coords[0], ty - mov.coords[1]);
+          const [rSum, rDiff] = [ref.coords[2] + mov.coords[2], Math.abs(ref.coords[2] - mov.coords[2])];
+          if (fixedIds.has(mov.id)) return rDiff > EPS ? Math.min(Math.abs(d - rSum), Math.abs(d - rDiff)) : Math.abs(d - rSum);
+          const target = rDiff > EPS && d < (rSum + rDiff) / 2 ? rDiff : rSum;
+          const [ux, uy] = d > EPS ? [dx / d, dy / d] : [1, 0];
+          return translateWorkingEntity(mov, ref.coords[0] + ux * target - mov.coords[0], ref.coords[1] + uy * target - mov.coords[1]);
         }
         return 0;
       }
-
-      case "dimension_radial": {
-        const circ = working.get(c.entities[0]);
+      case "dimension_radial": case "dimension_diameter": {
         const value = typeof data.value === "number" ? data.value : NaN;
-        if (
-          !circ ||
-          (circ.type !== "circle" && circ.type !== "arc") ||
-          !Number.isFinite(value) ||
-          value <= 0
-        ) {
-          return 0;
-        }
-        const delta = Math.abs(value - circ.coords[2]);
-        if (fixedIds.has(circ.id)) return delta;
-        circ.coords[2] = value;
+        if (!a || !isCircular(a) || !Number.isFinite(value) || value <= 0) return 0;
+        const radius = c.type === "dimension_diameter" ? value / 2 : value;
+        const delta = Math.abs(radius - a.coords[2]);
+        if (!fixedIds.has(a.id)) a.coords[2] = radius;
         return delta;
       }
-
-      case "dimension_diameter": {
-        const circ = working.get(c.entities[0]);
-        const value = typeof data.value === "number" ? data.value : NaN;
-        if (
-          !circ ||
-          (circ.type !== "circle" && circ.type !== "arc") ||
-          !Number.isFinite(value) ||
-          value <= 0
-        ) {
-          return 0;
-        }
-        const radius = value / 2;
-        const delta = Math.abs(radius - circ.coords[2]);
-        if (fixedIds.has(circ.id)) return delta;
-        circ.coords[2] = radius;
-        return delta;
-      }
-
       case "dimension_linear": {
-        const a = working.get(c.entities[0]);
-        const b = working.get(c.entities[1]);
         const value = typeof data.value === "number" ? data.value : NaN;
         if (!a || !b || !Number.isFinite(value) || value <= 0) return 0;
         if (a.id === b.id && a.type === "line") {
-          const len = lineLength(a);
-          if (fixedIds.has(a.id)) {
-            return Math.abs(value - len);
-          }
-          const ux = len > EPS ? (a.coords[2] - a.coords[0]) / len : 1;
-          const uy = len > EPS ? (a.coords[3] - a.coords[1]) / len : 0;
-          const tx = a.coords[0] + ux * value;
-          const ty = a.coords[1] + uy * value;
-          const delta = Math.hypot(tx - a.coords[2], ty - a.coords[3]);
-          a.coords[2] = tx;
-          a.coords[3] = ty;
-          return delta;
+          const [ux, uy, len] = lineUnit(a);
+          return fixedIds.has(a.id) ? Math.abs(value - len) : setLineEnd(a, a.coords[0] + ux * value, a.coords[1] + uy * value, fixedIds);
         }
-        const pA = getAnchorPoint(a);
-        const pB = getAnchorPoint(b);
+        const [pA, pB] = [getAnchorPoint(a), getAnchorPoint(b)];
         const v = sub(pB, pA);
         const d = Math.hypot(v.x, v.y);
-        const ux = d > EPS ? v.x / d : 1;
-        const uy = d > EPS ? v.y / d : 0;
-        if (!fixedIds.has(b.id)) {
-          return translateWorkingEntity(
-            b,
-            pA.x + ux * value - pB.x,
-            pA.y + uy * value - pB.y,
-          );
-        }
-        if (!fixedIds.has(a.id)) {
-          return translateWorkingEntity(
-            a,
-            pB.x - ux * value - pA.x,
-            pB.y - uy * value - pA.y,
-          );
-        }
+        const [ux, uy] = d > EPS ? [v.x / d, v.y / d] : [1, 0];
+        if (!fixedIds.has(b.id)) return translateWorkingEntity(b, pA.x + ux * value - pB.x, pA.y + uy * value - pB.y);
+        if (!fixedIds.has(a.id)) return translateWorkingEntity(a, pB.x - ux * value - pA.x, pB.y - uy * value - pA.y);
         return Math.abs(value - d);
       }
-
       case "dimension_angular": {
-        const a = working.get(c.entities[0]);
-        const b = working.get(c.entities[1]);
         const value = typeof data.value === "number" ? data.value : NaN;
-        if (!a || !b || a.type !== "line" || b.type !== "line" || !Number.isFinite(value)) {
-          return 0;
-        }
-        const ref = fixedIds.has(b.id) && !fixedIds.has(a.id) ? b : a;
-        const mov = ref === a ? b : a;
-        const refLen = lineLength(ref);
-        const movLen = lineLength(mov);
+        if (!a || !b || a.type !== "line" || b.type !== "line" || !Number.isFinite(value)) return 0;
+        const [ref, mov] = pickRefMov(a, b, fixedIds);
+        const [refLen, movLen] = [lineLength(ref), lineLength(mov)];
         if (refLen <= EPS || movLen <= EPS) return 0;
         const angRef = Math.atan2(ref.coords[3] - ref.coords[1], ref.coords[2] - ref.coords[0]);
         const angMov = Math.atan2(mov.coords[3] - mov.coords[1], mov.coords[2] - mov.coords[0]);
-        const candPlus = angRef + value;
-        const candMinus = angRef - value;
-        const dPlus = Math.abs(Math.atan2(Math.sin(angMov - candPlus), Math.cos(angMov - candPlus)));
-        const dMinus = Math.abs(Math.atan2(Math.sin(angMov - candMinus), Math.cos(angMov - candMinus)));
-        const targetAng = dPlus <= dMinus ? candPlus : candMinus;
-        const tx = mov.coords[0] + movLen * Math.cos(targetAng);
-        const ty = mov.coords[1] + movLen * Math.sin(targetAng);
-        const delta = Math.hypot(tx - mov.coords[2], ty - mov.coords[3]);
-        if (fixedIds.has(mov.id)) return delta;
-        mov.coords[2] = tx;
-        mov.coords[3] = ty;
-        return delta;
+        const angDiff = (x: number) => Math.abs(Math.atan2(Math.sin(angMov - x), Math.cos(angMov - x)));
+        const targetAng = angDiff(angRef + value) <= angDiff(angRef - value) ? angRef + value : angRef - value;
+        return setLineEnd(mov, mov.coords[0] + movLen * Math.cos(targetAng), mov.coords[1] + movLen * Math.sin(targetAng), fixedIds);
       }
-
-      default:
-        return 0;
+      default: return 0;
     }
   }
 }

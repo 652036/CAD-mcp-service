@@ -5,48 +5,28 @@ import { z } from "zod";
 import type { DrawingRecord, Entity, ProjectExtent } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
 import { readDrawingTemplate } from "../resources/templates.js";
+import { assertLayerUnlocked, escapeXml, pointSchema, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { buildPdfFromSvg } from "../utils/pdfWriter.js";
+import { computeBBox } from "./preview/svgPreview.js";
 import { mcpJson } from "./mcpJson.js";
 
-const pointSchema = z.object({ x: z.number(), y: z.number() });
+const idStr = z.string().min(1);
+const optStr = z.string().optional();
 const SAFE_TEMPLATE_FILENAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]*\.json$/;
 const MAX_GRID_LINES_PER_AXIS = 200;
 const MAX_TOTAL_GRID_LINES = 400;
 
-function toolError(err: unknown): ReturnType<typeof mcpJson> {
-  const msg = err instanceof Error ? err.message : String(err);
-  return mcpJson({ success: false, error: msg });
-}
-
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
-}
-
 function assertDrawingExists(session: CadSession, drawingId: string): DrawingRecord {
   const drawing = session.drawingManager.getDrawing(drawingId);
-  if (!drawing) {
-    throw new Error(`Drawing not found: ${drawingId}`);
-  }
+  if (!drawing) throw new Error(`Drawing not found: ${drawingId}`);
   return drawing;
 }
 
-function assertLayerUnlocked(session: CadSession, layer?: string): string {
-  const name = layer && layer !== "" ? layer : "map_layout";
-  const existing = session.sceneGraph.getLayers().get(name);
-  if (existing?.locked) {
-    throw new Error(`Layer "${name}" is locked`);
-  }
-  return name;
-}
+const resolveMapLayer = (layer?: string): string => (layer && layer !== "" ? layer : "map_layout");
 
 function ensureLayer(session: CadSession, layer?: string): string {
-  const name = assertLayerUnlocked(session, layer);
+  const name = assertLayerUnlocked(session.sceneGraph, resolveMapLayer(layer));
   if (!session.sceneGraph.getLayers().has(name)) {
     session.sceneGraph.createLayer(name, { color: "#666666" });
   }
@@ -55,47 +35,22 @@ function ensureLayer(session: CadSession, layer?: string): string {
 
 function normalizeAndValidateTemplateName(rawName: string): string {
   const trimmed = rawName.trim();
-  if (!trimmed) {
-    throw new Error("Template name must be a non-empty string");
-  }
-  if (
-    trimmed.includes("..") ||
-    trimmed.includes("/") ||
-    trimmed.includes("\\") ||
-    trimmed.includes("\0") ||
-    trimmed.includes(":")
-  ) {
-    throw new Error(
-      `Invalid template name "${rawName}": path traversal and directory separators are not allowed`,
-    );
+  if (!trimmed) throw new Error("Template name must be a non-empty string");
+  if (trimmed.includes("..") || /[/\\\0:]/.test(trimmed)) {
+    throw new Error(`Invalid template name "${rawName}": path traversal and directory separators are not allowed`);
   }
   const normalized = trimmed.endsWith(".json") ? trimmed : `${trimmed}.json`;
   if (!SAFE_TEMPLATE_FILENAME.test(normalized)) {
-    throw new Error(
-      `Invalid template name "${rawName}": must be a valid .json template filename`,
-    );
+    throw new Error(`Invalid template name "${rawName}": must be a valid .json template filename`);
   }
   return normalized;
 }
 
-function sanitizeDrawingName(name: string): string {
-  return name
-    .trim()
-    .replace(/[^\p{L}\p{N}_-]+/gu, "_")
-    .replace(/_+/g, "_")
-    .replace(/^_+|_+$/g, "");
-}
-
 function buildUniqueDrawingFilename(
-  drawingName: string,
-  drawingId: string,
-  index: number,
-  ext: string,
-  usedNames: Set<string>,
+  drawingName: string, drawingId: string, index: number, ext: string, usedNames: Set<string>,
 ): string {
-  const base = sanitizeDrawingName(drawingName) || "drawing";
-  const shortId =
-    drawingId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8) || String(index + 1);
+  const base = drawingName.trim().replace(/[^\p{L}\p{N}_-]+/gu, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "") || "drawing";
+  const shortId = drawingId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8) || String(index + 1);
   let candidate = `${base}_${index + 1}_${shortId}.${ext}`;
   let suffix = 1;
   while (usedNames.has(candidate.toLowerCase())) {
@@ -105,629 +60,255 @@ function buildUniqueDrawingFilename(
   return candidate;
 }
 
+const normalizeExtent = (ext: ProjectExtent): ProjectExtent => ({
+  minX: Math.min(ext.minX, ext.maxX), minY: Math.min(ext.minY, ext.maxY),
+  maxX: Math.max(ext.minX, ext.maxX), maxY: Math.max(ext.minY, ext.maxY),
+});
+
 function extractViewExtent(drawing: DrawingRecord): ProjectExtent | undefined {
   for (const view of drawing.views) {
     const ext = view.options?.extent as Partial<ProjectExtent> | undefined;
-    if (
-      ext &&
-      typeof ext.minX === "number" &&
-      typeof ext.minY === "number" &&
-      typeof ext.maxX === "number" &&
-      typeof ext.maxY === "number" &&
-      Number.isFinite(ext.minX) &&
-      Number.isFinite(ext.minY) &&
-      Number.isFinite(ext.maxX) &&
-      Number.isFinite(ext.maxY)
-    ) {
-      return {
-        minX: Math.min(ext.minX, ext.maxX),
-        minY: Math.min(ext.minY, ext.maxY),
-        maxX: Math.max(ext.minX, ext.maxX),
-        maxY: Math.max(ext.minY, ext.maxY),
-      };
+    if (ext && [ext.minX, ext.minY, ext.maxX, ext.maxY].every((v): v is number => typeof v === "number" && Number.isFinite(v))) {
+      return normalizeExtent(ext as ProjectExtent);
     }
   }
   return undefined;
 }
 
-function entity2dBBox(entity: Entity): ProjectExtent | null {
-  if (!is2dEntity(entity) || entity.coords.length < 2) {
-    return null;
-  }
-  const c = entity.coords;
-  switch (entity.type) {
-    case "circle": {
-      const [cx, cy, r = 0] = c;
-      return { minX: cx - r, minY: cy - r, maxX: cx + r, maxY: cy + r };
-    }
-    case "arc": {
-      const [cx, cy, r = 0] = c;
-      return { minX: cx - r, minY: cy - r, maxX: cx + r, maxY: cy + r };
-    }
-    case "ellipse": {
-      const [cx, cy, rx = 0, ry = 0] = c;
-      const r = Math.max(Math.abs(rx), Math.abs(ry));
-      return { minX: cx - r, minY: cy - r, maxX: cx + r, maxY: cy + r };
-    }
-    case "rectangle": {
-      const [x, y, w = 0, h = 0] = c;
-      return {
-        minX: Math.min(x, x + w),
-        minY: Math.min(y, y + h),
-        maxX: Math.max(x, x + w),
-        maxY: Math.max(y, y + h),
-      };
-    }
-    case "point":
-    case "text":
-    case "mtext":
-    case "symbol": {
-      const [x, y] = c;
-      return { minX: x, minY: y, maxX: x, maxY: y };
-    }
-    default: {
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (let i = 0; i + 1 < c.length; i += 2) {
-        if (c[i] < minX) minX = c[i];
-        if (c[i] > maxX) maxX = c[i];
-        if (c[i + 1] < minY) minY = c[i + 1];
-        if (c[i + 1] > maxY) maxY = c[i + 1];
-      }
-      if (!Number.isFinite(minX)) return null;
-      return { minX, minY, maxX, maxY };
-    }
-  }
-}
+const bboxesIntersect = (a: ProjectExtent, b: ProjectExtent): boolean =>
+  a.maxX >= b.minX && a.minX <= b.maxX && a.maxY >= b.minY && a.minY <= b.maxY;
 
-function bboxesIntersect(a: ProjectExtent, b: ProjectExtent): boolean {
-  return (
-    a.maxX >= b.minX &&
-    a.minX <= b.maxX &&
-    a.maxY >= b.minY &&
-    a.minY <= b.maxY
+function selectEntitiesForDrawing(session: CadSession, drawing: DrawingRecord): Entity[] {
+  const layers = session.sceneGraph.getLayers();
+  const thisAnn = new Set(drawing.annotations);
+  const otherAnn = new Set(
+    session.drawingManager.listDrawings()
+      .filter((d) => d.id !== drawing.id)
+      .flatMap((d) => d.annotations)
+      .filter((id) => !thisAnn.has(id)),
   );
-}
-
-function selectEntitiesForDrawing(
-  session: CadSession,
-  drawing: DrawingRecord,
-): Entity[] {
-  const hiddenLayers = new Set<string>();
-  for (const [name, layer] of session.sceneGraph.getLayers()) {
-    if (!layer.visible) {
-      hiddenLayers.add(name);
-    }
-  }
-
-  const thisAnnotations = new Set(drawing.annotations);
-  const otherAnnotations = new Set<string>();
-  for (const other of session.drawingManager.listDrawings()) {
-    if (other.id === drawing.id) continue;
-    for (const annId of other.annotations) {
-      if (!thisAnnotations.has(annId)) {
-        otherAnnotations.add(annId);
-      }
-    }
-  }
-
-  const hasSceneView =
-    drawing.views.length === 0 ||
-    drawing.views.some((v) => v.sourceId === "scene");
-  const explicitSources = hasSceneView
-    ? null
-    : new Set(drawing.views.map((v) => v.sourceId));
+  const hasSceneView = drawing.views.length === 0 || drawing.views.some((v) => v.sourceId === "scene");
+  const explicitSources = hasSceneView ? null : new Set(drawing.views.map((v) => v.sourceId));
   const viewExtent = extractViewExtent(drawing);
 
   return session.sceneGraph.listEntities().filter((entity) => {
-    if (entity.layer && hiddenLayers.has(entity.layer)) {
-      return false;
-    }
-    if (thisAnnotations.has(entity.id)) {
-      return true;
-    }
-    if (otherAnnotations.has(entity.id)) {
-      return false;
-    }
-    if (explicitSources) {
-      return explicitSources.has(entity.id);
-    }
-    if (viewExtent) {
-      const box = entity2dBBox(entity);
-      if (box && !bboxesIntersect(box, viewExtent)) {
-        return false;
-      }
+    if (entity.layer && layers.get(entity.layer)?.visible === false) return false;
+    if (thisAnn.has(entity.id)) return true;
+    if (otherAnn.has(entity.id)) return false;
+    if (explicitSources) return explicitSources.has(entity.id);
+    if (viewExtent && is2dEntity(entity)) {
+      const box = computeBBox([entity]);
+      if (box && !bboxesIntersect(box, viewExtent)) return false;
     }
     return true;
   });
 }
 
-function renderDrawingContentSvg(
-  session: CadSession,
-  drawingId: string,
-): { drawing: DrawingRecord; svg: string } {
+function renderDrawingContentSvg(session: CadSession, drawingId: string): { drawing: DrawingRecord; svg: string } {
   const drawing = assertDrawingExists(session, drawingId);
-  const entities = selectEntitiesForDrawing(session, drawing);
-  const svg = session.renderer.renderSvg(entities);
-  return { drawing, svg };
+  return { drawing, svg: session.renderer.renderSvg(selectEntitiesForDrawing(session, drawing)) };
 }
 
-function renderDrawingSummarySvg(
-  session: CadSession,
-  drawingId: string,
-): string {
+function renderDrawingSummarySvg(session: CadSession, drawingId: string): string {
   const { drawing, svg } = renderDrawingContentSvg(session, drawingId);
   const summary = [
-    `Drawing: ${drawing.name}`,
-    `Template: ${drawing.template ?? "none"}`,
-    `Sheet: ${drawing.sheetSize ?? "unspecified"}`,
-    `Views: ${drawing.views.length}`,
+    `Drawing: ${drawing.name}`, `Template: ${drawing.template ?? "none"}`,
+    `Sheet: ${drawing.sheetSize ?? "unspecified"}`, `Views: ${drawing.views.length}`,
     `Annotations: ${drawing.annotations.length}`,
   ].join(" | ");
-
-  // Position summary text safely inside the rendered SVG's viewBox
-  const vbMatch =
-    /viewBox="([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)"/.exec(
-      svg,
-    );
-  const ox = vbMatch ? Number(vbMatch[1]) : 0;
-  const oy = vbMatch ? Number(vbMatch[2]) : 0;
-  const w = vbMatch ? Number(vbMatch[3]) : 100;
-  const h = vbMatch ? Number(vbMatch[4]) : 100;
-
+  const vb = /viewBox="([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)"/.exec(svg);
+  const [ox, oy, w, h] = vb ? [Number(vb[1]), Number(vb[2]), Number(vb[3]), Number(vb[4])] : [0, 0, 100, 100];
   const fontSize = Math.max(1, Math.min(w, h) * 0.03);
-  const textX = ox + Math.max(1, w * 0.015);
-  const textY = oy + fontSize * 1.3;
-
   return svg.replace(
     "</svg>",
-    `<text x="${textX}" y="${textY}" font-size="${fontSize}" fill="#444">${escapeXml(summary)}</text></svg>`,
+    `<text x="${ox + Math.max(1, w * 0.015)}" y="${oy + fontSize * 1.3}" font-size="${fontSize}" fill="#444">${escapeXml(summary)}</text></svg>`,
   );
 }
 
-function formatGridTick(value: number): string {
-  if (Math.abs(value - Math.round(value)) < 1e-6) {
-    return String(Math.round(value));
-  }
-  return Number(value.toFixed(4)).toString();
-}
+const formatGridTick = (v: number): string =>
+  Math.abs(v - Math.round(v)) < 1e-6 ? String(Math.round(v)) : Number(v.toFixed(4)).toString();
 
 export const MAP_DRAWING_TOOL_NAMES = [
-  "create_map_layout",
-  "apply_thesis_template",
-  "add_north_arrow",
-  "add_scale_bar",
-  "add_legend",
-  "add_coordinate_grid",
-  "batch_generate_svg",
-  "batch_generate_pdf",
+  "create_map_layout", "apply_thesis_template", "add_north_arrow", "add_scale_bar",
+  "add_legend", "add_coordinate_grid", "batch_generate_svg", "batch_generate_pdf",
 ] as const;
 
-export function registerMapDrawingTools(
-  server: McpServer,
-  session: CadSession,
-): void {
-  server.registerTool(
+export function registerMapDrawingTools(server: McpServer, session: CadSession): void {
+  const reg = <T extends Record<string, z.ZodTypeAny>>(
+    name: string, description: string, inputSchema: T,
+    run: (args: { [K in keyof T]: z.infer<T[K]> }) => Promise<Record<string, unknown>> | Record<string, unknown>,
+  ) => {
+    (server.registerTool as Function)(name, { description, inputSchema }, async (args: unknown) => {
+      try { return mcpJson((await run(args as { [K in keyof T]: z.infer<T[K]> })) as Parameters<typeof mcpJson>[0]); }
+      catch (err) { return toolError(err); }
+    });
+  };
+
+  const attachAnnotations = (drawingId: string, ids: string[], data?: Record<string, unknown>) => {
+    ids.forEach((id) => session.drawingManager.addAnnotation(drawingId, id));
+    return { success: true, entity_ids: ids, ...(data ? { data } : {}) };
+  };
+
+  reg(
     "create_map_layout",
-    {
-      description:
-        "Create a map-oriented drawing layout using current project extent and drawing scale metadata.",
-      inputSchema: {
-        name: z.string().min(1),
-        sheet_size: z.string().default("A3"),
-        template: z.string().optional(),
-        margin: z.number().positive().optional(),
-      },
-    },
-    async (args) => {
-      try {
-        const drawing = session.drawingManager.createDrawing(
-          args.name,
-          args.template ?? "resource-map",
-        );
-        session.drawingManager.setSheetSize(drawing.id, args.sheet_size);
-        const georef = session.sceneGraph.getGeoReference();
-        const viewport = session.drawingManager.addView(
-          drawing.id,
-          "scene",
-          "map_layout",
-          georef.drawingScale ?? 1,
-          [args.margin ?? 20, args.margin ?? 20],
-          {
-            extent: georef.extent,
-            crs: georef.crs,
-            margin: args.margin ?? 20,
-          },
-        );
-        const latestDrawing = session.drawingManager.getDrawing(drawing.id)!;
-        return mcpJson({
-          success: true,
-          data: {
-            drawing: latestDrawing,
-            viewport,
-            georef,
-          },
-        });
-      } catch (err) {
-        return toolError(err);
-      }
+    "Create a map-oriented drawing layout using current project extent and drawing scale metadata.",
+    { name: idStr, sheet_size: z.string().default("A3"), template: optStr, margin: z.number().positive().optional() },
+    (args) => {
+      const drawing = session.drawingManager.createDrawing(args.name, args.template ?? "resource-map");
+      session.drawingManager.setSheetSize(drawing.id, args.sheet_size);
+      const georef = session.sceneGraph.getGeoReference();
+      const m = args.margin ?? 20;
+      const viewport = session.drawingManager.addView(
+        drawing.id, "scene", "map_layout", georef.drawingScale ?? 1, [m, m],
+        { extent: georef.extent, crs: georef.crs, margin: m },
+      );
+      return { success: true, data: { drawing: session.drawingManager.getDrawing(drawing.id)!, viewport, georef } };
     },
   );
 
-  server.registerTool(
+  reg(
     "apply_thesis_template",
-    {
-      description:
-        "Apply a stored thesis/map template to an existing drawing and persist layout/export metadata.",
-      inputSchema: {
-        drawing_id: z.string().min(1),
-        template_name: z.string().min(1),
-        title: z.string().optional(),
-        figure_no: z.string().optional(),
-      },
-    },
+    "Apply a stored thesis/map template to an existing drawing and persist layout/export metadata.",
+    { drawing_id: idStr, template_name: idStr, title: optStr, figure_no: optStr },
     async (args) => {
-      try {
-        assertDrawingExists(session, args.drawing_id);
-        const normalizedTemplateName = normalizeAndValidateTemplateName(
-          args.template_name,
-        );
-        const template = await readDrawingTemplate(normalizedTemplateName);
-        session.drawingManager.setTemplate(args.drawing_id, normalizedTemplateName);
-        if (
-          typeof template.paperSize === "string" &&
-          template.paperSize.trim() !== ""
-        ) {
-          session.drawingManager.setSheetSize(
-            args.drawing_id,
-            template.paperSize.trim(),
-          );
-        }
-        session.drawingManager.setLayoutOptions(args.drawing_id, {
-          template,
-          title: args.title,
-          figureNo: args.figure_no,
-        });
-        session.drawingManager.setExportOptions(args.drawing_id, {
-          preferredFormat: "svg",
-          templateName: normalizedTemplateName,
-        });
-        const drawing = session.drawingManager.getDrawing(args.drawing_id)!;
-        return mcpJson({ success: true, data: { drawing, template } });
-      } catch (err) {
-        return toolError(err);
+      assertDrawingExists(session, args.drawing_id);
+      const normalized = normalizeAndValidateTemplateName(args.template_name);
+      const template = await readDrawingTemplate(normalized);
+      session.drawingManager.setTemplate(args.drawing_id, normalized);
+      if (typeof template.paperSize === "string" && template.paperSize.trim() !== "") {
+        session.drawingManager.setSheetSize(args.drawing_id, template.paperSize.trim());
       }
+      session.drawingManager.setLayoutOptions(args.drawing_id, { template, title: args.title, figureNo: args.figure_no });
+      session.drawingManager.setExportOptions(args.drawing_id, { preferredFormat: "svg", templateName: normalized });
+      return { success: true, data: { drawing: session.drawingManager.getDrawing(args.drawing_id)!, template } };
     },
   );
 
-  server.registerTool(
-    "add_north_arrow",
-    {
-      description: "Add a north arrow symbol annotation for a map drawing.",
-      inputSchema: {
-        drawing_id: z.string().min(1),
-        position: pointSchema,
-        size: z.number().positive().optional(),
-        layer: z.string().optional(),
-      },
+  reg(
+    "add_north_arrow", "Add a north arrow symbol annotation for a map drawing.",
+    { drawing_id: idStr, position: pointSchema, size: z.number().positive().optional(), layer: optStr },
+    (args) => {
+      assertDrawingExists(session, args.drawing_id);
+      const layer = ensureLayer(session, args.layer);
+      const size = args.size ?? 10;
+      const symbolId = session.sceneGraph.addEntity({
+        type: "symbol", coords: [args.position.x, args.position.y, size], layer, properties: { kind: "north_arrow", size },
+      });
+      const textId = session.sceneGraph.addEntity({
+        type: "text", coords: [args.position.x, args.position.y + size + 3], layer, properties: { content: "N", kind: "north_arrow_label" },
+      });
+      return attachAnnotations(args.drawing_id, [symbolId, textId]);
     },
-    async (args) => {
-      try {
-        assertDrawingExists(session, args.drawing_id);
-        const layer = ensureLayer(session, args.layer);
-        const size = args.size ?? 10;
-        const symbolId = session.sceneGraph.addEntity({
-          type: "symbol",
-          coords: [args.position.x, args.position.y, size],
-          layer,
-          properties: { kind: "north_arrow", size },
+  );
+
+  reg(
+    "add_scale_bar", "Add a simple scale bar annotation to a map drawing.",
+    {
+      drawing_id: idStr, position: pointSchema, segment_length: z.number().positive(),
+      segments: z.number().int().positive().max(12).optional(), label: optStr, layer: optStr,
+    },
+    (args) => {
+      assertDrawingExists(session, args.drawing_id);
+      const layer = ensureLayer(session, args.layer);
+      const segments = args.segments ?? 4;
+      const ids = Array.from({ length: segments }, (_, i) => {
+        const x0 = args.position.x + i * args.segment_length;
+        return session.sceneGraph.createLine([x0, args.position.y, x0 + args.segment_length, args.position.y], {
+          layer, properties: { kind: "scale_bar_segment", segmentIndex: i },
         });
-        const textId = session.sceneGraph.addEntity({
-          type: "text",
-          coords: [args.position.x, args.position.y + size + 3],
-          layer,
-          properties: { content: "N", kind: "north_arrow_label" },
-        });
-        session.drawingManager.addAnnotation(args.drawing_id, symbolId);
-        session.drawingManager.addAnnotation(args.drawing_id, textId);
-        return mcpJson({ success: true, entity_ids: [symbolId, textId] });
-      } catch (err) {
-        return toolError(err);
-      }
+      });
+      ids.push(session.sceneGraph.addEntity({
+        type: "text", coords: [args.position.x, args.position.y - 4], layer,
+        properties: { kind: "scale_bar_label", content: args.label ?? `${segments * args.segment_length} units` },
+      }));
+      return attachAnnotations(args.drawing_id, ids);
     },
   );
 
-  server.registerTool(
-    "add_scale_bar",
+  reg(
+    "add_legend", "Add a simple map legend annotation listing domain layers or categories.",
+    { drawing_id: idStr, position: pointSchema, title: optStr, items: z.array(z.string()).min(1), layer: optStr },
+    (args) => {
+      assertDrawingExists(session, args.drawing_id);
+      const layer = ensureLayer(session, args.layer);
+      const id = session.sceneGraph.addEntity({
+        type: "mtext", coords: [args.position.x, args.position.y], layer,
+        properties: { kind: "legend", content: [args.title ?? "Legend", ...args.items].join("\n"), items: args.items },
+      });
+      return attachAnnotations(args.drawing_id, [id]);
+    },
+  );
+
+  reg(
+    "add_coordinate_grid", "Add a coordinate grid using the provided extent and spacing.",
     {
-      description: "Add a simple scale bar annotation to a map drawing.",
-      inputSchema: {
-        drawing_id: z.string().min(1),
-        position: pointSchema,
-        segment_length: z.number().positive(),
-        segments: z.number().int().positive().max(12).optional(),
-        label: z.string().optional(),
-        layer: z.string().optional(),
-      },
+      drawing_id: idStr,
+      extent: z.object({ minX: z.number(), minY: z.number(), maxX: z.number(), maxY: z.number() }).optional(),
+      spacing: z.number().positive(), layer: optStr,
     },
-    async (args) => {
-      try {
-        assertDrawingExists(session, args.drawing_id);
-        const layer = ensureLayer(session, args.layer);
-        const segments = args.segments ?? 4;
-        const ids: string[] = [];
-        for (let i = 0; i < segments; i++) {
-          const x0 = args.position.x + i * args.segment_length;
-          const x1 = x0 + args.segment_length;
-          ids.push(
-            session.sceneGraph.createLine([x0, args.position.y, x1, args.position.y], {
-              layer,
-              properties: { kind: "scale_bar_segment", segmentIndex: i },
-            }),
-          );
-        }
-        const labelId = session.sceneGraph.addEntity({
-          type: "text",
-          coords: [args.position.x, args.position.y - 4],
-          layer,
-          properties: {
-            kind: "scale_bar_label",
-            content:
-              args.label ??
-              `${segments * args.segment_length} units`,
-          },
-        });
-        ids.push(labelId);
-        ids.forEach((id) => session.drawingManager.addAnnotation(args.drawing_id, id));
-        return mcpJson({ success: true, entity_ids: ids });
-      } catch (err) {
-        return toolError(err);
+    (args) => {
+      assertDrawingExists(session, args.drawing_id);
+      assertLayerUnlocked(session.sceneGraph, resolveMapLayer(args.layer));
+      const raw = args.extent ?? session.sceneGraph.getGeoReference().extent;
+      if (!raw) return { success: false, error: "An extent is required to generate a coordinate grid" };
+      const extent = normalizeExtent(raw);
+      const xCount = Math.floor((extent.maxX - extent.minX) / args.spacing + 1e-9) + 1;
+      const yCount = Math.floor((extent.maxY - extent.minY) / args.spacing + 1e-9) + 1;
+      if (xCount > MAX_GRID_LINES_PER_AXIS || yCount > MAX_GRID_LINES_PER_AXIS || xCount + yCount > MAX_TOTAL_GRID_LINES) {
+        throw new Error(`Coordinate grid exceeds maximum line limit (${xCount} x-lines + ${yCount} y-lines > ${MAX_TOTAL_GRID_LINES}); increase spacing.`);
       }
+      const layer = ensureLayer(session, args.layer);
+      const lineIds: string[] = [];
+      const labelIds: string[] = [];
+      const offset = Math.max(args.spacing * 0.12, 1);
+      for (const [axis, count, start] of [["x", xCount, extent.minX], ["y", yCount, extent.minY]] as const) {
+        for (let i = 0; i < count; i++) {
+          const val = start + i * args.spacing;
+          const lc: [number, number, number, number] = axis === "x"
+            ? [val, extent.minY, val, extent.maxY]
+            : [extent.minX, val, extent.maxX, val];
+          const tc: [number, number] = axis === "x" ? [val, extent.minY - offset] : [extent.minX - offset, val];
+          lineIds.push(session.sceneGraph.createLine(lc, { layer, properties: { kind: "coordinate_grid", axis, value: val } }));
+          labelIds.push(session.sceneGraph.addEntity({
+            type: "text", coords: tc, layer,
+            properties: { kind: "coordinate_grid_label", axis, value: val, content: formatGridTick(val) },
+          }));
+        }
+      }
+      const ids = [...lineIds, ...labelIds];
+      return attachAnnotations(args.drawing_id, ids, { count: ids.length, line_count: lineIds.length, label_count: labelIds.length, extent });
     },
   );
 
-  server.registerTool(
-    "add_legend",
-    {
-      description: "Add a simple map legend annotation listing domain layers or categories.",
-      inputSchema: {
-        drawing_id: z.string().min(1),
-        position: pointSchema,
-        title: z.string().optional(),
-        items: z.array(z.string()).min(1),
-        layer: z.string().optional(),
-      },
-    },
+  const regBatch = (
+    name: "batch_generate_svg" | "batch_generate_pdf", ext: "svg" | "pdf",
+    renderFile: (drawing: DrawingRecord) => Promise<string | Buffer>,
+  ) => reg(
+    name, `Generate ${ext.toUpperCase()} files for one or more drawings and write them into an output directory.`,
+    { drawing_ids: z.array(z.string()).min(1), output_dir: idStr },
     async (args) => {
-      try {
-        assertDrawingExists(session, args.drawing_id);
-        const layer = ensureLayer(session, args.layer);
-        const id = session.sceneGraph.addEntity({
-          type: "mtext",
-          coords: [args.position.x, args.position.y],
-          layer,
-          properties: {
-            kind: "legend",
-            content: [args.title ?? "Legend", ...args.items].join("\n"),
-            items: args.items,
-          },
-        });
-        session.drawingManager.addAnnotation(args.drawing_id, id);
-        return mcpJson({ success: true, entity_ids: [id] });
-      } catch (err) {
-        return toolError(err);
+      const drawings = args.drawing_ids.map((id) => assertDrawingExists(session, id));
+      await mkdir(args.output_dir, { recursive: true });
+      const files: string[] = [];
+      const usedNames = new Set<string>();
+      for (let i = 0; i < drawings.length; i++) {
+        const filePath = path.join(args.output_dir, buildUniqueDrawingFilename(drawings[i].name, drawings[i].id, i, ext, usedNames));
+        const payload = await renderFile(drawings[i]);
+        await (typeof payload === "string" ? writeFile(filePath, payload, "utf8") : writeFile(filePath, payload));
+        files.push(filePath);
       }
+      return { success: true, data: { files, count: files.length } };
     },
   );
 
-  server.registerTool(
-    "add_coordinate_grid",
-    {
-      description: "Add a coordinate grid using the provided extent and spacing.",
-      inputSchema: {
-        drawing_id: z.string().min(1),
-        extent: z
-          .object({
-            minX: z.number(),
-            minY: z.number(),
-            maxX: z.number(),
-            maxY: z.number(),
-          })
-          .optional(),
-        spacing: z.number().positive(),
-        layer: z.string().optional(),
-      },
-    },
-    async (args) => {
-      try {
-        assertDrawingExists(session, args.drawing_id);
-        assertLayerUnlocked(session, args.layer);
-        const rawExtent = args.extent ?? session.sceneGraph.getGeoReference().extent;
-        if (!rawExtent) {
-          return mcpJson({
-            success: false,
-            error: "An extent is required to generate a coordinate grid",
-          });
-        }
-        const extent: ProjectExtent = {
-          minX: Math.min(rawExtent.minX, rawExtent.maxX),
-          minY: Math.min(rawExtent.minY, rawExtent.maxY),
-          maxX: Math.max(rawExtent.minX, rawExtent.maxX),
-          maxY: Math.max(rawExtent.minY, rawExtent.maxY),
-        };
-        const xCount = Math.floor((extent.maxX - extent.minX) / args.spacing + 1e-9) + 1;
-        const yCount = Math.floor((extent.maxY - extent.minY) / args.spacing + 1e-9) + 1;
-        if (
-          xCount > MAX_GRID_LINES_PER_AXIS ||
-          yCount > MAX_GRID_LINES_PER_AXIS ||
-          xCount + yCount > MAX_TOTAL_GRID_LINES
-        ) {
-          throw new Error(
-            `Coordinate grid exceeds maximum line limit (${xCount} x-lines + ${yCount} y-lines > ${MAX_TOTAL_GRID_LINES}); increase spacing.`,
-          );
-        }
-
-        const layer = ensureLayer(session, args.layer);
-        const lineIds: string[] = [];
-        const labelIds: string[] = [];
-        const labelOffset = Math.max(args.spacing * 0.12, 1);
-
-        for (let i = 0; i < xCount; i++) {
-          const x = extent.minX + i * args.spacing;
-          lineIds.push(
-            session.sceneGraph.createLine([x, extent.minY, x, extent.maxY], {
-              layer,
-              properties: { kind: "coordinate_grid", axis: "x", value: x },
-            }),
-          );
-          labelIds.push(
-            session.sceneGraph.addEntity({
-              type: "text",
-              coords: [x, extent.minY - labelOffset],
-              layer,
-              properties: {
-                kind: "coordinate_grid_label",
-                axis: "x",
-                value: x,
-                content: formatGridTick(x),
-              },
-            }),
-          );
-        }
-        for (let j = 0; j < yCount; j++) {
-          const y = extent.minY + j * args.spacing;
-          lineIds.push(
-            session.sceneGraph.createLine([extent.minX, y, extent.maxX, y], {
-              layer,
-              properties: { kind: "coordinate_grid", axis: "y", value: y },
-            }),
-          );
-          labelIds.push(
-            session.sceneGraph.addEntity({
-              type: "text",
-              coords: [extent.minX - labelOffset, y],
-              layer,
-              properties: {
-                kind: "coordinate_grid_label",
-                axis: "y",
-                value: y,
-                content: formatGridTick(y),
-              },
-            }),
-          );
-        }
-
-        const ids = [...lineIds, ...labelIds];
-        ids.forEach((id) => session.drawingManager.addAnnotation(args.drawing_id, id));
-        return mcpJson({
-          success: true,
-          entity_ids: ids,
-          data: {
-            count: ids.length,
-            line_count: lineIds.length,
-            label_count: labelIds.length,
-            extent,
-          },
-        });
-      } catch (err) {
-        return toolError(err);
-      }
-    },
-  );
-
-  server.registerTool(
-    "batch_generate_svg",
-    {
-      description:
-        "Generate SVG files for one or more drawings and write them into an output directory.",
-      inputSchema: {
-        drawing_ids: z.array(z.string()).min(1),
-        output_dir: z.string().min(1),
-      },
-    },
-    async (args) => {
-      try {
-        // Validate all drawing IDs before writing any output files
-        const drawings = args.drawing_ids.map((id) =>
-          assertDrawingExists(session, id),
-        );
-        await mkdir(args.output_dir, { recursive: true });
-        const files: string[] = [];
-        const usedNames = new Set<string>();
-        for (let i = 0; i < drawings.length; i++) {
-          const drawing = drawings[i];
-          const filename = buildUniqueDrawingFilename(
-            drawing.name,
-            drawing.id,
-            i,
-            "svg",
-            usedNames,
-          );
-          const filePath = path.join(args.output_dir, filename);
-          await writeFile(
-            filePath,
-            renderDrawingSummarySvg(session, drawing.id),
-            "utf8",
-          );
-          files.push(filePath);
-        }
-        return mcpJson({ success: true, data: { files, count: files.length } });
-      } catch (err) {
-        return toolError(err);
-      }
-    },
-  );
-
-  server.registerTool(
-    "batch_generate_pdf",
-    {
-      description:
-        "Generate PDF files for one or more drawings and write them into an output directory.",
-      inputSchema: {
-        drawing_ids: z.array(z.string()).min(1),
-        output_dir: z.string().min(1),
-      },
-    },
-    async (args) => {
-      try {
-        // Validate all drawing IDs before writing any output files
-        const drawings = args.drawing_ids.map((id) =>
-          assertDrawingExists(session, id),
-        );
-        await mkdir(args.output_dir, { recursive: true });
-        const files: string[] = [];
-        const usedNames = new Set<string>();
-        for (let i = 0; i < drawings.length; i++) {
-          const drawing = drawings[i];
-          const filename = buildUniqueDrawingFilename(
-            drawing.name,
-            drawing.id,
-            i,
-            "pdf",
-            usedNames,
-          );
-          const filePath = path.join(args.output_dir, filename);
-          const { svg } = renderDrawingContentSvg(session, drawing.id);
-          const pdfBuffer = await buildPdfFromSvg({
-            title: drawing.name,
-            svg,
-            sheetSize: drawing.sheetSize,
-            summaryLines: [
-              `Template: ${drawing.template ?? "none"}`,
-              `Sheet: ${drawing.sheetSize ?? "unspecified"}`,
-              `Views: ${drawing.views.length}`,
-              `Annotations: ${drawing.annotations.length}`,
-            ],
-          });
-          await writeFile(filePath, pdfBuffer);
-          files.push(filePath);
-        }
-        return mcpJson({ success: true, data: { files, count: files.length } });
-      } catch (err) {
-        return toolError(err);
-      }
-    },
-  );
+  regBatch("batch_generate_svg", "svg", async (drawing) => renderDrawingSummarySvg(session, drawing.id));
+  regBatch("batch_generate_pdf", "pdf", async (drawing) => buildPdfFromSvg({
+    title: drawing.name,
+    svg: renderDrawingContentSvg(session, drawing.id).svg,
+    sheetSize: drawing.sheetSize,
+    summaryLines: [
+      `Template: ${drawing.template ?? "none"}`, `Sheet: ${drawing.sheetSize ?? "unspecified"}`,
+      `Views: ${drawing.views.length}`, `Annotations: ${drawing.annotations.length}`,
+    ],
+  }));
 }
