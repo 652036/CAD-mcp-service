@@ -110,7 +110,8 @@ function parseSvgPathToEntities(d: string, mat: Matrix2D, yToMath: (y: number) =
   let idx = 0, cmd = "", cx = 0, cy = 0, startX = 0, startY = 0, pts: number[] = [];
   const pushPt = (x: number, y: number) => pts.push(...toCad(x, y));
   const next = () => { const v = Number(tokens[idx++]); return Number.isFinite(v) ? v : 0; };
-  const hasNum = () => idx < tokens.length && !/^[a-zA-Z]$/.test(tokens[idx]);
+  const isCommand = (token: string): boolean => /^[a-zA-Z]$/.test(token);
+  const hasNum = () => idx < tokens.length && !isCommand(tokens[idx]);
   const copyProps = () => (props ? { properties: { ...props } } : {});
   const flush = (closed: boolean) => {
     if (pts.length >= 4) entities.push(pts.length === 4 && !closed ? { type: "line", coords: [...pts], ...copyProps() } : ({ type: "polyline", coords: [...pts], closed, ...copyProps() } as unknown as NewEntity2D));
@@ -118,7 +119,9 @@ function parseSvgPathToEntities(d: string, mat: Matrix2D, yToMath: (y: number) =
   };
 
   while (idx < tokens.length) {
-    if (/^[a-zA-Z]$/.test(tokens[idx])) cmd = tokens[idx++];
+    const iterationStart = idx;
+    if (isCommand(tokens[idx])) cmd = tokens[idx++];
+    else if (!cmd) throw new Error(`Invalid SVG path data: unexpected numeric token "${tokens[idx]}".`);
     const rel = cmd === cmd.toLowerCase(), ox = () => (rel ? cx : 0), oy = () => (rel ? cy : 0);
     const up = cmd.toUpperCase();
     if (up === "M" || up === "L") {
@@ -159,8 +162,11 @@ function parseSvgPathToEntities(d: string, mat: Matrix2D, yToMath: (y: number) =
         }
         cx = x; cy = y; pushPt(cx, cy);
       }
-    } else if (up === "Z") { cx = startX; cy = startY; flush(true); }
+    } else if (up === "Z") { cx = startX; cy = startY; flush(true); cmd = ""; }
     else while (hasNum()) idx++;
+    if (idx <= iterationStart) {
+      throw new Error(`Invalid SVG path data: command "${cmd}" did not consume input.`);
+    }
   }
   flush(false);
   return entities;

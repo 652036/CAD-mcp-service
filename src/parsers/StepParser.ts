@@ -22,7 +22,6 @@ const isOcctRetDone = (oc: OcctAny, status: unknown) => {
 
 const PROP_STR_KEYS = ["operation", "occtBrep", "profileType"] as const;
 const PROP_NUM_KEYS = ["profileArea", "profilePerimeter", "angle", "centroidRadius"] as const;
-const METRIC_KEYS = ["volume", "surfaceArea", "centroid", "bbox", "mesh"] as const;
 
 function serializeEntityRecord(entity: CadEntityLike): SerializedSolidRecord {
   const rec: SerializedSolidRecord = { type: entity.type as Entity3D["type"], coords: [...entity.coords] };
@@ -42,20 +41,6 @@ function serializeEntityRecord(entity: CadEntityLike): SerializedSolidRecord {
     if (m.mesh && m.mesh.positions.length <= 24000) rec.mesh = { positions: m.mesh.positions, indices: m.mesh.indices };
   }
   return rec;
-}
-
-function deserializeEntityRecord(rec: SerializedSolidRecord, source: string): NewEntity3D {
-  const props: Record<string, unknown> = { source };
-  for (const k of [...PROP_STR_KEYS, ...PROP_NUM_KEYS, "axis"]) if (rec[k] !== undefined) props[k] = rec[k];
-  const metrics: Record<string, unknown> = {};
-  for (const k of METRIC_KEYS) if (rec[k] !== undefined) metrics[k] = rec[k];
-  if (Object.keys(metrics).length > 0) props.occtMetrics = metrics;
-  return {
-    type: rec.type,
-    coords: rec.coords.map((v) => snap(Number(v))),
-    ...(rec.layer ? { layer: rec.layer } : {}),
-    properties: props,
-  };
 }
 
 const resolveOcctSync = (ge?: GeometryEngine) => (ge?.getLoadedOcctModule() ?? getLoadedOcctModuleSync()) as OcctAny | null;
@@ -224,47 +209,41 @@ function generatePureIsoStepContent(solids: CadEntityLike[]): string {
   ].join("\n");
 }
 
-function decodeEmbeddedRecords(b64: string, source: string): NewEntity3D[] | null {
-  try {
-    const records = JSON.parse(Buffer.from(b64, "base64").toString("utf8")) as SerializedSolidRecord[];
-    return Array.isArray(records) ? records.map((r) => deserializeEntityRecord(r, source)) : null;
-  } catch { return null; }
+function withoutStepComments(text: string): string {
+  return text.replace(/'(?:''|[^'])*'|\/\*[\s\S]*?(?:\*\/|$)/g, (token) =>
+    token.startsWith("/*") ? " " : token,
+  );
 }
 
-const extractStepEmbedded = (text: string) => {
-  const m = text.match(/\/\*\s*CAD_MCP_SOLID_DATA:([A-Za-z0-9+/=]+)\s*\*\//);
-  return m ? decodeEmbeddedRecords(m[1], "step-import") : null;
-};
-
-function parseIsoStepPureJs(text: string): NewEntity3D[] {
+function parseIsoStepPureJs(canonicalText: string): NewEntity3D[] {
   const pts = new Map<string, [number, number, number]>(), plc = new Map<string, [number, number, number]>();
-  for (const m of text.matchAll(/(#\d+)\s*=\s*CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(\s*([^)]+)\s*\)\s*\)/gi)) {
+  for (const m of canonicalText.matchAll(/(#\d+)\s*=\s*CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(\s*([^)]+)\s*\)\s*\)/gi)) {
     const n = m[2].split(",").map((s) => Number(s.trim()));
     if (n.length >= 3 && n.every(Number.isFinite)) pts.set(m[1], [n[0], n[1], n[2]]);
   }
-  for (const m of text.matchAll(/(#\d+)\s*=\s*AXIS2_PLACEMENT_3D\s*\(\s*'[^']*'\s*,\s*(#\d+)/gi)) {
+  for (const m of canonicalText.matchAll(/(#\d+)\s*=\s*AXIS2_PLACEMENT_3D\s*\(\s*'[^']*'\s*,\s*(#\d+)/gi)) {
     const p = pts.get(m[2]); if (p) plc.set(m[1], p);
   }
   const solids: NewEntity3D[] = [];
   const push = (type: Entity3D["type"], coords: number[]) => solids.push({ type, coords, properties: { source: "step-iso-import" } });
   const org = (id: string) => plc.get(id) ?? [0, 0, 0];
-  for (const m of text.matchAll(/BLOCK\s*\(\s*'[^']*'\s*,\s*(#\d+)\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)/gi)) {
+  for (const m of canonicalText.matchAll(/BLOCK\s*\(\s*'[^']*'\s*,\s*(#\d+)\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)/gi)) {
     const [w, h, d] = [Number(m[2]), Number(m[3]), Number(m[4])];
     if (w > 0 && h > 0 && d > 0 && [w, h, d].every(Number.isFinite)) push("box", [...org(m[1]), w, h, d]);
   }
-  for (const m of text.matchAll(/SPHERE\s*\(\s*'[^']*'\s*,\s*([^,]+)\s*,\s*(#\d+)\s*\)/gi)) {
+  for (const m of canonicalText.matchAll(/SPHERE\s*\(\s*'[^']*'\s*,\s*([^,]+)\s*,\s*(#\d+)\s*\)/gi)) {
     const r = Number(m[1]);
     if (Number.isFinite(r) && r > 0) push("sphere", [...(pts.get(m[2]) ?? org(m[2])), r]);
   }
-  for (const m of text.matchAll(/RIGHT_CIRCULAR_CYLINDER\s*\(\s*'[^']*'\s*,\s*(#\d+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)/gi)) {
+  for (const m of canonicalText.matchAll(/RIGHT_CIRCULAR_CYLINDER\s*\(\s*'[^']*'\s*,\s*(#\d+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)/gi)) {
     const h = Number(m[2]), r = Number(m[3]);
     if (Number.isFinite(r) && r > 0 && Number.isFinite(h) && h > 0) push("cylinder", [...org(m[1]), r, h]);
   }
-  for (const m of text.matchAll(/RIGHT_CIRCULAR_CONE\s*\(\s*'[^']*'\s*,\s*(#\d+)\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)/gi)) {
+  for (const m of canonicalText.matchAll(/RIGHT_CIRCULAR_CONE\s*\(\s*'[^']*'\s*,\s*(#\d+)\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)/gi)) {
     const h = Number(m[2]), br = Number(m[3]), tr = Math.max(0, snap(br + h * Math.tan(Number(m[4]))));
     if (Number.isFinite(h) && h > 0 && (br > 0 || tr > 0)) push("cone", [...org(m[1]), br, tr, h]);
   }
-  for (const m of text.matchAll(/TORUS\s*\(\s*'[^']*'\s*,\s*(#\d+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)/gi)) {
+  for (const m of canonicalText.matchAll(/TORUS\s*\(\s*'[^']*'\s*,\s*(#\d+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)/gi)) {
     const R = Number(m[2]), r = Number(m[3]);
     if (Number.isFinite(R) && R > 0 && Number.isFinite(r) && r > 0 && r < R) push("torus", [...org(m[1]), R, r]);
   }
@@ -308,9 +287,12 @@ function finalizeStepExport(entities: CadEntityLike[], oc: OcctAny | null, ge?: 
 }
 
 function finishIsoStepParse(trimmed: string, oc: OcctAny | null, isAsync: boolean): NewEntity3D[] {
-  const occtSolids = oc ? occtReadExchange("step", oc, trimmed) : null;
+  // CAD-MCP comments are export hints only. Imported geometry and metrics must come
+  // from the canonical STEP body, regardless of who produced the file.
+  const canonical = withoutStepComments(trimmed);
+  const occtSolids = oc ? occtReadExchange("step", oc, canonical) : null;
   if (occtSolids?.length) return occtSolids;
-  const isoSolids = parseIsoStepPureJs(trimmed);
+  const isoSolids = parseIsoStepPureJs(canonical);
   if (isoSolids.length) return isoSolids;
   if (!oc) throw occtUnavailableErr("import external ISO-10303-21 STEP file", "parseStepContentAsync", isAsync, "refusing to approximate CARTESIAN_POINT records as a bounding box");
   throw new Error("ISO-10303-21 STEP file contained no importable 3D solid geometry");
@@ -327,12 +309,12 @@ export const exportStepContentAsync = async (entities: CadEntityLike[], ge?: Geo
 export function parseStepLikeContent(content: string, ge?: GeometryEngine): NewEntity3D[] {
   const t = content.trim();
   if (!t) return [];
-  return !t.includes("ISO-10303-21") ? parseNonIsoStep(t) : (extractStepEmbedded(t) ?? finishIsoStepParse(t, resolveOcctSync(ge), false));
+  return !t.includes("ISO-10303-21") ? parseNonIsoStep(t) : finishIsoStepParse(t, resolveOcctSync(ge), false);
 }
 export async function parseStepContentAsync(content: string, ge?: GeometryEngine): Promise<NewEntity3D[]> {
   const t = content.trim();
   if (!t) return [];
-  return !t.includes("ISO-10303-21") ? parseNonIsoStep(t) : (extractStepEmbedded(t) ?? finishIsoStepParse(t, await resolveOcctAsync(ge), true));
+  return !t.includes("ISO-10303-21") ? parseNonIsoStep(t) : finishIsoStepParse(t, await resolveOcctAsync(ge), true);
 }
 
 // ============================================================================
@@ -381,19 +363,6 @@ function injectIgesMetadata(raw: string, solids: CadEntityLike[]): string {
   ].join("\n");
 }
 
-function extractIgesMetadata(content: string): NewEntity3D[] | null {
-  let collecting = false;
-  const chunks: string[] = [];
-  for (const line of content.split(/\r?\n/)) {
-    if (line.length < 73 || line[72] !== "S") continue;
-    const body = line.slice(0, 72).trim();
-    if (body.startsWith("CAD_MCP_META_BEGIN:")) collecting = true;
-    else if (body === "CAD_MCP_META_END") break;
-    else if (collecting && body.startsWith("M:")) chunks.push(body.slice(2));
-  }
-  return chunks.length ? decodeEmbeddedRecords(chunks.join(""), "iges-import") : null;
-}
-
 function finishIgesExport(entities: CadEntityLike[], oc: OcctAny | null, isAsync: boolean, ge?: GeometryEngine): string {
   const solids = entities.filter((e) => is3dEntity(e as Entity));
   if (!solids.length) return buildEmptyIges80Col();
@@ -402,21 +371,19 @@ function finishIgesExport(entities: CadEntityLike[], oc: OcctAny | null, isAsync
 }
 
 function finishIgesImport(content: string, oc: OcctAny | null, isAsync: boolean): NewEntity3D[] {
+  if (!content.trim()) return [];
+  if (!isValidIgesFormat(content)) throw new Error("Invalid IGES content: missing required 80-column Global (G) and Terminate (T) sections");
+  // CAD-MCP Start-section metadata is non-authoritative. Only the canonical IGES
+  // entities parsed by OCCT may supply imported geometry, metrics, or BREP state.
   if (!oc) throw occtUnavailableErr("import external IGES file", "parseIgesContentAsync", isAsync, "refusing to approximate IGES records as a bounding box");
   const solids = occtReadExchange("iges", oc, content);
   if (solids?.length) return solids;
   throw new Error("IGES file contained no importable 3D geometry");
 }
 
-function precheckIges(content: string): NewEntity3D[] | null {
-  if (!content.trim()) return [];
-  if (!isValidIgesFormat(content)) throw new Error("Invalid IGES content: missing required 80-column Global (G) and Terminate (T) sections");
-  return extractIgesMetadata(content);
-}
-
 export const exportIgesContent = (entities: CadEntityLike[], ge?: GeometryEngine) => finishIgesExport(entities, resolveOcctSync(ge), false, ge);
 export const exportIgesContentAsync = async (entities: CadEntityLike[], ge?: GeometryEngine) => finishIgesExport(entities, await resolveOcctAsync(ge), true, ge);
 export const parseIgesContent = (content: string, ge?: GeometryEngine): NewEntity3D[] =>
-  precheckIges(content) ?? finishIgesImport(content, resolveOcctSync(ge), false);
+  finishIgesImport(content, resolveOcctSync(ge), false);
 export const parseIgesContentAsync = async (content: string, ge?: GeometryEngine): Promise<NewEntity3D[]> =>
-  precheckIges(content) ?? finishIgesImport(content, await resolveOcctAsync(ge), true);
+  finishIgesImport(content, await resolveOcctAsync(ge), true);

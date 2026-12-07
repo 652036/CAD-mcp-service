@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { SceneSnapshotV1 } from "../core/types.js";
 import type { CadProjectFileV1, CadSessionSnapshotWithRastersV1 } from "./format.js";
+import { validateTableLayout } from "../utils/tableLimits.js";
 
 const str = z.string();
 const optStr = str.optional();
@@ -24,7 +25,18 @@ const extentSchema = z.object({ minX: num, minY: num, maxX: num, maxY: num }).st
 const entitySchema = z.object({
   id: str, type: entityTypeSchema, layer: optStr,
   properties: rec.optional(), coords: z.array(num).optional(), closed: z.boolean().optional(),
-}).passthrough();
+}).passthrough().superRefine((entity, ctx) => {
+  if (entity.type !== "table") return;
+  try {
+    validateTableLayout(entity.properties);
+  } catch (err) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["properties"],
+      message: err instanceof Error ? err.message : "Invalid table properties",
+    });
+  }
+});
 
 export const sceneSnapshotV1Schema = z.object({
   version: z.literal(1),

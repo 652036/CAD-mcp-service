@@ -359,7 +359,7 @@ test("CRIT-11: fillet_2d and chamfer_2d compute true tangent/chamfer geometry, t
 test("HIGH-05 & HIGH-06: txnStack clears on project switch, rollback truncates undo, RasterStore persists", async () => {
   const session = new CadSession();
   session.sceneGraph.setProjectName("OrigProj");
-  session.rasterStore.attach({
+  const demLayer = session.rasterStore.attach({
     name: "dem.tif",
     path: "/tmp/dem.tif",
     width: 100,
@@ -384,6 +384,7 @@ test("HIGH-05 & HIGH-06: txnStack clears on project switch, rollback truncates u
   session.rollbackTransaction();
   assert.equal(session.sceneGraph.getEntity(ptId), undefined);
   assert.equal(session.rasterStore.list().length, 1);
+  assert.equal(session.rasterStore.getApprovedPath(demLayer.id), demLayer.path);
   assert.equal(session.getUndoRedoDepths().undo, 0);
   assert.throws(() => session.undo(), /Nothing to undo/);
 
@@ -394,6 +395,7 @@ test("HIGH-05 & HIGH-06: txnStack clears on project switch, rollback truncates u
   restored.loadSnapshot(parsed.snapshot);
   assert.equal(restored.rasterStore.list().length, 1);
   assert.equal(restored.rasterStore.list()[0].name, "dem.tif");
+  assert.equal(restored.rasterStore.getApprovedPath(demLayer.id), undefined);
 
   // Backward compatibility: legacy snapshot without rasters field loads cleanly
   const legacyRaw = JSON.parse(jsonText);

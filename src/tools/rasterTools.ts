@@ -1,4 +1,4 @@
-import { readFile, writeFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -15,6 +15,14 @@ type GeoTiffSummary = {
   origin?: [number, number]; resolution?: [number, number];
   crs?: { code?: string; epsg?: number; description?: string };
 };
+
+async function resolveRegularFilePath(filePath: string): Promise<string> {
+  const canonicalPath = await realpath(filePath).catch(() => null);
+  if (!canonicalPath) throw new Error(`File not found: ${filePath}`);
+  const stats = await stat(canonicalPath).catch(() => null);
+  if (!stats?.isFile()) throw new Error(`Raster path is not a regular file: ${filePath}`);
+  return canonicalPath;
+}
 
 function readGdalNoData(image: { getGDALNoData?: () => number | null; fileDirectory?: unknown }): number | null {
   try {
@@ -145,14 +153,16 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
 
   reg(
     "attach_raster_layer",
-    "Attach a GeoTIFF on disk to the session as a raster basemap layer. Returns the assigned layer id and parsed metadata. Use list_raster_layers / render_raster_layer_png afterwards.",
+    "Attach a GeoTIFF on disk to the session as a raster basemap layer. Pass the id of an unresolved restored layer to reattach it explicitly. Returns the assigned layer id and parsed metadata. Use list_raster_layers / render_raster_layer_png afterwards.",
     { path: z.string().min(1), name: z.string().optional(), id: z.string().optional(), visible: z.boolean().optional() },
     async (args) => {
-      const s = await loadGeoTiffSummary(args.path);
+      const canonicalPath = await resolveRegularFilePath(args.path);
+      const s = await loadGeoTiffSummary(canonicalPath);
+      const existing = args.id ? session.rasterStore.get(args.id) : undefined;
       return session.rasterStore.attach({
-        name: args.name ?? path.basename(args.path), path: args.path, width: s.width, height: s.height,
+        name: args.name ?? existing?.name ?? path.basename(args.path), path: canonicalPath, width: s.width, height: s.height,
         samplesPerPixel: s.samplesPerPixel, bitsPerSample: s.bitsPerSample, sampleFormat: s.sampleFormat,
-        bbox: s.bbox, origin: s.origin, resolution: s.resolution, crs: s.crs, id: args.id, visible: args.visible,
+        bbox: s.bbox, origin: s.origin, resolution: s.resolution, crs: s.crs, id: args.id, visible: args.visible ?? existing?.visible,
       });
     },
   );
@@ -181,7 +191,7 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
 
   reg(
     "render_raster_layer_png",
-    "Decode an attached raster layer (or a GeoTIFF on disk) into a PNG preview. Single-band rasters are auto-stretched to grayscale; multi-band rasters use the first three bands. Returns base64 PNG bytes; pass `output_path` to also write to disk.",
+    "Decode an explicitly attached raster layer (or a GeoTIFF path supplied in this call) into a PNG preview. Restored project layers must be reattached first. Single-band rasters are auto-stretched to grayscale; multi-band rasters use the first three bands. Returns base64 PNG bytes; pass `output_path` to also write to disk.",
     {
       id: z.string().optional(), path: z.string().optional(),
       max_width: z.number().int().positive().optional(), max_height: z.number().int().positive().optional(),
@@ -192,7 +202,13 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
       if (!filePath && args.id) {
         const layer = session.rasterStore.get(args.id);
         if (!layer) throw new Error(`Raster layer not found: ${args.id}`);
-        filePath = layer.path;
+        filePath = session.rasterStore.getApprovedPath(args.id);
+        if (!filePath) {
+          throw new Error(
+            `Raster layer path is not approved: ${args.id}. ` +
+            "Reattach it with `attach_raster_layer` and an explicit `path` before rendering.",
+          );
+        }
       }
       if (!filePath) throw new Error("Either `id` or `path` is required");
       const { pngBuffer, width, height, noData, noDataPixelCount } = await decodeGeoTiffToPng(filePath, {

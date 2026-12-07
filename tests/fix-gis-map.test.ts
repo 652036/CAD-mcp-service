@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
@@ -736,6 +736,45 @@ test("HIGH-30 (Raster): render_raster_layer_png excludes GDAL_NODATA from stretc
   }
 });
 
+test("restored raster paths require explicit reattachment before render by id", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-raster-approval-"));
+  try {
+    const tiffPath = path.join(dir, "restored.tif");
+    await writeFile(
+      tiffPath,
+      buildFloat32DemGeoTiff(2, 2, [1, 2, 3, 4], "-9999"),
+    );
+
+    const source = new CadSession();
+    const persistedLayer = source.rasterStore.attach({
+      id: "persisted-raster",
+      name: "restored.tif",
+      path: tiffPath,
+      width: 2,
+      height: 2,
+      samplesPerPixel: 1,
+      bbox: { minX: 0, minY: 0, maxX: 2, maxY: 2 },
+    });
+    const { session, call } = createToolHarness();
+    session.loadSnapshot(source.exportSnapshot());
+
+    const blocked = await call("render_raster_layer_png", { id: persistedLayer.id });
+    assert.equal(blocked.success, false);
+    assert.match(blocked.error ?? "", /not approved.*Reattach/i);
+
+    const attached = await call<{ id: string; path: string }>("attach_raster_layer", {
+      id: persistedLayer.id,
+      path: tiffPath,
+    });
+    assert.equal(attached.success, true);
+    assert.equal(attached.data!.path, await realpath(tiffPath));
+
+    const rendered = await call("render_raster_layer_png", { id: persistedLayer.id });
+    assert.equal(rendered.success, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("HIGH-30, CRIT-12, CRIT-14, CRIT-17, MED-23, MED-24: map drawing layouts, templates, atomic annotations, coordinate grid, Chinese SVG & PDF batch export", async () => {
   const { session, call } = createToolHarness();

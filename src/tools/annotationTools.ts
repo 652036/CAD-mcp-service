@@ -4,6 +4,7 @@ import type { Entity, Entity2D, EntityType } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
 import { ensureLayerForCreate, pointSchema, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
+import { TABLE_LIMITS, validateTableLayout } from "../utils/tableLimits.js";
 import { computeBBox } from "./preview/svgPreview.js";
 import { mcpJson } from "./mcpJson.js";
 
@@ -130,11 +131,15 @@ export function registerAnnotationTools(server: McpServer, session: CadSession):
     ["add_leader", "leader", "Add a leader annotation.", leaderSchema, (a) => ({ coords: flatPoints(a.points as Pt[]) })],
     ["add_multileader", "multileader", "Add a multileader annotation.", leaderSchema, (a) => ({ coords: flatPoints(a.points as Pt[]) })],
     ["create_table", "table", "Create a table annotation.",
-      { rows: posInt, cols: posInt, position: pointSchema, style: optStr },
-      (a) => ({
-        coords: [(a.position as Pt).x, (a.position as Pt).y],
-        properties: { cells: Array.from({ length: Number(a.rows) }, () => Array.from({ length: Number(a.cols) }, () => "")) },
-      })],
+      { rows: posInt.max(TABLE_LIMITS.maxRows), cols: posInt.max(TABLE_LIMITS.maxColumns), position: pointSchema, style: optStr },
+      (a) => {
+        const rows = Number(a.rows), cols = Number(a.cols);
+        validateTableLayout({ rows, cols, cells: [] });
+        return {
+          coords: [(a.position as Pt).x, (a.position as Pt).y],
+          properties: { cells: Array.from({ length: rows }, () => Array.from({ length: cols }, () => "")) },
+        };
+      }],
   ];
 
   for (const [name, type, description, schema, build] of specs) {
@@ -161,9 +166,10 @@ export function registerAnnotationTools(server: McpServer, session: CadSession):
       try {
         const table = session.sceneGraph.getEntity(args.table_id);
         if (!table || table.type !== "table") return mcpJson({ success: false, error: `Table not found: ${args.table_id}` });
-        const cells = Array.isArray(table.properties?.cells) ? (structuredClone(table.properties.cells) as string[][]) : [];
-        const rows = typeof table.properties?.rows === "number" && table.properties.rows > 0 ? Math.floor(table.properties.rows) : cells.length;
-        const cols = typeof table.properties?.cols === "number" && table.properties.cols > 0 ? Math.floor(table.properties.cols) : cells[0]?.length ?? 0;
+        const currentLayout = validateTableLayout(table.properties);
+        const cells = structuredClone(currentLayout.cells) as unknown[][];
+        const rows = typeof table.properties?.rows === "number" && table.properties.rows > 0 ? table.properties.rows : cells.length;
+        const cols = typeof table.properties?.cols === "number" && table.properties.cols > 0 ? table.properties.cols : cells[0]?.length ?? 0;
         if (args.row < 0 || args.row >= rows || args.col < 0 || args.col >= cols) {
           return mcpJson({ success: false, error: `Cell index (${args.row}, ${args.col}) out of bounds for ${rows}x${cols} table` });
         }
@@ -171,7 +177,9 @@ export function registerAnnotationTools(server: McpServer, session: CadSession):
         if (!Array.isArray(cells[args.row])) cells[args.row] = Array.from({ length: cols }, () => "");
         while (cells[args.row].length < cols) cells[args.row].push("");
         cells[args.row][args.col] = args.content;
-        session.sceneGraph.replaceEntity({ ...table, properties: { ...(table.properties ?? {}), rows, cols, cells } });
+        const properties = { ...(table.properties ?? {}), rows, cols, cells };
+        validateTableLayout(properties);
+        session.sceneGraph.replaceEntity({ ...table, properties });
         return mcpJson({ success: true, entity_ids: [args.table_id] });
       } catch (err) {
         return toolError(err);

@@ -25,10 +25,15 @@ export type AttachRasterInput = Omit<RasterLayerMetadata, "id" | "attachedAt" | 
 
 export class RasterStore {
   private readonly layers = new Map<string, RasterLayerMetadata>();
+  // Filesystem authority is session-local and must never be serialized with layer metadata.
+  private readonly approvedPaths = new Map<string, Set<string>>();
 
   attach(input: AttachRasterInput): RasterLayerMetadata {
     const id = input.id ?? `raster_${randomUUID()}`;
-    if (this.layers.has(id)) throw new Error(`Raster layer id already exists: ${id}`);
+    const existing = this.layers.get(id);
+    if (existing && this.isPathApproved(id, existing.path)) {
+      throw new Error(`Raster layer id already exists: ${id}`);
+    }
     const layer: RasterLayerMetadata = {
       ...input,
       id,
@@ -36,13 +41,26 @@ export class RasterStore {
       attachedAt: new Date().toISOString(),
     };
     this.layers.set(id, layer);
+    const paths = this.approvedPaths.get(id) ?? new Set<string>();
+    paths.add(layer.path);
+    this.approvedPaths.set(id, paths);
     return layer;
   }
 
   list = (): RasterLayerMetadata[] => Array.from(this.layers.values());
   get = (id: string): RasterLayerMetadata | undefined => this.layers.get(id);
+
+  getApprovedPath(id: string): string | undefined {
+    const layer = this.layers.get(id);
+    if (!layer || !this.isPathApproved(id, layer.path)) return undefined;
+    return layer.path;
+  }
+
   remove = (id: string): boolean => this.layers.delete(id);
-  clear = (): void => this.layers.clear();
+  clear = (): void => {
+    this.layers.clear();
+    this.approvedPaths.clear();
+  };
 
   setVisible(id: string, visible: boolean): RasterLayerMetadata {
     const layer = this.layers.get(id);
@@ -63,12 +81,22 @@ export class RasterStore {
     return Array.from(this.layers.values(), fastClone);
   }
 
-  restoreSnapshot(layers?: readonly RasterLayerMetadata[]): void {
+  restoreSnapshot(
+    layers?: readonly RasterLayerMetadata[],
+    options: { preserveApprovedPaths?: boolean } = {},
+  ): void {
     this.layers.clear();
+    if (options.preserveApprovedPaths !== true) {
+      this.approvedPaths.clear();
+    }
     if (!layers) return;
     for (const layer of layers) {
       const cloned = fastClone(layer);
       this.layers.set(cloned.id, cloned);
     }
+  }
+
+  private isPathApproved(id: string, filePath: string): boolean {
+    return this.approvedPaths.get(id)?.has(filePath) === true;
   }
 }

@@ -19,6 +19,7 @@ import { renderDrawingCompositeSvg } from "../src/tools/drawingTools.js";
 import { detectDwgTools, parsePdfUnderlayMetadata, parseSvgContent } from "../src/tools/ioTools.js";
 import { computeBBox, entitiesToSvg } from "../src/tools/preview/svgPreview.js";
 import { buildPdfFromSvg, resolveSheetMediaBox } from "../src/utils/pdfWriter.js";
+import { TABLE_LIMITS } from "../src/utils/tableLimits.js";
 
 const REPO_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const PARENT_DIR = path.resolve(REPO_DIR, "..");
@@ -259,6 +260,31 @@ test("HIGH-09: computeBBox handles rotated ellipse accurately", () => {
   assert.ok(Math.abs(bbox.maxY - 20) < 1e-6, `Expected maxY=20, got ${bbox.maxY}`);
 });
 
+test("SEC: extreme finite arc angles use bounded preview normalization", () => {
+  const arc: Entity2D = {
+    id: "extreme-angle-arc",
+    type: "arc",
+    coords: [0, 0, 10, 1e308, -1e308],
+  };
+
+  const bbox = computeBBox([arc]);
+  assert.ok(bbox, "Extreme finite angles must produce bounded arc bounds");
+  assert.ok(
+    Object.values(bbox).every(Number.isFinite),
+    "Extreme finite angles must not produce non-finite bounds",
+  );
+
+  const computedBoundsSvg = entitiesToSvg([arc]);
+  assert.match(computedBoundsSvg, /<path\b/, "Extreme finite angles must remain renderable");
+  assert.doesNotMatch(computedBoundsSvg, /(?:NaN|Infinity)/, "Computed preview must stay finite");
+
+  const fixedBoundsSvg = entitiesToSvg([arc], {
+    viewportBounds: { minX: -20, minY: -20, maxX: 20, maxY: 20 },
+  });
+  assert.match(fixedBoundsSvg, /<path\b/, "Viewport rendering must normalize the same arc");
+  assert.doesNotMatch(fixedBoundsSvg, /(?:NaN|Infinity)/, "Viewport preview must stay finite");
+});
+
 test("HIGH-19: SVG arc uses sweep-flag=0 and bulges outward in PNG", async () => {
   const arc: Entity2D = {
     id: "a1",
@@ -329,6 +355,13 @@ test("CRIT-13 & MED-19: All 19 annotation tools + map elements validate inputs, 
     assert.deepEqual(clEnt.coords, [10, 20, 90, 20]);
 
     // MED-19: set_table_cell rejects out-of-bounds
+    const oversizedTableRes = await ctx.callTool("create_table", {
+      rows: TABLE_LIMITS.maxRows,
+      cols: TABLE_LIMITS.maxColumns,
+      position: { x: 10, y: 80 },
+      layer: "ANNOT",
+    });
+    assert.equal(oversizedTableRes.success, false);
     const tblRes = await ctx.callTool("create_table", { rows: 3, cols: 3, position: { x: 10, y: 80 }, layer: "ANNOT" });
     const tableId = tblRes.entity_ids[0];
     const oobRes = await ctx.callTool("set_table_cell", { table_id: tableId, row: 99, col: 99, content: "BAD" });
@@ -658,6 +691,35 @@ test("HIGH-23: import_svg parses vector primitives and import_pdf_as_underlay va
   assert.deepEqual(underlay.metadata.mediaBox, [0, 0, 1191, 842]);
   assert.equal(underlay.entity.properties?.source, "pdf-underlay");
   assert.equal(underlay.entity.properties?.pdf, undefined, "Must not store truncated raw PDF text");
+});
+
+test("import_svg rejects numeric operands after close-path and preserves valid closed paths", async () => {
+  for (const pathData of ["M 0 0 Z 1", "M0 0z1"]) {
+    assert.throws(
+      () => parseSvgContent(`<svg><path d="${pathData}"/></svg>`),
+      /unexpected numeric token/i,
+    );
+  }
+
+  const valid = parseSvgContent(
+    `<svg><path d="M 0 0 L 10 0 L 10 10 Z M 20 20 L 30 20 L 30 30 Z"/></svg>`,
+  );
+  assert.equal(valid.length, 2);
+  assert.ok(valid.every((entity) => entity.type === "polyline" && entity.closed === true));
+
+  const ctx = await createConnectedClient();
+  try {
+    const malformed = await ctx.callTool("import_svg", {
+      content: `<svg><path d="M 0 0 Z 1"/></svg>`,
+    });
+    assert.equal(malformed.success, false);
+    assert.match(malformed.error, /unexpected numeric token/i);
+
+    const listed = await ctx.callTool("list_entities", {});
+    assert.equal(listed.data.entities.length, 0, "Rejected SVG must not add partial scene entities");
+  } finally {
+    await ctx.close();
+  }
 });
 
 test("HIGH-24, LOW-06, MED-13, MED-21: Prompts tool names/intro, template resources, project extent, and hidden layer consistency", async () => {

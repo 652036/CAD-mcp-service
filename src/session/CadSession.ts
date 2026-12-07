@@ -78,7 +78,7 @@ export class CadSession {
     this.organizationManager.restoreState(snap.organization);
     this.assemblyManager.restoreState(snap.assemblies);
     this.drawingManager.restoreState(snap.drawings);
-    this.rasterStore.restoreSnapshot(snap.rasters);
+    this.rasterStore.restoreSnapshot(snap.rasters, { preserveApprovedPaths: true });
   }
 
   exportSnapshot(): CadSessionSnapshotWithRastersV1 {
@@ -103,7 +103,7 @@ export class CadSession {
     this.organizationManager.restoreState(snapshot.organization);
     this.assemblyManager.restoreState(snapshot.assemblies);
     this.drawingManager.restoreState(snapshot.drawings);
-    this.rasterStore.restoreSnapshot(snapshot.rasters ?? []);
+    this.rasterStore.restoreSnapshot(snapshot.rasters ?? [], { preserveApprovedPaths: false });
   }
 
   beginTransaction(): void {
