@@ -2,8 +2,9 @@ import type { Entity, Entity2D } from "../core/types.js";
 import { DEFAULT_LAYER } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 
-type Tag = readonly [code: number, value: string | number];
-type RecordBody = { kind: string; tags: Tag[]; entityTags?: Tag[]; linetype?: string };
+type GeometryBody = { kind: string; body: string };
+type EncodedRecord = { kind: string; body: string; entityProps: string; linetype?: string; layer: string };
+type ParsedColor = Readonly<{ aci: number; tc?: number }>;
 type SkippedEntity = { id: string; type?: Entity["type"]; reason: string };
 
 export interface DxfLayerSpec { name: string; color?: string; visible?: boolean; }
@@ -13,8 +14,12 @@ export type DxfExport = { dxf: string; entity_count: number; skipped_entities: S
 const TEXT_STYLE = "Standard";
 const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
 const INVALID_LAYER_CHAR = /[<>/\\":;?*|,=`]/;
+const HEX6_RE = /^[0-9a-fA-F]{6}$/;
+const HEX3_RE = /^[0-9a-fA-F]{3}$/;
+const DEFAULT_COLOR: ParsedColor = Object.freeze({ aci: 7 });
+const COLOR_CACHE_LIMIT = 1024;
+const colorCache = new Map<string, ParsedColor>();
 const deg = (rad: number) => rad * (180 / Math.PI);
-const pt = (x: number, y: number, code = 10): Tag[] => [[code, x], [code + 10, y], [code + 20, 0]];
 const posNum = (v: unknown, fb: number) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : fb);
 
 export const ACI_PALETTE: ReadonlyArray<readonly [number, number, number, number]> = [
@@ -23,37 +28,52 @@ export const ACI_PALETTE: ReadonlyArray<readonly [number, number, number, number
   [9, 192, 192, 192], [30, 255, 127, 0], [250, 51, 51, 51],
 ];
 
-function parseColor(color?: string): { aci: number; tc?: number } {
-  const s = typeof color === "string" ? color.trim().replace(/^#/, "") : "";
-  const rgb = /^[0-9a-fA-F]{6}$/.test(s)
-    ? [parseInt(s.slice(0, 2), 16), parseInt(s.slice(2, 4), 16), parseInt(s.slice(4, 6), 16)]
-    : /^[0-9a-fA-F]{3}$/.test(s)
-      ? [parseInt(s[0] + s[0], 16), parseInt(s[1] + s[1], 16), parseInt(s[2] + s[2], 16)]
-      : null;
-  if (!rgb) return { aci: 7 };
+function parseColor(color?: string): ParsedColor {
+  if (typeof color !== "string") return DEFAULT_COLOR;
+  const cached = colorCache.get(color);
+  if (cached !== undefined) return cached;
+  const s = color.trim().replace(/^#/, "");
+  let r: number;
+  let g: number;
+  let b: number;
+  if (HEX6_RE.test(s)) {
+    r = parseInt(s.slice(0, 2), 16);
+    g = parseInt(s.slice(2, 4), 16);
+    b = parseInt(s.slice(4, 6), 16);
+  } else if (HEX3_RE.test(s)) {
+    r = parseInt(s[0] + s[0], 16);
+    g = parseInt(s[1] + s[1], 16);
+    b = parseInt(s[2] + s[2], 16);
+  } else {
+    return DEFAULT_COLOR;
+  }
   let bestAci = 7, bestDist = Infinity;
-  for (const [aci, r, g, b] of ACI_PALETTE) {
-    const dist = (rgb[0] - r) ** 2 + (rgb[1] - g) ** 2 + (rgb[2] - b) ** 2;
+  for (const [aci, pr, pg, pb] of ACI_PALETTE) {
+    const dist = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2;
     if (dist < bestDist) { bestDist = dist; bestAci = aci; }
   }
-  return { aci: bestAci, tc: (rgb[0] << 16) | (rgb[1] << 8) | rgb[2] };
+  const parsed: ParsedColor = Object.freeze({ aci: bestAci, tc: (r << 16) | (g << 8) | b });
+  if (colorCache.size < COLOR_CACHE_LIMIT) colorCache.set(color, parsed);
+  return parsed;
 }
 
-function polyline(coords: readonly number[], closed: boolean): RecordBody {
-  const tags: Tag[] = [[100, "AcDbPolyline"], [90, coords.length / 2], [70, closed ? 1 : 0]];
-  for (let i = 0; i < coords.length; i += 2) tags.push([10, coords[i]], [20, coords[i + 1]]);
-  return { kind: "LWPOLYLINE", tags };
+function polyline(coords: readonly number[], closed: boolean): GeometryBody {
+  const parts: string[] = [`100\r\nAcDbPolyline\r\n90\r\n${coords.length / 2}\r\n70\r\n${closed ? 1 : 0}\r\n`];
+  for (let i = 0; i < coords.length; i += 2) parts.push(`10\r\n${coords[i]}\r\n20\r\n${coords[i + 1]}\r\n`);
+  return { kind: "LWPOLYLINE", body: parts.join("") };
 }
 
-function encodeMtext(x: number, y: number, raw: string, h: number, w: number, rot = 0): RecordBody {
+function encodeMtext(x: number, y: number, raw: string, h: number, w: number, rot = 0): GeometryBody {
   const norm = raw.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").replace(/\n/g, "\\P");
-  const tags: Tag[] = [[100, "AcDbMText"], ...pt(x, y), [40, h], [41, w], [71, 1], [72, 5]];
-  for (let off = 0; off + 250 < norm.length; off += 250) tags.push([3, norm.slice(off, off + 250)]);
-  tags.push([1, norm.slice(Math.floor(Math.max(0, norm.length - 1) / 250) * 250)], [7, TEXT_STYLE], [50, rot]);
-  return { kind: "MTEXT", tags };
+  const parts: string[] = [
+    `100\r\nAcDbMText\r\n10\r\n${x}\r\n20\r\n${y}\r\n30\r\n0\r\n40\r\n${h}\r\n41\r\n${w}\r\n71\r\n1\r\n72\r\n5\r\n`,
+  ];
+  for (let off = 0; off + 250 < norm.length; off += 250) parts.push(`3\r\n${norm.slice(off, off + 250)}\r\n`);
+  parts.push(`1\r\n${norm.slice(Math.floor(Math.max(0, norm.length - 1) / 250) * 250)}\r\n7\r\n${TEXT_STYLE}\r\n50\r\n${rot}\r\n`);
+  return { kind: "MTEXT", body: parts.join("") };
 }
 
-function buildGeometry(entity: Entity2D): RecordBody | string {
+function buildGeometry(entity: Entity2D): GeometryBody | string {
   const coords = entity.coords;
   if (!Array.isArray(coords) || !coords.every(Number.isFinite)) return "invalid coordinates";
   const [x, y, a, b, c] = coords;
@@ -61,21 +81,40 @@ function buildGeometry(entity: Entity2D): RecordBody | string {
   const bad = "invalid geometry for this entity type";
 
   switch (entity.type) {
-    case "point": return coords.length === 2 ? { kind: "POINT", tags: [[100, "AcDbPoint"], ...pt(x, y)] } : bad;
-    case "line": return coords.length === 4 ? { kind: "LINE", tags: [[100, "AcDbLine"], ...pt(x, y), ...pt(a, b, 11)] } : bad;
-    case "circle": return coords.length === 3 && a > 0 ? { kind: "CIRCLE", tags: [[100, "AcDbCircle"], ...pt(x, y), [40, a]] } : bad;
-    case "arc":
-      return coords.length === 5 && a > 0 && Number.isFinite(deg(b)) && Number.isFinite(deg(c))
-        ? { kind: "ARC", tags: [[100, "AcDbCircle"], ...pt(x, y), [40, a], [100, "AcDbArc"], [50, deg(b)], [51, deg(c)]] } : bad;
+    case "point":
+      return coords.length === 2
+        ? { kind: "POINT", body: `100\r\nAcDbPoint\r\n10\r\n${x}\r\n20\r\n${y}\r\n30\r\n0\r\n` }
+        : bad;
+    case "line":
+      return coords.length === 4
+        ? { kind: "LINE", body: `100\r\nAcDbLine\r\n10\r\n${x}\r\n20\r\n${y}\r\n30\r\n0\r\n11\r\n${a}\r\n21\r\n${b}\r\n31\r\n0\r\n` }
+        : bad;
+    case "circle":
+      return coords.length === 3 && a > 0
+        ? { kind: "CIRCLE", body: `100\r\nAcDbCircle\r\n10\r\n${x}\r\n20\r\n${y}\r\n30\r\n0\r\n40\r\n${a}\r\n` }
+        : bad;
+    case "arc": {
+      if (coords.length !== 5 || a <= 0) return bad;
+      const startDeg = deg(b);
+      const endDeg = deg(c);
+      return Number.isFinite(startDeg) && Number.isFinite(endDeg)
+        ? { kind: "ARC", body: `100\r\nAcDbCircle\r\n10\r\n${x}\r\n20\r\n${y}\r\n30\r\n0\r\n40\r\n${a}\r\n100\r\nAcDbArc\r\n50\r\n${startDeg}\r\n51\r\n${endDeg}\r\n` }
+        : bad;
+    }
     case "rectangle": {
       if (coords.length !== 4 || a <= 0 || b <= 0 || !Number.isFinite(x + a) || !Number.isFinite(y + b)) return bad;
       const r = Math.min(posNum(p?.cornerRadius, 0), a / 2, b / 2);
       if (r <= 0) return polyline([x, y, x + a, y, x + a, y + b, x, y + b], true);
       const blg = Math.SQRT2 - 1;
-      const verts = [[x + r, y, 0], [x + a - r, y, blg], [x + a, y + r, 0], [x + a, y + b - r, blg], [x + a - r, y + b, 0], [x + r, y + b, blg], [x, y + b - r, 0], [x, y + r, blg]];
-      const tags: Tag[] = [[100, "AcDbPolyline"], [90, 8], [70, 1]];
-      for (const [vx, vy, bulge] of verts) { tags.push([10, vx], [20, vy]); if (bulge) tags.push([42, bulge]); }
-      return { kind: "LWPOLYLINE", tags };
+      const verts: readonly [number, number, number][] = [
+        [x + r, y, 0], [x + a - r, y, blg], [x + a, y + r, 0], [x + a, y + b - r, blg],
+        [x + a - r, y + b, 0], [x + r, y + b, blg], [x, y + b - r, 0], [x, y + r, blg],
+      ];
+      const parts: string[] = ["100\r\nAcDbPolyline\r\n90\r\n8\r\n70\r\n1\r\n"];
+      for (const [vx, vy, bulge] of verts) {
+        parts.push(bulge ? `10\r\n${vx}\r\n20\r\n${vy}\r\n42\r\n${bulge}\r\n` : `10\r\n${vx}\r\n20\r\n${vy}\r\n`);
+      }
+      return { kind: "LWPOLYLINE", body: parts.join("") };
     }
     case "polygon":
     case "polyline":
@@ -84,17 +123,26 @@ function buildGeometry(entity: Entity2D): RecordBody | string {
       if (coords.length < 4 || a <= 0 || b <= 0) return bad;
       const rot = coords.length >= 5 && Number.isFinite(c) ? c : 0;
       const swap = b > a, major = swap ? b : a, minor = swap ? a : b, ang = swap ? rot + Math.PI / 2 : rot;
-      return { kind: "ELLIPSE", tags: [[100, "AcDbEllipse"], ...pt(x, y), ...pt(major * Math.cos(ang), major * Math.sin(ang), 11), [40, minor / major], [41, 0], [42, Math.PI * 2]] };
+      return {
+        kind: "ELLIPSE",
+        body: `100\r\nAcDbEllipse\r\n10\r\n${x}\r\n20\r\n${y}\r\n30\r\n0\r\n11\r\n${major * Math.cos(ang)}\r\n21\r\n${major * Math.sin(ang)}\r\n31\r\n0\r\n40\r\n${minor / major}\r\n41\r\n0\r\n42\r\n${Math.PI * 2}\r\n`,
+      };
     }
     case "spline": {
       if (coords.length < 4 || coords.length % 2 !== 0) return bad;
       const n = coords.length / 2;
       const d = Math.max(1, Math.min(typeof p?.degree === "number" && Number.isFinite(p.degree) ? Math.floor(p.degree) : 3, n - 1));
       const inner = n - d - 1;
-      const knots: number[] = [...Array<number>(d + 1).fill(0), ...Array.from({ length: Math.max(0, inner) }, (_, i) => (i + 1) / (inner + 1)), ...Array<number>(d + 1).fill(1)];
-      const tags: Tag[] = [[100, "AcDbSpline"], [70, p?.closed ? 9 : 8], [71, d], [72, knots.length], [73, n], [74, 0], ...knots.map((k): Tag => [40, k])];
-      for (let i = 0; i < coords.length; i += 2) tags.push(...pt(coords[i], coords[i + 1]));
-      return { kind: "SPLINE", tags };
+      const innerCount = Math.max(0, inner);
+      const knotCount = (d + 1) * 2 + innerCount;
+      const parts: string[] = [
+        `100\r\nAcDbSpline\r\n70\r\n${p?.closed ? 9 : 8}\r\n71\r\n${d}\r\n72\r\n${knotCount}\r\n73\r\n${n}\r\n74\r\n0\r\n`,
+      ];
+      for (let i = 0; i <= d; i++) parts.push("40\r\n0\r\n");
+      for (let i = 0; i < innerCount; i++) parts.push(`40\r\n${(i + 1) / (inner + 1)}\r\n`);
+      for (let i = 0; i <= d; i++) parts.push("40\r\n1\r\n");
+      for (let i = 0; i < coords.length; i += 2) parts.push(`10\r\n${coords[i]}\r\n20\r\n${coords[i + 1]}\r\n30\r\n0\r\n`);
+      return { kind: "SPLINE", body: parts.join("") };
     }
     case "text": {
       const { content, height, rotation = 0 } = p ?? {};
@@ -104,7 +152,10 @@ function buildGeometry(entity: Entity2D): RecordBody | string {
       if (typeof content !== "string" || !content.length || content.length > 255 || CONTROL_CHAR.test(content)) {
         return "TEXT requires 1–255 characters with no line breaks or control characters";
       }
-      return { kind: "TEXT", tags: [[100, "AcDbText"], ...pt(x, y), [40, height], [1, content], [50, rotation], [7, TEXT_STYLE], [100, "AcDbText"], [73, 0]] };
+      return {
+        kind: "TEXT",
+        body: `100\r\nAcDbText\r\n10\r\n${x}\r\n20\r\n${y}\r\n30\r\n0\r\n40\r\n${height}\r\n1\r\n${content}\r\n50\r\n${rotation}\r\n7\r\n${TEXT_STYLE}\r\n100\r\nAcDbText\r\n73\r\n0\r\n`,
+      };
     }
     case "mtext":
       return coords.length < 2
@@ -137,52 +188,53 @@ function buildGeometry(entity: Entity2D): RecordBody | string {
     }
     case "symbol":
       if (coords.length < 2) return "invalid symbol position";
-      if (p?.subtype === "add_center_line" && coords.length >= 4) return { kind: "LINE", tags: [[100, "AcDbLine"], ...pt(x, y), ...pt(a, b, 11)] };
+      if (p?.subtype === "add_center_line" && coords.length >= 4) {
+        return { kind: "LINE", body: `100\r\nAcDbLine\r\n10\r\n${x}\r\n20\r\n${y}\r\n30\r\n0\r\n11\r\n${a}\r\n21\r\n${b}\r\n31\r\n0\r\n` };
+      }
       return encodeMtext(x, y, String(p?.roughness ?? p?.tolerance ?? p?.symbol ?? p?.kind ?? p?.subtype ?? "SYM"), 2.5, 40);
     default:
       return "unsupported entity type";
   }
 }
 
-function encodeEntity(entity: Entity2D): RecordBody | string {
-  const body = buildGeometry(entity);
-  if (typeof body === "string") return body;
-  const entityTags: Tag[] = [];
+function encodeEntity(entity: Entity2D): EncodedRecord | string {
+  const geom = buildGeometry(entity);
+  if (typeof geom === "string") return geom;
+  let entityProps = "";
   let linetype: string | undefined;
   const p = entity.properties;
   if (typeof p?.color === "string") {
     const { aci, tc } = parseColor(p.color);
-    entityTags.push([62, aci]);
-    if (tc !== undefined) entityTags.push([420, tc]);
+    entityProps += tc !== undefined ? `62\r\n${aci}\r\n420\r\n${tc}\r\n` : `62\r\n${aci}\r\n`;
   }
   const rawLt = typeof p?.linetype === "string" ? p.linetype.trim() : "";
-  if (rawLt && !CONTROL_CHAR.test(rawLt) && !INVALID_LAYER_CHAR.test(rawLt)) { linetype = rawLt; entityTags.push([6, rawLt]); }
-  if (typeof p?.lineweight === "number" && Number.isFinite(p.lineweight) && p.lineweight > 0) entityTags.push([370, Math.round(p.lineweight * 100)]);
-  return { ...body, entityTags: entityTags.length ? entityTags : undefined, linetype };
+  if (rawLt && !CONTROL_CHAR.test(rawLt) && !INVALID_LAYER_CHAR.test(rawLt)) { linetype = rawLt; entityProps += `6\r\n${rawLt}\r\n`; }
+  if (typeof p?.lineweight === "number" && Number.isFinite(p.lineweight) && p.lineweight > 0) entityProps += `370\r\n${Math.round(p.lineweight * 100)}\r\n`;
+  return { kind: geom.kind, body: geom.body, entityProps, linetype, layer: "" };
 }
 
 function writeDocument(
-  entities: readonly (RecordBody & { layer: string })[], layers: readonly DxfLayerSpec[], extraLinetypes: readonly string[],
+  entities: readonly EncodedRecord[], layers: readonly DxfLayerSpec[], extraLinetypes: readonly string[],
 ): string {
   const out: string[] = [];
   let nextHandle = 1;
   const handle = () => (nextHandle++).toString(16).toUpperCase();
-  const add = (...entries: Tag[]) => { for (const [c, v] of entries) out.push(`${c}\r\n${v}\r\n`); };
-  const table = (name: string, subclass: string, records: Tag[][]): string[] => {
+  const pushTag = (code: number, value: string | number) => { out.push(`${code}\r\n${value}\r\n`); };
+  const table = (name: string, subclass: string, records: readonly string[]): string[] => {
     const owner = handle();
-    add([0, "TABLE"], [2, name], [5, owner], [330, "0"], [100, "AcDbSymbolTable"], [70, records.length]);
-    if (name === "DIMSTYLE") add([100, "AcDbDimStyleTable"], [71, 0]);
+    out.push(`0\r\nTABLE\r\n2\r\n${name}\r\n5\r\n${owner}\r\n330\r\n0\r\n100\r\nAcDbSymbolTable\r\n70\r\n${records.length}\r\n`);
+    if (name === "DIMSTYLE") out.push("100\r\nAcDbDimStyleTable\r\n71\r\n0\r\n");
     const handles = records.map((rec) => {
       const id = handle();
-      add([0, name], [5, id], [330, owner], [100, "AcDbSymbolTableRecord"], [100, subclass], ...rec);
+      out.push(`0\r\n${name}\r\n5\r\n${id}\r\n330\r\n${owner}\r\n100\r\nAcDbSymbolTableRecord\r\n100\r\n${subclass}\r\n`, rec);
       return id;
     });
-    add([0, "ENDTAB"]);
+    pushTag(0, "ENDTAB");
     return handles;
   };
-  const entityHeader = (type: string, owner: string, layer: string, extra?: Tag[]) => {
-    add([0, type], [5, handle()], [330, owner], [100, "AcDbEntity"], [8, layer]);
-    if (extra?.length) add(...extra);
+  const entityHeader = (type: string, owner: string, layer: string, extra?: string) => {
+    out.push(`0\r\n${type}\r\n5\r\n${handle()}\r\n330\r\n${owner}\r\n100\r\nAcDbEntity\r\n8\r\n${layer}\r\n`);
+    if (extra) out.push(extra);
   };
 
   const rootDict = handle(), plotStyles = handle(), normalPlotStyle = handle();
@@ -190,35 +242,44 @@ function writeDocument(
   const ltypeNames = ["ByBlock", "ByLayer", "Continuous"];
   const ltypeSeen = new Set(["BYBLOCK", "BYLAYER", "CONTINUOUS"]);
   for (const lt of extraLinetypes) if (!ltypeSeen.has(lt.toUpperCase())) { ltypeSeen.add(lt.toUpperCase()); ltypeNames.push(lt); }
-  const tblDefs: Array<[string, string, Tag[][]]> = [
+  const tblDefs: Array<[string, string, string[]]> = [
     ["VPORT", "AcDbViewportTableRecord", []],
-    ["LTYPE", "AcDbLinetypeTableRecord", ltypeNames.map((n) => [[2, n], [70, 0], [3, n === "Continuous" ? "Solid line" : n], [72, 65], [73, 0], [40, 0]])],
+    ["LTYPE", "AcDbLinetypeTableRecord", ltypeNames.map((n) => `2\r\n${n}\r\n70\r\n0\r\n3\r\n${n === "Continuous" ? "Solid line" : n}\r\n72\r\n65\r\n73\r\n0\r\n40\r\n0\r\n`)],
     ["LAYER", "AcDbLayerTableRecord", layers.map((l) => {
       const { aci, tc } = parseColor(l.color);
-      return [[2, l.name], [70, 0], [62, l.visible === false ? -aci : aci], ...(tc !== undefined ? ([[420, tc]] as Tag[]) : []), [6, "Continuous"], [370, -3], [390, normalPlotStyle]];
+      const tcPart = tc !== undefined ? `420\r\n${tc}\r\n` : "";
+      return `2\r\n${l.name}\r\n70\r\n0\r\n62\r\n${l.visible === false ? -aci : aci}\r\n${tcPart}6\r\nContinuous\r\n370\r\n-3\r\n390\r\n${normalPlotStyle}\r\n`;
     })],
-    ["STYLE", "AcDbTextStyleTableRecord", [[[2, TEXT_STYLE], [70, 0], [40, 0], [41, 1], [50, 0], [71, 0], [42, 2.5], [3, "arial.ttf"], [4, ""]]]],
+    ["STYLE", "AcDbTextStyleTableRecord", [`2\r\n${TEXT_STYLE}\r\n70\r\n0\r\n40\r\n0\r\n41\r\n1\r\n50\r\n0\r\n71\r\n0\r\n42\r\n2.5\r\n3\r\narial.ttf\r\n4\r\n\r\n`]],
     ["VIEW", "AcDbViewTableRecord", []], ["UCS", "AcDbUCSTableRecord", []],
-    ["APPID", "AcDbRegAppTableRecord", [[[2, "ACAD"], [70, 0]]]], ["DIMSTYLE", "AcDbDimStyleTableRecord", []],
+    ["APPID", "AcDbRegAppTableRecord", ["2\r\nACAD\r\n70\r\n0\r\n"]], ["DIMSTYLE", "AcDbDimStyleTableRecord", []],
   ];
 
-  add([0, "SECTION"], [2, "TABLES"]);
+  pushTag(0, "SECTION");
+  pushTag(2, "TABLES");
   for (const [n, sc, recs] of tblDefs) table(n, sc, recs);
-  const spaceOwners = table("BLOCK_RECORD", "AcDbBlockTableRecord", blockNames.map((n) => [[2, n], [70, 0], [280, 1], [281, 0]]));
-  add([0, "ENDSEC"], [0, "SECTION"], [2, "BLOCKS"]);
+  const spaceOwners = table("BLOCK_RECORD", "AcDbBlockTableRecord", blockNames.map((n) => `2\r\n${n}\r\n70\r\n0\r\n280\r\n1\r\n281\r\n0\r\n`));
+  pushTag(0, "ENDSEC");
+  pushTag(0, "SECTION");
+  pushTag(2, "BLOCKS");
   blockNames.forEach((name, i) => {
     entityHeader("BLOCK", spaceOwners[i], DEFAULT_LAYER);
-    add([100, "AcDbBlockBegin"], [2, name], [70, 0], ...pt(0, 0), [3, name], [1, ""]);
+    out.push(`100\r\nAcDbBlockBegin\r\n2\r\n${name}\r\n70\r\n0\r\n10\r\n0\r\n20\r\n0\r\n30\r\n0\r\n3\r\n${name}\r\n1\r\n\r\n`);
     entityHeader("ENDBLK", spaceOwners[i], DEFAULT_LAYER);
-    add([100, "AcDbBlockEnd"]);
+    pushTag(100, "AcDbBlockEnd");
   });
-  add([0, "ENDSEC"], [0, "SECTION"], [2, "ENTITIES"]);
-  for (const { kind, layer, tags: body, entityTags } of entities) { entityHeader(kind, spaceOwners[0], layer, entityTags); add(...body); }
-  add(
-    [0, "ENDSEC"], [0, "SECTION"], [2, "OBJECTS"],
-    [0, "DICTIONARY"], [5, rootDict], [330, "0"], [100, "AcDbDictionary"], [281, 1], [3, "ACAD_PLOTSTYLENAME"], [350, plotStyles],
-    [0, "ACDBDICTIONARYWDFLT"], [5, plotStyles], [330, rootDict], [100, "AcDbDictionary"], [281, 1], [3, "Normal"], [350, normalPlotStyle], [100, "AcDbDictionaryWithDefault"], [340, normalPlotStyle],
-    [0, "ACDBPLACEHOLDER"], [5, normalPlotStyle], [330, plotStyles], [0, "ENDSEC"], [0, "EOF"],
+  pushTag(0, "ENDSEC");
+  pushTag(0, "SECTION");
+  pushTag(2, "ENTITIES");
+  for (const { kind, layer, body, entityProps } of entities) {
+    entityHeader(kind, spaceOwners[0], layer, entityProps);
+    out.push(body);
+  }
+  out.push(
+    `0\r\nENDSEC\r\n0\r\nSECTION\r\n2\r\nOBJECTS\r\n`,
+    `0\r\nDICTIONARY\r\n5\r\n${rootDict}\r\n330\r\n0\r\n100\r\nAcDbDictionary\r\n281\r\n1\r\n3\r\nACAD_PLOTSTYLENAME\r\n350\r\n${plotStyles}\r\n`,
+    `0\r\nACDBDICTIONARYWDFLT\r\n5\r\n${plotStyles}\r\n330\r\n${rootDict}\r\n100\r\nAcDbDictionary\r\n281\r\n1\r\n3\r\nNormal\r\n350\r\n${normalPlotStyle}\r\n100\r\nAcDbDictionaryWithDefault\r\n340\r\n${normalPlotStyle}\r\n`,
+    `0\r\nACDBPLACEHOLDER\r\n5\r\n${normalPlotStyle}\r\n330\r\n${plotStyles}\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n`,
   );
   return `0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC1024\r\n9\r\n$HANDSEED\r\n5\r\n${handle()}\r\n9\r\n$INSUNITS\r\n70\r\n4\r\n9\r\n$MEASUREMENT\r\n70\r\n1\r\n0\r\nENDSEC\r\n${out.join("")}`;
 }
@@ -233,7 +294,7 @@ export function exportDxfSelection(entities: readonly Entity[], entityIds?: read
     layerMeta.set(key, spec);
     if (spec.visible === false) hiddenUpper.add(key);
   }
-  const records: Array<RecordBody & { layer: string }> = [];
+  const records: EncodedRecord[] = [];
   const layers = new Map<string, DxfLayerSpec>([[DEFAULT_LAYER, layerMeta.get(DEFAULT_LAYER) ?? { name: DEFAULT_LAYER, visible: true }]]);
   const extraLinetypes: string[] = [];
   const skipped_entities: SkippedEntity[] = [];
@@ -256,7 +317,8 @@ export function exportDxfSelection(entities: readonly Entity[], entityIds?: read
     const canonical = layers.get(key)?.name ?? meta?.name ?? layer;
     if (!layers.has(key)) layers.set(key, { name: canonical, color: meta?.color, visible: meta?.visible ?? true });
     if (body.linetype) extraLinetypes.push(body.linetype);
-    records.push({ ...body, layer: canonical });
+    body.layer = canonical;
+    records.push(body);
   }
   for (const id of pending ?? []) skipped_entities.push({ id, reason: "entity not found" });
   return { dxf: writeDocument(records, [...layers.values()], extraLinetypes), entity_count: records.length, skipped_entities };
