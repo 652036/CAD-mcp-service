@@ -1153,3 +1153,52 @@ test("P2-7: buildEsriWktForCrs and export_shapefile preserve accurate datums and
   assert.ok(buildEsriWktForCrs(undefined).includes("GCS_WGS_1984"));
 });
 
+test("batch_generate_svg preserves literal $ replacement patterns without SVG amplification", async () => {
+  const { call } = createToolHarness();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-svg-dollar-"));
+  try {
+    const repeatedBacktick = "$`".repeat(5);
+    const layout1 = await call<{ drawing: { id: string } }>("create_map_layout", {
+      name: repeatedBacktick,
+      template: "tpl-$&-$$",
+      sheet_size: "A3-$'-$$",
+    });
+    assert.equal(layout1.success, true);
+
+    const layout2 = await call<{ drawing: { id: string } }>("create_map_layout", {
+      name: "Map $` $& $' $$",
+      template: "$`$&$'$$",
+      sheet_size: "A4-$`-$$",
+    });
+    assert.equal(layout2.success, true);
+
+    const svgOut = await call<{ files: string[]; count: number }>("batch_generate_svg", {
+      drawing_ids: [layout1.data!.drawing.id, layout2.data!.drawing.id],
+      output_dir: dir,
+    });
+    assert.equal(svgOut.success, true);
+    assert.equal(svgOut.data!.count, 2);
+
+    const svg1 = await readFile(svgOut.data!.files[0], "utf8");
+    assert.equal((svg1.match(/<svg\b/g) || []).length, 1, "SVG must not duplicate <svg> tags");
+    assert.equal((svg1.match(/<\/svg>/g) || []).length, 1, "SVG must have exactly one closing </svg> tag");
+    const text1 = /<text\b[^>]*>(Drawing:[\s\S]*?)<\/text>/.exec(svg1);
+    assert.ok(text1, "SVG must contain a summary <text> element");
+    assert.ok(text1[1].includes(`Drawing: ${repeatedBacktick}`), "Summary text must preserve repeated $`");
+    assert.ok(text1[1].includes("Template: tpl-$&amp;-$$"), "Summary text must preserve $& and $$");
+    assert.ok(text1[1].includes("Sheet: A3-$&apos;-$$"), "Summary text must preserve $' and $$");
+
+    const svg2 = await readFile(svgOut.data!.files[1], "utf8");
+    assert.equal((svg2.match(/<svg\b/g) || []).length, 1, "SVG must not duplicate <svg> tags");
+    assert.equal((svg2.match(/<\/svg>/g) || []).length, 1, "SVG must have exactly one closing </svg> tag");
+    const text2 = /<text\b[^>]*>(Drawing:[\s\S]*?)<\/text>/.exec(svg2);
+    assert.ok(text2, "SVG must contain a summary <text> element");
+    assert.ok(text2[1].includes("Drawing: Map $` $&amp; $&apos; $$"), "Summary text must preserve all $ patterns in name");
+    assert.ok(text2[1].includes("Template: $`$&amp;$&apos;$$"), "Summary text must preserve all $ patterns in template");
+    assert.ok(text2[1].includes("Sheet: A4-$`-$$"), "Summary text must preserve $ patterns in sheet_size");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+

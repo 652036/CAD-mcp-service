@@ -119,10 +119,9 @@ function renderDrawingSummarySvg(session: CadSession, drawingId: string): string
   const vb = /viewBox="([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)"/.exec(svg);
   const [ox, oy, w, h] = vb ? [Number(vb[1]), Number(vb[2]), Number(vb[3]), Number(vb[4])] : [0, 0, 100, 100];
   const fontSize = Math.max(1, Math.min(w, h) * 0.03);
-  return svg.replace(
-    "</svg>",
-    `<text x="${ox + Math.max(1, w * 0.015)}" y="${oy + fontSize * 1.3}" font-size="${fontSize}" fill="#444">${escapeXml(summary)}</text></svg>`,
-  );
+  const summaryText = `<text x="${ox + Math.max(1, w * 0.015)}" y="${oy + fontSize * 1.3}" font-size="${fontSize}" fill="#444">${escapeXml(summary)}</text>`;
+  const closeIdx = svg.lastIndexOf("</svg>");
+  return closeIdx === -1 ? svg : svg.slice(0, closeIdx) + summaryText + svg.slice(closeIdx);
 }
 
 const formatGridTick = (v: number): string =>
