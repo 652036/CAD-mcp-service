@@ -104,8 +104,18 @@ test("export_dxf counts actual selected records and identifies unsupported/missi
     ]);
     assert.ok(warnings.length);
     assert.equal(data.byte_length, Buffer.byteLength(data.dxf, "utf8"));
-    assert.equal(data.dxf, Buffer.from(data.dxf_base64, "base64").toString("utf8"));
+    assert.equal(data.dxf_base64, undefined, "default inline export_dxf should omit dxf_base64");
     assert.deepEqual(parse(data.dxf).entities.map(({ type }) => type), ["TEXT", "MTEXT"]);
+
+    const base64Only = (await call("export_dxf", { entity_ids: [text, mtext], encoding: "base64" })).data;
+    assert.equal(base64Only.dxf, undefined, "encoding: 'base64' should omit raw dxf text");
+    assert.equal(Buffer.from(base64Only.dxf_base64, "base64").toString("utf8"), data.dxf);
+    assert.equal(base64Only.byte_length, data.byte_length);
+
+    const bothEnc = (await call("export_dxf", { entity_ids: [text, mtext], encoding: "both" })).data;
+    assert.equal(bothEnc.dxf, data.dxf);
+    assert.equal(Buffer.from(bothEnc.dxf_base64, "base64").toString("utf8"), data.dxf);
+    assert.equal(bothEnc.byte_length, data.byte_length);
   } finally {
     await client.close();
     await server.close();

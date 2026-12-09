@@ -10,6 +10,7 @@ import { assertLayerUnlocked, ensureLayerForCreate, lengthUnitSchema, toolError 
 import { transformBetweenLocalAndWorld } from "../utils/crs.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { normalizeLengthUnit, toMillimetres, type LengthUnit } from "./units.js";
+import { buildTextExportPayload, diskExportOptionsSchema } from "./exportPayload.js";
 import { mcpJson } from "./mcpJson.js";
 
 async function loadInput(args: { content?: string; path?: string; encoding?: "utf8" | "base64" }): Promise<string> {
@@ -139,17 +140,22 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
 
   reg(
     "export_geojson",
-    "Export 2D entities to a GeoJSON FeatureCollection while preserving layer and properties metadata.",
-    { entity_ids: z.array(z.string()).optional(), path: z.string().optional() },
+    "Export 2D entities to a GeoJSON FeatureCollection while preserving layer and properties metadata. When `path` is set, writes UTF-8 to disk and returns metadata only unless `include_content` is true. Inline responses default to `encoding: \"utf8\"` (omitting `base64`); pass `encoding: \"base64\"` or `\"both\"` to opt in.",
+    { entity_ids: z.array(z.string()).optional(), path: z.string().optional(), ...diskExportOptionsSchema },
     async (args) => {
       const report = exportEntitiesToGeoJsonWithReport(select2dEntities(session, args.entity_ids));
       const content = JSON.stringify(report.featureCollection, null, 2);
-      const base64 = Buffer.from(content, "utf8").toString("base64");
       if (args.path) await writeFile(args.path, content, "utf8");
       return {
         entity_ids: report.exportedIds,
         data: {
-          content, base64, ...(args.path ? { path: args.path } : {}),
+          ...buildTextExportPayload(content, {
+            textField: "content",
+            base64Field: "base64",
+            path: args.path,
+            encoding: args.encoding,
+            includeContent: args.include_content,
+          }),
           exported_count: report.exportedIds.length, skipped_ids: report.skippedIds, skipped_count: report.skippedIds.length,
         },
       };

@@ -7,6 +7,7 @@ import type { CadSession } from "../session/index.js";
 import { DEFAULT_LAYER, escapeXml, FONT_FAMILY, getLayerColorMap, pointSchema, toolError } from "../utils/common.js";
 import { buildPdfFromSvg } from "../utils/pdfWriter.js";
 import { computeBBox, entitiesToSvg, type BBox } from "./preview/svgPreview.js";
+import { buildTextExportPayload, inlineExportOptionsSchema } from "./exportPayload.js";
 import { mcpJson } from "./mcpJson.js";
 
 const VALID_AUX_DIRS = new Set(["top", "bottom", "front", "back", "right", "left", "isometric", "iso", "elevation", "side"]);
@@ -366,14 +367,25 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
       };
     });
 
-  reg("generate_svg", "Generate SVG for visible selected entities or the full visible scene, with optional viewport clipping.",
-    { entity_ids: z.array(z.string()).optional(), viewport: optStr },
+  reg("generate_svg", "Generate SVG for visible selected entities or the full visible scene, with optional viewport clipping. Defaults to `encoding: \"utf8\"` (omitting `svg_base64`); pass `encoding: \"base64\"` or `\"both\"` to opt in.",
+    { entity_ids: z.array(z.string()).optional(), viewport: optStr, ...inlineExportOptionsSchema },
     (args) => {
       const vpSpec = resolveViewportSpec(session, args.viewport);
       const entities = getVisibleEntities(session, args.entity_ids).filter(
         (e) => !(args.viewport && e.type === "viewport" && (e.id === args.viewport || e.properties?.name === args.viewport)),
       );
       const svg = session.renderer.renderSvg(entities, getSessionRenderOptions(session, { viewportBounds: vpSpec.bounds, view: vpSpec.viewType }));
-      return { success: true, data: { svg, svg_base64: Buffer.from(svg, "utf8").toString("base64"), viewport: args.viewport, viewport_bounds: vpSpec.bounds } };
+      return {
+        success: true,
+        data: {
+          ...buildTextExportPayload(svg, {
+            textField: "svg",
+            base64Field: "svg_base64",
+            encoding: args.encoding,
+          }),
+          viewport: args.viewport,
+          viewport_bounds: vpSpec.bounds,
+        },
+      };
     });
 }

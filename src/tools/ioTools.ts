@@ -13,6 +13,7 @@ import { exportDxfSelection } from "../parsers/dxfWriter.js";
 import type { CadSession } from "../session/index.js";
 import { DEFAULT_LAYER, ensureLayerForCreate, getLayerColorMap, toolError, unescapeXml } from "../utils/common.js";
 import { is3dEntity } from "../utils/entityKinds.js";
+import { buildTextExportPayload, diskExportOptionsSchema } from "./exportPayload.js";
 import { mcpJson } from "./mcpJson.js";
 
 type Matrix2D = [number, number, number, number, number, number];
@@ -369,6 +370,7 @@ const getDwgInstallHint = () => process.platform === "win32"
 export function registerIoTools(server: McpServer, session: CadSession): void {
   const inputSchema = { content: z.string().optional(), path: z.string().optional(), encoding: z.enum(["utf8", "base64"]).optional() };
   const exportSchema = { entity_ids: z.array(z.string()).optional(), path: z.string().optional() };
+  const textExportSchema = { ...exportSchema, ...diskExportOptionsSchema };
 
   const imports: Array<[string, string, (args: InputArgs) => Promise<unknown[]>]> = [
     ["import_step", "Import STEP content.", async (a) => StepParser.parseStepContentAsync(await loadInput(a), session.geometryEngine)],
@@ -414,11 +416,24 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
     })],
   ];
   for (const [name, encoder] of exports) {
-    server.registerTool(name, { description: `Export entities to ${name.replace("export_", "").toUpperCase()} format.`, inputSchema: exportSchema }, async (args) => {
+    const fmt = name.replace("export_", "").toUpperCase();
+    server.registerTool(name, {
+      description: `Export entities to ${fmt} format. When \`path\` is set, writes UTF-8 to disk and returns metadata only unless \`include_content\` is true. Inline responses default to \`encoding: "utf8"\` (omitting \`base64\`); pass \`encoding: "base64"\` or \`"both"\` to opt in.`,
+      inputSchema: textExportSchema,
+    }, async (args) => {
       try {
-        const text = await encoder(collectEntities(session, args.entity_ids)), buf = Buffer.from(text, "utf8");
-        if (args.path) await writeFile(args.path, buf);
-        return mcpJson({ success: true, data: { content: text, base64: buf.toString("base64"), byte_length: buf.byteLength, ...(args.path ? { path: args.path } : {}) } });
+        const text = await encoder(collectEntities(session, args.entity_ids));
+        if (args.path) await writeFile(args.path, text, "utf8");
+        return mcpJson({
+          success: true,
+          data: buildTextExportPayload(text, {
+            textField: "content",
+            base64Field: "base64",
+            path: args.path,
+            encoding: args.encoding,
+            includeContent: args.include_content,
+          }),
+        });
       } catch (err) { return toolError(err); }
     });
   }
