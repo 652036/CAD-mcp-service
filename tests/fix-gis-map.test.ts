@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -942,6 +943,178 @@ test("HIGH-30, CRIT-12, CRIT-14, CRIT-17, MED-23, MED-24: map drawing layouts, t
         "startxref offset must point exactly to xref keyword",
       );
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("batch_generate_svg and batch_generate_pdf preserve order, deduplicate filenames, and produce valid outputs", async () => {
+  const { session, call } = createToolHarness();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-batch-order-"));
+
+  try {
+    session.sceneGraph.createLine([0, 0, 100, 100]);
+    const layoutA = await call<{ drawing: { id: string } }>("create_map_layout", {
+      name: "Duplicate Sheet",
+      sheet_size: "A3",
+    });
+    const layoutB = await call<{ drawing: { id: string } }>("create_map_layout", {
+      name: "Duplicate Sheet",
+      sheet_size: "A4",
+    });
+    const dA = layoutA.data!.drawing.id;
+    const dB = layoutB.data!.drawing.id;
+
+    await call("add_legend", {
+      drawing_id: dA,
+      position: { x: 10, y: 10 },
+      title: "LegendAlpha",
+      items: ["AlphaItem"],
+    });
+    await call("add_legend", {
+      drawing_id: dB,
+      position: { x: 20, y: 20 },
+      title: "LegendBeta",
+      items: ["BetaItem"],
+    });
+
+    const requestedIds = [dA, dB, dA];
+    const svgOut = await call<{ files: string[]; count: number }>("batch_generate_svg", {
+      drawing_ids: requestedIds,
+      output_dir: dir,
+    });
+    assert.equal(svgOut.success, true);
+    assert.equal(svgOut.data!.count, 3);
+    assert.equal(svgOut.data!.files.length, 3);
+    assert.equal(new Set(svgOut.data!.files).size, 3);
+
+    // Verify deterministic order matching requestedIds ([dA, dB, dA])
+    const svgBasenames = svgOut.data!.files.map((f) => path.basename(f));
+    assert.ok(svgBasenames[0].startsWith(`Duplicate_Sheet_1_${dA.slice(0, 8)}`));
+    assert.ok(svgBasenames[1].startsWith(`Duplicate_Sheet_2_${dB.slice(0, 8)}`));
+    assert.ok(svgBasenames[2].startsWith(`Duplicate_Sheet_3_${dA.slice(0, 8)}`));
+
+    const [svg0, svg1, svg2] = await Promise.all(svgOut.data!.files.map((f) => readFile(f, "utf8")));
+    assert.ok(svg0.includes("LegendAlpha") && !svg0.includes("LegendBeta"));
+    assert.ok(svg1.includes("LegendBeta") && !svg1.includes("LegendAlpha"));
+    assert.ok(svg2.includes("LegendAlpha") && !svg2.includes("LegendBeta"));
+
+    const pdfOut = await call<{ files: string[]; count: number }>("batch_generate_pdf", {
+      drawing_ids: requestedIds,
+      output_dir: dir,
+    });
+    assert.equal(pdfOut.success, true);
+    assert.equal(pdfOut.data!.count, 3);
+    assert.equal(pdfOut.data!.files.length, 3);
+    assert.equal(new Set(pdfOut.data!.files).size, 3);
+
+    const pdfBasenames = pdfOut.data!.files.map((f) => path.basename(f));
+    assert.ok(pdfBasenames[0].startsWith(`Duplicate_Sheet_1_${dA.slice(0, 8)}`));
+    assert.ok(pdfBasenames[1].startsWith(`Duplicate_Sheet_2_${dB.slice(0, 8)}`));
+    assert.ok(pdfBasenames[2].startsWith(`Duplicate_Sheet_3_${dA.slice(0, 8)}`));
+
+    for (const pdfFile of pdfOut.data!.files) {
+      const pdfBuf = await readFile(pdfFile);
+      const pdfLatin1 = pdfBuf.toString("latin1");
+      assert.ok(pdfLatin1.startsWith("%PDF-1.4"), "PDF must start with %PDF-1.4");
+      assert.ok(pdfLatin1.includes("/Im1 Do"), "PDF must embed rendered graphic XObject");
+      const startxrefMatch = /startxref\s+(\d+)\s+%%EOF/.exec(pdfLatin1);
+      assert.ok(startxrefMatch, "PDF must contain startxref");
+      const declaredXrefOffset = Number(startxrefMatch[1]);
+      assert.equal(
+        pdfBuf.subarray(declaredXrefOffset, declaredXrefOffset + 4).toString("ascii"),
+        "xref",
+        "startxref offset must point exactly to xref keyword",
+      );
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("batch_generate_pdf runs with bounded concurrency and stops claiming jobs on failure", async () => {
+  const { session, call } = createToolHarness();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-batch-conc-"));
+  const missingDir = path.join(dir, "should-not-be-created");
+  const failDir = path.join(dir, "fail-out");
+  const pdfDir = path.join(dir, "pdf-out");
+
+  try {
+    session.sceneGraph.createLine([0, 0, 50, 50]);
+    const drawingIds: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const layout = await call<{ drawing: { id: string } }>("create_map_layout", {
+        name: `Sheet ${i + 1}`,
+        sheet_size: "A4",
+      });
+      drawingIds.push(layout.data!.drawing.id);
+    }
+
+    const origRenderSvg = session.renderer.renderSvg.bind(session.renderer);
+
+    // 1. Missing drawing ID fails upfront before mkdir or any render starts
+    let missingRenderCalls = 0;
+    session.renderer.renderSvg = (...args) => {
+      missingRenderCalls++;
+      return origRenderSvg(...args);
+    };
+    const missingRes = await call("batch_generate_pdf", {
+      drawing_ids: [drawingIds[0], "missing-drawing-id"],
+      output_dir: missingDir,
+    });
+    assert.equal(missingRes.success, false);
+    assert.equal(missingRenderCalls, 0);
+    assert.equal(existsSync(missingDir), false);
+
+    // 2. Concurrent overlap: multiple workers begin rendering before the first PDF lands on disk
+    let rendersBeforeFirstFile = 0;
+    let totalRenderCalls = 0;
+    session.renderer.renderSvg = (...args) => {
+      totalRenderCalls++;
+      if (readdirSync(pdfDir).length === 0) {
+        rendersBeforeFirstFile++;
+      }
+      return origRenderSvg(...args);
+    };
+
+    const expectedWorkers = Math.min(drawingIds.length, Math.max(1, Math.min(os.availableParallelism(), 4)));
+    const pdfRes = await call<{ files: string[]; count: number }>("batch_generate_pdf", {
+      drawing_ids: drawingIds,
+      output_dir: pdfDir,
+    });
+    assert.equal(pdfRes.success, true);
+    assert.equal(pdfRes.data!.count, 6);
+    assert.equal(totalRenderCalls, 6);
+    if (expectedWorkers > 1) {
+      assert.ok(
+        rendersBeforeFirstFile >= 2,
+        `Expected concurrent overlap (>=2 renders before first file written), got ${rendersBeforeFirstFile}`,
+      );
+    }
+    assert.ok(
+      rendersBeforeFirstFile <= 4,
+      `Expected bounded concurrency (<=4 renders before first file written), got ${rendersBeforeFirstFile}`,
+    );
+
+    // 3. Worker failure stops claiming remaining jobs and propagates error
+    let failRenderCalls = 0;
+    session.renderer.renderSvg = (...args) => {
+      failRenderCalls++;
+      if (failRenderCalls === 1) {
+        throw new Error("Simulated render failure");
+      }
+      return origRenderSvg(...args);
+    };
+    const failRes = await call("batch_generate_pdf", {
+      drawing_ids: drawingIds,
+      output_dir: failDir,
+    });
+    assert.equal(failRes.success, false);
+    assert.ok(failRes.error?.includes("Simulated render failure"));
+    assert.ok(
+      failRenderCalls < drawingIds.length,
+      `Expected workers to stop claiming jobs after failure, got ${failRenderCalls}/${drawingIds.length}`,
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

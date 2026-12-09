@@ -1,4 +1,5 @@
 import { mkdir, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -289,14 +290,36 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
     async (args) => {
       const drawings = args.drawing_ids.map((id) => assertDrawingExists(session, id));
       await mkdir(args.output_dir, { recursive: true });
-      const files: string[] = [];
       const usedNames = new Set<string>();
-      for (let i = 0; i < drawings.length; i++) {
-        const filePath = path.join(args.output_dir, buildUniqueDrawingFilename(drawings[i].name, drawings[i].id, i, ext, usedNames));
-        const payload = await renderFile(drawings[i]);
-        await (typeof payload === "string" ? writeFile(filePath, payload, "utf8") : writeFile(filePath, payload));
-        files.push(filePath);
-      }
+      const jobs = drawings.map((drawing, i) => ({
+        drawing,
+        filePath: path.join(args.output_dir, buildUniqueDrawingFilename(drawing.name, drawing.id, i, ext, usedNames)),
+      }));
+      const files = jobs.map((job) => job.filePath);
+      const workerCount = Math.min(jobs.length, Math.max(1, Math.min(os.availableParallelism(), 4)));
+      let nextIndex = 0;
+      let hasError = false;
+      let firstError: unknown;
+      const worker = async () => {
+        while (!hasError) {
+          const index = nextIndex++;
+          if (index >= jobs.length) return;
+          const job = jobs[index];
+          try {
+            const payload = await renderFile(job.drawing);
+            if (hasError) return;
+            await (typeof payload === "string" ? writeFile(job.filePath, payload, "utf8") : writeFile(job.filePath, payload));
+          } catch (err) {
+            if (!hasError) {
+              hasError = true;
+              firstError = err;
+            }
+            return;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      if (hasError) throw firstError;
       return { success: true, data: { files, count: files.length } };
     },
   );
