@@ -9,11 +9,12 @@ import type { CadSession } from "../session/index.js";
 import { assertLayerUnlocked, ensureLayerForCreate, lengthUnitSchema, toolError } from "../utils/common.js";
 import { transformBetweenLocalAndWorld } from "../utils/crs.js";
 import { is2dEntity } from "../utils/entityKinds.js";
+import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { normalizeLengthUnit, toMillimetres, type LengthUnit } from "./units.js";
 import { mcpJson } from "./mcpJson.js";
 
 async function loadInput(args: { content?: string; path?: string; encoding?: "utf8" | "base64" }): Promise<string> {
-  if (args.path) return readFile(args.path, "utf8");
+  if (args.path) return readFile(await resolveAllowedReadPath(args.path), "utf8");
   if (!args.content) throw new Error("Either path or content is required");
   return args.encoding === "base64" ? Buffer.from(args.content, "base64").toString("utf8") : args.content;
 }

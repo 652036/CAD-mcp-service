@@ -10,6 +10,7 @@ import type { CadSession } from "../session/index.js";
 import { DEFAULT_LAYER, ensureLayerForCreate, lengthUnitSchema, pointSchema, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { coordsFromPoints } from "../utils/math2d.js";
+import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { ADVANCED_2D_TOOL_NAMES, registerAdvanced2dTools } from "./advanced2dTools.js";
 import { ANALYSIS_TOOL_NAMES, registerAnalysisTools } from "./analysisTools.js";
 import { ANNOTATION_TOOL_NAMES, registerAnnotationTools } from "./annotationTools.js";
@@ -302,7 +303,8 @@ export function registerTools(server: McpServer, session: CadSession): void {
       inputSchema: { content: z.string().min(1).optional(), path: z.string().trim().min(1).optional(), encoding: z.enum(["utf8", "base64"]).optional() },
     },
     ({ content, path, encoding }) => run(async () => {
-      let text = content ?? (path ? await readFile(path, "utf8") : undefined);
+      const safePath = !content && path ? await resolveAllowedReadPath(path) : undefined;
+      let text = content ?? (safePath ? await readFile(safePath, "utf8") : undefined);
       if (!text) return mcpJson({ success: false, error: "Either content or path must be provided" });
       if (encoding === "base64") text = Buffer.from(text, "base64").toString("utf8");
       const result = importDxfToSceneData(text);

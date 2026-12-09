@@ -1,4 +1,4 @@
-import { readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -6,6 +6,7 @@ import { fromArrayBuffer } from "geotiff";
 import sharp from "sharp";
 import type { CadSession } from "../session/index.js";
 import { toolError } from "../utils/common.js";
+import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { mcpJson } from "./mcpJson.js";
 
 type GeoTiffSummary = {
@@ -17,10 +18,10 @@ type GeoTiffSummary = {
 };
 
 async function resolveRegularFilePath(filePath: string): Promise<string> {
-  const canonicalPath = await realpath(filePath).catch(() => null);
-  if (!canonicalPath) throw new Error(`File not found: ${filePath}`);
+  const canonicalPath = await resolveAllowedReadPath(filePath, { allowMissing: true });
   const stats = await stat(canonicalPath).catch(() => null);
-  if (!stats?.isFile()) throw new Error(`Raster path is not a regular file: ${filePath}`);
+  if (!stats) throw new Error(`File not found: ${filePath}`);
+  if (!stats.isFile()) throw new Error(`Raster path is not a regular file: ${filePath}`);
   return canonicalPath;
 }
 
@@ -51,8 +52,8 @@ async function openGeoTiffImage(filePath: string) {
 }
 
 async function loadGeoTiffSummary(filePath: string): Promise<GeoTiffSummary> {
-  if (!(await stat(filePath).catch(() => null))) throw new Error(`File not found: ${filePath}`);
-  const image = await openGeoTiffImage(filePath);
+  const safePath = await resolveRegularFilePath(filePath);
+  const image = await openGeoTiffImage(safePath);
   const width = image.getWidth(), height = image.getHeight(), samplesPerPixel = image.getSamplesPerPixel();
   const fd = image.fileDirectory as unknown as Record<string, unknown>;
   const bitsPerSample = (fd.BitsPerSample as number[] | undefined)?.[0];
@@ -77,7 +78,7 @@ async function loadGeoTiffSummary(filePath: string): Promise<GeoTiffSummary> {
     const description = (gk.PCSCitationGeoKey ?? gk.GTCitationGeoKey) as string | undefined;
     if (description) crs = { ...(crs ?? {}), description };
   }
-  return { path: filePath, width, height, samplesPerPixel, bitsPerSample, sampleFormat, noData: readGdalNoData(image), bbox, origin, resolution, crs };
+  return { path: safePath, width, height, samplesPerPixel, bitsPerSample, sampleFormat, noData: readGdalNoData(image), bbox, origin, resolution, crs };
 }
 
 function makeBandStretch(band: ArrayLike<number>, noData: number | null) {
@@ -198,17 +199,20 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
       output_path: z.string().optional(),
     },
     async (args) => {
-      let filePath = args.path;
-      if (!filePath && args.id) {
+      let filePath: string | undefined;
+      if (args.path) {
+        filePath = await resolveRegularFilePath(args.path);
+      } else if (args.id) {
         const layer = session.rasterStore.get(args.id);
         if (!layer) throw new Error(`Raster layer not found: ${args.id}`);
-        filePath = session.rasterStore.getApprovedPath(args.id);
-        if (!filePath) {
+        const approvedPath = session.rasterStore.getApprovedPath(args.id);
+        if (!approvedPath) {
           throw new Error(
             `Raster layer path is not approved: ${args.id}. ` +
             "Reattach it with `attach_raster_layer` and an explicit `path` before rendering.",
           );
         }
+        filePath = await resolveRegularFilePath(approvedPath);
       }
       if (!filePath) throw new Error("Either `id` or `path` is required");
       const { pngBuffer, width, height, noData, noDataPixelCount } = await decodeGeoTiffToPng(filePath, {

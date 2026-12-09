@@ -4,6 +4,7 @@ import * as shapefile from "shapefile";
 import shpwrite from "shp-write";
 import type { Entity2D, ProjectCrs } from "../core/types.js";
 import { buildStoreZip } from "../utils/common.js";
+import { PathAccessError, resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { exportEntitiesToGeoJsonWithReport, parseGeoJsonObjectToEntities } from "./GeoJsonParser.js";
 
 type Proj4DefLike = {
@@ -206,15 +207,19 @@ export function buildEsriWktForCrs(crs?: ProjectCrs): string {
 async function detectShapefileEncoding(shpPath: string, dbfPath?: string): Promise<string> {
   const base = dbfPath ? dbfPath.replace(/\.dbf$/i, "") : shpPath.replace(/\.shp$/i, "");
   for (const cand of [`${base}.cpg`, `${base}.CPG`]) {
+    const safeCand = await resolveAllowedReadPath(cand, { allowMissing: true });
     try {
-      const raw = (await readFile(cand, "utf8")).trim();
+      const raw = (await readFile(safeCand, "utf8")).trim();
       if (!raw) continue;
       const c = raw.toLowerCase().replace(/^cp/, "windows-");
       if (/^(utf-?8|65001)$/.test(c)) return "utf-8";
       if (/^(gbk|gb2312|windows-936|936)$/.test(c)) return "gbk";
       if (c === "gb18030") return "gb18030";
       try { new TextDecoder(raw); return raw; } catch { return "utf-8"; }
-    } catch { /* no .cpg */ }
+    } catch (err) {
+      if (err instanceof PathAccessError) throw err;
+      /* no .cpg */
+    }
   }
   return "utf-8";
 }
@@ -222,8 +227,34 @@ async function detectShapefileEncoding(shpPath: string, dbfPath?: string): Promi
 export async function parseShapefileToEntities(paths: {
   shpPath: string; dbfPath?: string; encoding?: string;
 }): Promise<ReturnType<typeof parseGeoJsonObjectToEntities>> {
-  const encoding = paths.encoding ?? (await detectShapefileEncoding(paths.shpPath, paths.dbfPath));
-  const collection = (await shapefile.read(paths.shpPath, paths.dbfPath, { encoding })) as unknown as {
+  await resolveAllowedReadPath(paths.shpPath, { allowMissing: true });
+  const shpCandidate = /\.shp$/i.test(paths.shpPath) ? paths.shpPath : `${paths.shpPath}.shp`;
+  const safeShpPath = await resolveAllowedReadPath(shpCandidate);
+  const shpBuffer = await readFile(safeShpPath);
+
+  let safeDbfPath: string | undefined;
+  let dbfBuffer: Buffer | undefined;
+  if (paths.dbfPath) {
+    await resolveAllowedReadPath(paths.dbfPath, { allowMissing: true });
+    const dbfCandidate = /\.dbf$/i.test(paths.dbfPath) ? paths.dbfPath : `${paths.dbfPath}.dbf`;
+    safeDbfPath = await resolveAllowedReadPath(dbfCandidate);
+    dbfBuffer = await readFile(safeDbfPath);
+  } else {
+    const derivedDbf = safeShpPath.replace(/\.shp$/i, ".dbf");
+    const validatedDerivedDbf = await resolveAllowedReadPath(derivedDbf, { allowMissing: true });
+    try {
+      dbfBuffer = await readFile(validatedDerivedDbf);
+      safeDbfPath = validatedDerivedDbf;
+    } catch (err) {
+      if (err instanceof PathAccessError) throw err;
+      if (!(typeof err === "object" && err !== null && "code" in err && (err as { code?: unknown }).code === "ENOENT")) {
+        throw err;
+      }
+    }
+  }
+
+  const encoding = paths.encoding ?? (await detectShapefileEncoding(safeShpPath, safeDbfPath));
+  const collection = (await shapefile.read(shpBuffer, dbfBuffer ?? undefined, { encoding })) as unknown as {
     type: string; features?: Array<{ properties?: Record<string, unknown> | null }>;
   };
   for (const f of collection.features ?? []) {

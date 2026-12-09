@@ -667,6 +667,8 @@ test("MED-10, MED-13, MED-14, MED-15, MED-18, MED-20, LOW-03/04/05: boundaries, 
   );
 
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-fix2d-"));
+  const prevAllowedDirs = process.env.CAD_MCP_ALLOWED_DIRS;
+  process.env.CAD_MCP_ALLOWED_DIRS = tmpDir;
   try {
     await withMcpClient(async (call) => {
       // MED-14 create_arc rejects zero span and normalizes > 2pi
@@ -787,6 +789,8 @@ test("MED-10, MED-13, MED-14, MED-15, MED-18, MED-20, LOW-03/04/05: boundaries, 
       assert.equal(existsSync(projPath), true);
     });
   } finally {
+    if (prevAllowedDirs === undefined) delete process.env.CAD_MCP_ALLOWED_DIRS;
+    else process.env.CAD_MCP_ALLOWED_DIRS = prevAllowedDirs;
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
