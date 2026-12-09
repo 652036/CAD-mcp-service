@@ -1,9 +1,8 @@
 // User strings are JSON data carried as base64, never PowerShell source.
-export function buildAutoCadScript(request: object): string {
-  const payload = Buffer.from(JSON.stringify(request), "utf8").toString("base64");
-  return `$request = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')))\n` + String.raw`
+const AUTOCAD_CORE_FUNCTIONS = String.raw`
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = $utf8NoBom; $OutputEncoding = $utf8NoBom
 function Fail($code, $message) { throw ($code + ': ' + $message) }
 function Format-Hwnd($raw) {
   if ($null -eq $raw) { return $null }
@@ -51,7 +50,9 @@ function Get-WindowIdentity($app) {
   if ($owner.HasExited) { Fail 'TARGET_WINDOW_NOT_FOUND' 'AutoCAD owning process has exited.' }
   return @{ windowHandle = $fmt; processId = [int]$ownerId; processStartTime = $owner.StartTime.ToUniversalTime().ToString('o') }
 }
-function Get-RegisteredAutoCadProgIds {
+$script:cachedAutoCadProgIds = $null
+function Get-RegisteredAutoCadProgIds([switch]$ForceRefresh) {
+  if (-not $ForceRefresh -and $null -ne $script:cachedAutoCadProgIds) { return $script:cachedAutoCadProgIds }
   $cands = New-Object System.Collections.Generic.List[string]; $baseKey = $null
   try {
     $baseKey = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey('AutoCAD.Application')
@@ -72,10 +73,11 @@ function Get-RegisteredAutoCadProgIds {
     } catch {} finally { if ($null -ne $sub) { $sub.Dispose() } }
   }
   if ($progIds.Count -eq 0) { foreach ($p in @('AutoCAD.Application','AutoCAD.Application.25','AutoCAD.Application.24')) { $progIds.Add($p) } }
-  return @{ progIds = [string[]]$progIds.ToArray(); clsids = [string[]]$clsids.ToArray() }
+  $script:cachedAutoCadProgIds = @{ progIds = [string[]]$progIds.ToArray(); clsids = [string[]]$clsids.ToArray() }
+  return $script:cachedAutoCadProgIds
 }
-function Get-AutoCadApps {
-  $reg = Get-RegisteredAutoCadProgIds; $seen = @{}; $apps = New-Object System.Collections.Generic.List[object]
+function Find-AutoCadAppsWithRegistry($reg) {
+  $seen = @{}; $apps = New-Object System.Collections.Generic.List[object]
   $winErrs = New-Object System.Collections.Generic.List[string]; $comErrs = New-Object System.Collections.Generic.List[string]; $unErrs = New-Object System.Collections.Generic.List[string]
   $recErr = {
     param($l, $m)
@@ -109,6 +111,17 @@ function Get-AutoCadApps {
   foreach ($pid0 in $reg.progIds) {
     try { & $tryAdd $pid0 ([Runtime.InteropServices.Marshal]::GetActiveObject($pid0)) } catch { & $recErr $pid0 $_.Exception.Message }
   }
+  return @{ apps = $apps; winErrs = $winErrs; comErrs = $comErrs; unErrs = $unErrs }
+}
+function Get-AutoCadApps {
+  $usedCachedReg = ($null -ne $script:cachedAutoCadProgIds)
+  $reg = Get-RegisteredAutoCadProgIds
+  $probe = Find-AutoCadAppsWithRegistry $reg
+  if ($probe.apps.Count -eq 0 -and $usedCachedReg) {
+    $reg = Get-RegisteredAutoCadProgIds -ForceRefresh
+    $probe = Find-AutoCadAppsWithRegistry $reg
+  }
+  $apps = $probe.apps; $winErrs = $probe.winErrs; $comErrs = $probe.comErrs; $unErrs = $probe.unErrs
   if ($apps.Count -eq 0) {
     if (@(Get-Process -Name acad -ErrorAction SilentlyContinue).Count -gt 0) {
       $uCom = @($comErrs | Select-Object -Unique); $uWin = @($winErrs | Select-Object -Unique); $uUn = @($unErrs | Select-Object -Unique)
@@ -173,8 +186,9 @@ function Get-Status($app, $doc, $identity) {
     isQuiescent = $isQuiescent; commandActive = $commandActive; bound = $null -ne $request.target
   }
 }
-try {
-  if (-not ('CadMcpWindow' -as [type])) {
+`;
+
+const CAD_MCP_WINDOW_ADD_TYPE = String.raw`  if (-not ('CadMcpWindow' -as [type])) {
     Add-Type -TypeDefinition @'
 using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Runtime.InteropServices.ComTypes;
 public sealed class CadMcpRotEntry { public string DisplayName, Kind, Error; public object Instance; }
@@ -220,8 +234,9 @@ public static class CadMcpWindow {
   }
 }
 '@
-  }
-  $apps = Get-AutoCadApps
+  }`;
+
+const AUTOCAD_REQUEST_DISPATCH_BODY = String.raw`  $apps = Get-AutoCadApps
   $params = $request.params; $target = $request.target
   if ($request.action -eq 'documents') {
     $appInfos = New-Object System.Collections.Generic.List[object]; $docInfos = New-Object System.Collections.Generic.List[object]
@@ -329,12 +344,57 @@ public static class CadMcpWindow {
       }
       default { Fail 'INVALID_ACTION' 'Unknown bridge action.' }
     }
-  }
-  ConvertTo-Json -InputObject $result -Compress -Depth 10
-} catch {
-  $message = $_.Exception.Message; $code = 'AUTOCAD_ERROR'
-  if ($message -match '(?s)^([A-Z_]+): (.*)$') { $code = $Matches[1]; $message = $Matches[2] }
-  @{ bridgeError = @{ code = $code; message = $message } } | ConvertTo-Json -Compress -Depth 5
+  }`;
+
+export function buildAutoCadScript(request: object): string {
+  const payload = Buffer.from(JSON.stringify(request), "utf8").toString("base64");
+  return `$request = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')))\n` +
+    AUTOCAD_CORE_FUNCTIONS +
+    `try {\n` +
+    CAD_MCP_WINDOW_ADD_TYPE + `\n` +
+    AUTOCAD_REQUEST_DISPATCH_BODY + `\n` +
+    `  ConvertTo-Json -InputObject $result -Compress -Depth 10\n` +
+    `} catch {\n` +
+    `  $message = $_.Exception.Message; $code = 'AUTOCAD_ERROR'\n` +
+    `  if ($message -match '(?s)^([A-Z_]+): (.*)$') { $code = $Matches[1]; $message = $Matches[2] }\n` +
+    `  @{ bridgeError = @{ code = $code; message = $message } } | ConvertTo-Json -Compress -Depth 5\n` +
+    `}\n`;
 }
-`;
+
+export function buildAutoCadWorkerScript(): string {
+  return AUTOCAD_CORE_FUNCTIONS +
+    `[Console]::InputEncoding = $utf8NoBom\n` +
+    `try {\n` +
+    `  $null = & {\n` +
+    CAD_MCP_WINDOW_ADD_TYPE + `\n` +
+    `  } *>$null\n` +
+    `} catch {\n` +
+    `  [Console]::Error.WriteLine($_.Exception.Message)\n` +
+    `  exit 1\n` +
+    `}\n` +
+    `while ($null -ne ($line = [Console]::In.ReadLine())) {\n` +
+    `  $trimmed = $line.Trim()\n` +
+    `  if ([string]::IsNullOrEmpty($trimmed)) { continue }\n` +
+    `  $script:responseJson = $null\n` +
+    `  $script:request = $null\n` +
+    `  $null = & {\n` +
+    `    try {\n` +
+    `      $script:request = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($trimmed)))\n` +
+    `      $request = $script:request\n` +
+    AUTOCAD_REQUEST_DISPATCH_BODY + `\n` +
+    `      $script:responseJson = ConvertTo-Json -InputObject $result -Compress -Depth 10\n` +
+    `    } catch {\n` +
+    `      $message = $_.Exception.Message; $code = 'AUTOCAD_ERROR'\n` +
+    `      if ($message -match '(?s)^([A-Z_]+): (.*)$') { $code = $Matches[1]; $message = $Matches[2] }\n` +
+    `      $script:responseJson = (@{ bridgeError = @{ code = $code; message = $message } } | ConvertTo-Json -Compress -Depth 5)\n` +
+    `    } finally {\n` +
+    `      $script:request = $null\n` +
+    `    }\n` +
+    `  } *>$null\n` +
+    `  if ($null -eq $script:responseJson) {\n` +
+    `    $script:responseJson = '{"bridgeError":{"code":"AUTOCAD_ERROR","message":"Worker produced no response."}}'\n` +
+    `  }\n` +
+    `  [Console]::Out.WriteLine($script:responseJson)\n` +
+    `  [Console]::Out.Flush()\n` +
+    `}\n`;
 }
