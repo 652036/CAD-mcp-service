@@ -1,4 +1,4 @@
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -13,6 +13,7 @@ import { exportDxfSelection } from "../parsers/dxfWriter.js";
 import type { CadSession } from "../session/index.js";
 import { DEFAULT_LAYER, ensureLayerForCreate, getLayerColorMap, toolError, unescapeXml } from "../utils/common.js";
 import { is3dEntity } from "../utils/entityKinds.js";
+import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { mcpJson } from "./mcpJson.js";
 
 type Matrix2D = [number, number, number, number, number, number];
@@ -416,17 +417,25 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
   for (const [name, encoder] of exports) {
     server.registerTool(name, { description: `Export entities to ${name.replace("export_", "").toUpperCase()} format.`, inputSchema: exportSchema }, async (args) => {
       try {
+        const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
         const text = await encoder(collectEntities(session, args.entity_ids)), buf = Buffer.from(text, "utf8");
-        if (args.path) await writeFile(args.path, buf);
-        return mcpJson({ success: true, data: { content: text, base64: buf.toString("base64"), byte_length: buf.byteLength, ...(args.path ? { path: args.path } : {}) } });
+        if (safePath) {
+          await mkdir(path.dirname(safePath), { recursive: true });
+          await writeFile(safePath, buf);
+        }
+        return mcpJson({ success: true, data: { content: text, base64: buf.toString("base64"), byte_length: buf.byteLength, ...(safePath ? { path: safePath } : {}) } });
       } catch (err) { return toolError(err); }
     });
   }
   server.registerTool("export_3mf", { description: "Export 3D entities to a standard ZIP/OPC 3MF package (binary Buffer).", inputSchema: exportSchema }, async (args) => {
     try {
+      const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
       const buf = StlParser.export3mfBuffer(collectEntities(session, args.entity_ids).filter(is3dEntity));
-      if (args.path) await writeFile(args.path, buf);
-      return mcpJson({ success: true, data: { base64: buf.toString("base64"), byte_length: buf.byteLength, path: args.path } });
+      if (safePath) {
+        await mkdir(path.dirname(safePath), { recursive: true });
+        await writeFile(safePath, buf);
+      }
+      return mcpJson({ success: true, data: { base64: buf.toString("base64"), byte_length: buf.byteLength, path: safePath } });
     } catch (err) { return toolError(err); }
   });
 
@@ -459,18 +468,29 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
   server.registerTool("export_dwg", {
     description: "Export the current 2D scene to DWG by writing a DXF and converting via LibreDWG's `dxf2dwg`. Returns base64 DWG bytes; pass `path` to also write to disk. Run `dwg_tools_status` to confirm `dxf2dwg` is installed.",
     inputSchema: exportSchema,
-  }, (args) => withDwgTool("dxf2dwg", "dwg-export-", async (bin, scratch) => {
-    const { dxf, entity_count, skipped_entities } = exportDxfSelection(session.sceneGraph.listEntities(), args.entity_ids, { layers: [...session.sceneGraph.listLayers()], includeHidden: false });
-    const dxfPath = path.join(scratch, "in.dxf"), dwgPath = path.join(scratch, "out.dwg");
-    await writeFile(dxfPath, dxf, "utf8");
-    await runConverter(bin, dxfPath, dwgPath);
-    const dwgBytes = await readFile(dwgPath);
-    if (args.path) await writeFile(args.path, dwgBytes);
-    return mcpJson({
-      success: true, warnings: skipped_entities.length ? ["Some entities were not exported; see data.skipped_entities."] : undefined,
-      data: { dwg_base64: dwgBytes.toString("base64"), byte_length: dwgBytes.byteLength, entity_count, skipped_entities, path: args.path },
+  }, async (args) => {
+    let safePath: string | undefined;
+    try {
+      safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
+    } catch (err) {
+      return toolError(err);
+    }
+    return withDwgTool("dxf2dwg", "dwg-export-", async (bin, scratch) => {
+      const { dxf, entity_count, skipped_entities } = exportDxfSelection(session.sceneGraph.listEntities(), args.entity_ids, { layers: [...session.sceneGraph.listLayers()], includeHidden: false });
+      const dxfPath = path.join(scratch, "in.dxf"), dwgPath = path.join(scratch, "out.dwg");
+      await writeFile(dxfPath, dxf, "utf8");
+      await runConverter(bin, dxfPath, dwgPath);
+      const dwgBytes = await readFile(dwgPath);
+      if (safePath) {
+        await mkdir(path.dirname(safePath), { recursive: true });
+        await writeFile(safePath, dwgBytes);
+      }
+      return mcpJson({
+        success: true, warnings: skipped_entities.length ? ["Some entities were not exported; see data.skipped_entities."] : undefined,
+        data: { dwg_base64: dwgBytes.toString("base64"), byte_length: dwgBytes.byteLength, entity_count, skipped_entities, path: safePath },
+      });
     });
-  }));
+  });
   server.registerTool("dwg_tools_status", {
     description: "Report whether LibreDWG's `dwg2dxf` / `dxf2dwg` binaries are available on PATH so import_dwg / export_dwg can actually convert. Returns the resolved binary paths when present.",
     inputSchema: {},

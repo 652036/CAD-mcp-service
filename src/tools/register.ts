@@ -10,6 +10,7 @@ import type { CadSession } from "../session/index.js";
 import { DEFAULT_LAYER, ensureLayerForCreate, lengthUnitSchema, pointSchema, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { coordsFromPoints } from "../utils/math2d.js";
+import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { ADVANCED_2D_TOOL_NAMES, registerAdvanced2dTools } from "./advanced2dTools.js";
 import { ANALYSIS_TOOL_NAMES, registerAnalysisTools } from "./analysisTools.js";
 import { ANNOTATION_TOOL_NAMES, registerAnnotationTools } from "./annotationTools.js";
@@ -333,21 +334,22 @@ export function registerTools(server: McpServer, session: CadSession): void {
       inputSchema: { entity_ids: z.array(z.string()).optional(), path: z.string().trim().min(1).optional(), include_hidden: z.boolean().optional() },
     },
     ({ entity_ids, path, include_hidden }) => run(async () => {
+      const safePath = path ? await resolveSafeWritePath(path) : undefined;
       const includeHidden = include_hidden === true;
       const all = sceneGraph.listEntities();
       const entities = includeHidden ? all : filterVisibleEntities(sceneGraph, all);
       const layers = sceneGraph.listLayers().map(({ name, color, visible }) => ({ name, color, visible }));
       const result = exportDxfSelection(entities, entity_ids, { layers, includeHidden });
-      if (path) {
-        const dir = dirname(path);
+      if (safePath) {
+        const dir = dirname(safePath);
         if (dir && dir !== ".") await mkdir(dir, { recursive: true });
-        await writeFile(path, result.dxf, "utf8");
+        await writeFile(safePath, result.dxf, "utf8");
       }
       const bytes = Buffer.from(result.dxf, "utf8");
       return mcpJson({
         success: true,
         warnings: result.skipped_entities.length ? ["Some entities were not exported; see data.skipped_entities."] : undefined,
-        data: { ...result, dxf_base64: bytes.toString("base64"), byte_length: bytes.length, ...(path ? { path } : {}) },
+        data: { ...result, dxf_base64: bytes.toString("base64"), byte_length: bytes.length, ...(safePath ? { path: safePath } : {}) },
       });
     }),
   );

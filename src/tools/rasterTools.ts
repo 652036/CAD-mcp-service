@@ -1,4 +1,4 @@
-import { readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -6,6 +6,7 @@ import { fromArrayBuffer } from "geotiff";
 import sharp from "sharp";
 import type { CadSession } from "../session/index.js";
 import { toolError } from "../utils/common.js";
+import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { mcpJson } from "./mcpJson.js";
 
 type GeoTiffSummary = {
@@ -198,6 +199,9 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
       output_path: z.string().optional(),
     },
     async (args) => {
+      const safeOutputPath = args.output_path
+        ? await resolveSafeWritePath(args.output_path)
+        : undefined;
       let filePath = args.path;
       if (!filePath && args.id) {
         const layer = session.rasterStore.get(args.id);
@@ -214,10 +218,13 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
       const { pngBuffer, width, height, noData, noDataPixelCount } = await decodeGeoTiffToPng(filePath, {
         maxWidth: args.max_width, maxHeight: args.max_height,
       });
-      if (args.output_path) await writeFile(args.output_path, pngBuffer);
+      if (safeOutputPath) {
+        await mkdir(path.dirname(safeOutputPath), { recursive: true });
+        await writeFile(safeOutputPath, pngBuffer);
+      }
       return {
         mimeType: "image/png", png_base64: pngBuffer.toString("base64"), byte_length: pngBuffer.byteLength,
-        width, height, no_data: noData, nodata_pixel_count: noDataPixelCount, output_path: args.output_path,
+        width, height, no_data: noData, nodata_pixel_count: noDataPixelCount, output_path: safeOutputPath,
       };
     },
   );

@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { parseProjectFileJson } from "./codec.js";
 import type { CadProjectFileV1 } from "./format.js";
 
@@ -12,9 +13,10 @@ export async function writeProjectFile(
   path: string,
   file: CadProjectFileV1,
 ): Promise<void> {
-  const dir = dirname(path);
+  const safePath = await resolveSafeWritePath(path);
+  const dir = dirname(safePath);
   if (dir && dir !== ".") {
     await mkdir(dir, { recursive: true });
   }
-  await writeFile(path, JSON.stringify(file, null, 2), "utf8");
+  await writeFile(safePath, JSON.stringify(file, null, 2), "utf8");
 }

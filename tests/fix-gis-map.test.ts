@@ -440,6 +440,8 @@ test("HIGH-26 & MED-23: CSV empty cells, multiline quoted fields, and atomic dup
 test("HIGH-27 & LOW-09: Shapefile UTF-8 Chinese roundtrip, .cpg, real CRS .prj, lines filename, elevation & source='shapefile'", async () => {
   const { session, call } = createToolHarness();
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-fix-shp-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
 
   try {
     await call("set_project_crs", { code: "EPSG:4527", name: "CGCS2000 Zone 39", units: "m" });
@@ -520,6 +522,8 @@ test("HIGH-27 & LOW-09: Shapefile UTF-8 Chinese roundtrip, .cpg, real CRS .prj, 
     assert.equal(legacyPt.properties?.elevation, 88.5);
     assert.equal(legacyPt.properties?.source, "shapefile");
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -779,6 +783,8 @@ test("restored raster paths require explicit reattachment before render by id", 
 test("HIGH-30, CRIT-12, CRIT-14, CRIT-17, MED-23, MED-24: map drawing layouts, templates, atomic annotations, coordinate grid, Chinese SVG & PDF batch export", async () => {
   const { session, call } = createToolHarness();
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-map-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
 
   try {
     await call("set_map_extent", { minX: 1000, minY: 500, maxX: 1100, maxY: 600 });
@@ -943,6 +949,8 @@ test("HIGH-30, CRIT-12, CRIT-14, CRIT-17, MED-23, MED-24: map drawing layouts, t
       );
     }
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await rm(dir, { recursive: true, force: true });
   }
 });
