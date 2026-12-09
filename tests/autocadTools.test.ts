@@ -1,8 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { AutoCadComBridge } from "../src/integrations/AutoCadComBridge.js";
 import { AUTOCAD_TOOL_NAMES, registerAutoCadTools } from "../src/tools/autocadTools.js";
 
 type ToolDefinition = {
@@ -202,4 +205,62 @@ test("AutoCAD tool schemas reject invalid input before any bridge call", () => {
   assert.equal(tools.parse("autocad_list_layers", { limit: 500 }).limit, 500);
   assert.equal(tools.parse("autocad_list_modelspace_entities", { limit: 1000 }).limit, 1000);
   assert.equal(tools.parse("autocad_send_command", { command: "_.REGEN", timeoutMs: 30000 }).timeoutMs, 30000);
+});
+
+test("autocad_send_command rejects AutoLISP and SHELL payloads via in-memory MCP client without invoking runner", async () => {
+  let runnerCalls = 0;
+  const bridge = new AutoCadComBridge(async () => {
+    runnerCalls += 1;
+    return JSON.stringify({
+      command: "_.REGEN",
+      documentName: "demo.dwg",
+      documentPath: "C:/demo.dwg",
+      state: "submitted",
+      commandActive: 0,
+      isQuiescent: true,
+    });
+  });
+
+  const server = new McpServer({ name: "cad-mcp-test", version: "0.0.1" });
+  registerAutoCadTools(server, bridge);
+  const client = new Client({ name: "cad-mcp-test-client", version: "0.0.1" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+  await Promise.all([
+    server.connect(serverTransport),
+    client.connect(clientTransport),
+  ]);
+
+  try {
+    const testPayloads = [
+      '(princ "CAD_MCP_LISP_MARKER") ',
+      "_.SHELL echo CAD_MCP_SHELL_MARKER",
+      "SH dir",
+      "APPLOAD evil.lsp",
+      "NETLOAD evil.dll",
+      "_.ZOOM _E\n_.SHELL echo chained",
+    ];
+    for (const command of testPayloads) {
+      const result = await client.callTool({
+        name: "autocad_send_command",
+        arguments: { command, allowUnbound: true },
+      }) as CallToolResult;
+      assert.equal(result.isError, true, `expected isError: true for ${JSON.stringify(command)}`);
+      const body = payload(result);
+      assert.equal(body.success, false);
+      assert.match(body.error, /INVALID_ARGUMENT/);
+    }
+    assert.equal(runnerCalls, 0, "PowerShell runner must not execute for blocked payloads");
+
+    // Safe drafting command still reaches the runner
+    const okResult = await client.callTool({
+      name: "autocad_send_command",
+      arguments: { command: "_.ZOOM _E ", allowUnbound: true },
+    }) as CallToolResult;
+    assert.notEqual(okResult.isError, true);
+    assert.equal(runnerCalls, 1);
+  } finally {
+    await client.close();
+    await server.close();
+  }
 });

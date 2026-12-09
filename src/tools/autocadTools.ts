@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { AutoCadComBridge, type AutoCadCommandOptions } from "../integrations/AutoCadComBridge.js";
+import { AutoCadComBridge, validateAutoCadCommand, type AutoCadCommandOptions } from "../integrations/AutoCadComBridge.js";
 import { toolError } from "../utils/common.js";
 import { mcpJson } from "./mcpJson.js";
 
@@ -77,7 +77,7 @@ export function registerAutoCadTools(
   server.registerTool(
     "autocad_send_command",
     {
-      description: "Submit a raw command to the live AutoCAD document. Requires a prior autocad_attach binding unless document or allowUnbound: true is explicitly passed. When a drawing is already attached, passing a conflicting document is rejected; call autocad_activate_document or autocad_attach explicitly to switch drawings. Rejects a busy document (unless cancelActive/cancel_active: true is passed to prepend ^C^C) or a bound document that is no longer active. Trailing space, CR, or LF commands are sent verbatim without adding an extra CR. Example: `_.ZOOM _E`. waitForIdle defaults to false; true polls for idle for timeoutMs (1000–30000 ms) after the COM SendCommand call returns. A separate 45-second bridge timeout bounds blocking COM calls. Result state is submitted, idle_observed or timeout; none proves semantic command success. timeout is an MCP error with result data. Query intended results afterward. Submission is not retried; after an error or timeout do not resend before inspecting the drawing.",
+      description: "Submit an allowlisted CAD drafting or view command to the live AutoCAD document. Only allowlisted drafting/view commands (such as ZOOM, REGEN, PAN, LINE, PLINE, CIRCLE, ARC, LAYER, ERASE, MOVE, COPY, UNDO, REDO, PURGE, AUDIT) are permitted; AutoLISP expressions and OS shell, plugin, or script execution commands (such as SHELL, SH, STARTAPP, APPLOAD, NETLOAD, ARX, SCRIPT, VBARUN, CUI, SYSWINDOWS) are blocked. Requires a prior autocad_attach binding unless document or allowUnbound: true is explicitly passed. When a drawing is already attached, passing a conflicting document is rejected; call autocad_activate_document or autocad_attach explicitly to switch drawings. Rejects a busy document (unless cancelActive/cancel_active: true is passed to prepend ^C^C) or a bound document that is no longer active. Trailing space, CR, or LF commands are sent verbatim without adding an extra CR. Example: `_.ZOOM _E`. waitForIdle defaults to false; true polls for idle for timeoutMs (1000–30000 ms) after the COM SendCommand call returns. A separate 45-second bridge timeout bounds blocking COM calls. Result state is submitted, idle_observed or timeout; none proves semantic command success. timeout is an MCP error with result data. Query intended results afterward. Submission is not retried; after an error or timeout do not resend before inspecting the drawing.",
       inputSchema: {
         command: z.string().min(1).max(16000).refine((v) => v.trim().length > 0),
         waitForIdle: z.boolean().optional(),
@@ -90,6 +90,7 @@ export function registerAutoCadTools(
     },
     async (args) => {
       try {
+        validateAutoCadCommand(args.command);
         const opts: AutoCadCommandOptions = { waitForIdle: args.waitForIdle, timeoutMs: args.timeoutMs };
         if (args.document !== undefined) opts.document = args.document;
         if (args.allowUnbound !== undefined) opts.allowUnbound = args.allowUnbound;
