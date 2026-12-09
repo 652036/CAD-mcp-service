@@ -322,9 +322,34 @@ export function parsePdfUnderlayMetadata(pdfBuffer: Buffer, sourcePath?: string)
   return { entity, metadata: { filename, pdfVersion, byteLength, pageCount, mediaBox, widthMm, heightMm } };
 }
 
+function validateConverterPath(filePath: string, label: string): string {
+  if (!filePath || filePath.trim().length === 0) {
+    throw new Error(`Invalid ${label}: path must not be empty.`);
+  }
+  if (filePath.includes("\0")) {
+    throw new Error(`Invalid ${label}: path must not contain NUL bytes.`);
+  }
+  if (filePath.startsWith("-")) {
+    throw new Error(`Invalid ${label}: path must not start with '-'. Use './${filePath}' for filenames beginning with '-'.`);
+  }
+  const resolved = path.resolve(filePath);
+  if (resolved.startsWith("-")) {
+    throw new Error(`Invalid ${label}: resolved path must not start with '-'.`);
+  }
+  return resolved;
+}
+
 function runConverter(binary: string, inputPath: string, outputPath: string): Promise<void> {
+  let resolvedInput: string;
+  let resolvedOutput: string;
+  try {
+    resolvedInput = validateConverterPath(inputPath, "converter input path");
+    resolvedOutput = validateConverterPath(outputPath, "converter output path");
+  } catch (err) {
+    return Promise.reject(err);
+  }
   return new Promise((resolve, reject) => {
-    const p = spawn(binary, ["-o", outputPath, inputPath], { windowsHide: true });
+    const p = spawn(binary, ["-o", resolvedOutput, "--", resolvedInput], { windowsHide: true });
     let stdout = "", stderr = "";
     p.stdout.on("data", (c) => (stdout += c.toString()));
     p.stderr.on("data", (c) => (stderr += c.toString()));
@@ -441,8 +466,10 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
     description: "Import DWG by piping through LibreDWG's `dwg2dxf`. Provide either `path` (DWG on disk) or base64 `content`. Falls back with an error if `dwg2dxf` is not installed (run `dwg_tools_status` to check).",
     inputSchema,
   }, (args) => withDwgTool("dwg2dxf", "dwg-import-", async (bin, scratch) => {
-    let dwgPath = args.path;
-    if (!dwgPath) {
+    let dwgPath: string;
+    if (args.path !== undefined) {
+      dwgPath = validateConverterPath(args.path, "DWG input path");
+    } else {
       if (!args.content) throw new Error("Either `path` or base64 `content` is required.");
       if ((args.encoding ?? "base64") !== "base64") throw new Error("DWG payloads must be supplied as base64 `content`.");
       dwgPath = path.join(scratch, "input.dwg");
