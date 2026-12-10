@@ -3,7 +3,13 @@ import { dirname } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { DrawingRecord, DrawingViewRecord, Entity, Entity2D } from "../core/types.js";
-import { projectEntityTo2d, type RendererOptions } from "../core/Renderer.js";
+import {
+  MAX_PREVIEW_DIMENSION,
+  MAX_PREVIEW_PIXELS,
+  projectEntityTo2d,
+  validatePreviewDimensions,
+  type RendererOptions,
+} from "../core/Renderer.js";
 import type { CadSession } from "../session/index.js";
 import { DEFAULT_LAYER, escapeXml, FONT_FAMILY, getLayerColorMap, pointSchema, toolError } from "../utils/common.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
@@ -337,9 +343,18 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
   });
 
   reg("render_preview", "Render current visible scene or selected entities to a base64 PNG/SVG payload using the requested view projection and active visual style.",
-    { entity_ids: z.array(z.string()).optional(), view: optStr, width: z.number().int().positive().optional(), height: z.number().int().positive().optional() },
+    {
+      entity_ids: z.array(z.string()).optional(),
+      view: optStr,
+      width: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional(),
+      height: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional(),
+    },
     async (args) => {
       const [view, width, height] = [args.view ?? "isometric", args.width ?? 512, args.height ?? 512];
+      validatePreviewDimensions(width, height);
+      if (width > Math.floor(MAX_PREVIEW_PIXELS / height)) {
+        throw new Error(`Invalid preview dimensions: ${width}x${height} exceeds maximum pixel count ${MAX_PREVIEW_PIXELS}`);
+      }
       const opts = getSessionRenderOptions(session, { view });
       const preview = await session.renderer.renderImagePreview(getVisibleEntities(session, args.entity_ids), width, height, opts);
       return { success: true, data: { ...preview, view, visual_style: opts.visualStyle, view_standard: opts.viewStandard, width, height } };
