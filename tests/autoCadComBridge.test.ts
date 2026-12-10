@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AutoCadComBridge } from "../src/integrations/AutoCadComBridge.js";
+import {
+  ALLOWED_AUTOCAD_COMMANDS,
+  AutoCadComBridge,
+  BLOCKED_AUTOCAD_COMMANDS,
+  validateAutoCadCommand,
+} from "../src/integrations/AutoCadComBridge.js";
+import { buildAutoCadScript } from "../src/integrations/autoCadScript.js";
 
 type Request = {
   action: string;
@@ -197,7 +203,7 @@ test("detach participates in the queue so later calls cannot revive a pending at
 });
 
 test("AutoCadComBridge preserves Chinese, quotes and newlines in command parameters", async () => {
-  const command = '(princ "中文 \'quoted\'")\r\n\'@\n$(Write-Output injected)\n';
+  const command = '_-LAYER _M "中文 \'quoted\' $(Write-Output injected)" \r\n_.ZOOM _E\n';
   let capturedScript = "";
   const bridge = new AutoCadComBridge(async (script) => {
     capturedScript = script;
@@ -293,4 +299,110 @@ test("AutoCadComBridge rejects invalid direct-call arguments before invoking Pow
     await assert.rejects(async () => invoke());
   }
   assert.equal(callCount, 0);
+});
+
+test("AutoCadComBridge rejects AutoLISP, shell escapes, and non-allowlisted commands before invoking runner", async () => {
+  let callCount = 0;
+  const bridge = new AutoCadComBridge(async () => {
+    callCount += 1;
+    return JSON.stringify({ command: "", documentName: "demo.dwg", documentPath: "C:/demo.dwg", state: "submitted", commandActive: 0, isQuiescent: true });
+  });
+
+  // Allowlist and blocklist must remain strictly disjoint
+  for (const blocked of BLOCKED_AUTOCAD_COMMANDS) {
+    assert.ok(!ALLOWED_AUTOCAD_COMMANDS.has(blocked), `blocked command ${blocked} must not be in allowlist`);
+  }
+
+  const maliciousPayloads = [
+    '(princ "CAD_MCP_LISP_MARKER") ',
+    '(startapp "calc.exe")',
+    "_.ZOOM '(princ 1)",
+    '_.LINE 0,0 (startapp "cmd")',
+    "_.SHELL echo CAD_MCP_SHELL_MARKER",
+    "SHELL echo pwned",
+    "SH dir",
+    "_.-SH dir",
+    "APPLOAD evil.lsp",
+    "_.APPLOAD evil.lsp",
+    "NETLOAD evil.dll",
+    "_.NETLOAD evil.dll",
+    "ARX L evil.arx",
+    "SCRIPT evil.scr",
+    "VBARUN EvilMacro",
+    "VBAIDE",
+    "VBALOAD evil.dvb",
+    "CUI",
+    "SYSWINDOWS",
+    "_.ZOOM _E\nSHELL echo pwned",
+    "_.ZOOM _E\r\n_.SHELL echo pwned",
+    "_.ZOOM _E _.SHELL echo pwned",
+    "_.ZOOM _E ^C^CSHELL echo pwned",
+    "_.ZOOM _E\x03\x03SHELL echo pwned",
+    "_.ZOOM _E;SHELL echo pwned",
+    "_.LINE\n0,0\n10,10\n\nAPPLOAD evil.lsp",
+    '_-LAYER _M "unterminated\nSHELL calc"',
+    '_-LAYER _M "unterminated',
+    "_.ZOOM _E\nUNKNOWN_CUSTOM_CMD",
+    "NOT_A_SAFE_COMMAND",
+  ];
+
+  for (const payload of maliciousPayloads) {
+    await assert.rejects(
+      bridge.sendCommand(payload, { allowUnbound: true }),
+      /INVALID_ARGUMENT/,
+      `expected rejection for payload: ${JSON.stringify(payload)}`,
+    );
+  }
+  assert.equal(callCount, 0, "runner must never be invoked for rejected commands");
+});
+
+test("AutoCadComBridge permits safe drafting commands, multi-step geometry, cancel sequences, and opt-in extra commands", async () => {
+  const sent: string[] = [];
+  const bridge = new AutoCadComBridge(async (script) => {
+    const req = requestFromScript(script);
+    sent.push(String(req.params.command));
+    return JSON.stringify({
+      command: req.params.command,
+      documentName: "demo.dwg",
+      documentPath: "C:/demo.dwg",
+      state: "submitted",
+      commandActive: 0,
+      isQuiescent: true,
+    });
+  });
+
+  const safePayloads = [
+    "_.ZOOM _E ",
+    "_.REGEN",
+    "_.LINE\n0,0\n10,10\n\n",
+    "_.CIRCLE 0,0 10",
+    "_.PLINE 0,0 10,0 10,10 _C\r\n_.ZOOM _E\n",
+    "^C^C",
+    "\u0003\u0003",
+    "^C^C_.ZOOM _E ",
+    "_.LINE 0,0 '_.ZOOM _E 10,10\n\n",
+    "_-PURGE _ALL * _N\n_.AUDIT _Y\n",
+  ];
+
+  for (const cmd of safePayloads) {
+    await bridge.sendCommand(cmd, { allowUnbound: true });
+  }
+  assert.deepEqual(sent, safePayloads);
+
+  // Explicit opt-in environment variable allows custom commands while still blocking dangerous ones
+  const prev = process.env.CAD_MCP_AUTOCAD_EXTRA_COMMANDS;
+  try {
+    process.env.CAD_MCP_AUTOCAD_EXTRA_COMMANDS = "MY_CUSTOM_DRAFT, SHELL, APPLOAD";
+    assert.doesNotThrow(() => validateAutoCadCommand("_.MY_CUSTOM_DRAFT 0,0"));
+    assert.throws(() => validateAutoCadCommand("_.SHELL echo no"), /INVALID_ARGUMENT/);
+    assert.throws(() => validateAutoCadCommand("APPLOAD evil.lsp"), /INVALID_ARGUMENT/);
+  } finally {
+    if (prev === undefined) delete process.env.CAD_MCP_AUTOCAD_EXTRA_COMMANDS;
+    else process.env.CAD_MCP_AUTOCAD_EXTRA_COMMANDS = prev;
+  }
+
+  // Defense-in-depth guard is embedded in generated PowerShell script
+  const script = buildAutoCadScript({ action: "command", params: { command: "_.REGEN" }, target: null });
+  assert.ok(script.includes("function Assert-SafeAutoCadCommand"), "PowerShell script must contain defense-in-depth command guard");
+  assert.ok(script.includes("Assert-SafeAutoCadCommand $txt"), "command branch must invoke Assert-SafeAutoCadCommand before SendCommand");
 });

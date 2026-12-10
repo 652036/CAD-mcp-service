@@ -16,6 +16,7 @@ import { ADVANCED_2D_TOOL_NAMES, registerAdvanced2dTools } from "./advanced2dToo
 import { ANALYSIS_TOOL_NAMES, registerAnalysisTools } from "./analysisTools.js";
 import { ANNOTATION_TOOL_NAMES, registerAnnotationTools } from "./annotationTools.js";
 import { ASSEMBLY_TOOL_NAMES, registerAssemblyTools } from "./assemblyTools.js";
+import { AutoCadComBridge } from "../integrations/AutoCadComBridge.js";
 import { AUTOCAD_TOOL_NAMES, registerAutoCadTools } from "./autocadTools.js";
 import { BOOLEAN_TOOL_NAMES, registerBooleanTools } from "./booleanTools.js";
 import { CONSTRAINT_TOOL_NAMES, registerConstraintTools } from "./constraintTools.js";
@@ -401,5 +402,16 @@ export function registerTools(server: McpServer, session: CadSession): void {
   ]) {
     reg(server, session);
   }
-  registerAutoCadTools(server);
+  const autoCadBridge = new AutoCadComBridge();
+  registerAutoCadTools(server, autoCadBridge);
+  if (typeof server.close === "function") {
+    const origClose = server.close.bind(server);
+    server.close = async () => {
+      try {
+        await origClose();
+      } finally {
+        await autoCadBridge.dispose();
+      }
+    };
+  }
 }
