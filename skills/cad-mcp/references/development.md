@@ -56,4 +56,4 @@ Relevant existing test files include:
 - Project and annotation tables are limited to 200 rows, 50 columns, and 5,000 cells; SVG rendering also applies per-table and aggregate primitive/output budgets. Reject invalid table state instead of truncating or reinterpreting it.
 - `create_arc` uses radians, counterclockwise from +X.
 - `reproject_point` and `reproject_points` use `proj4`; `transform_coords` remains metadata-driven local/world conversion.
-- DWG import depends on LibreDWG `dwg2dxf`. DWG export depends on `dxf2dwg` and the internal DXF writer's compatibility.
+- DWG import depends on LibreDWG `dwg2dxf`. DWG export depends on `dxf2dwg` and the internal DXF writer's compatibility. `dwg_tools_status` refreshes both PATH lookups. Import and export reuse their most recent lookup for up to 30 seconds and clear it if the converter disappears or becomes inaccessible before launch.

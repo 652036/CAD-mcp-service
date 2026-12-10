@@ -24,6 +24,11 @@ import { computeBBox, entitiesToSvg } from "../src/tools/preview/svgPreview.js";
 import { buildPdfFromSvg, resolveSheetMediaBox } from "../src/utils/pdfWriter.js";
 import { TABLE_LIMITS } from "../src/utils/tableLimits.js";
 
+function assertDwgBinaryPath(actual: string | null | undefined, expected: string, message?: string) {
+  const normalizeCase = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+  assert.equal(actual == null ? actual : normalizeCase(actual), normalizeCase(expected), message);
+}
+
 const REPO_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const PARENT_DIR = path.resolve(REPO_DIR, "..");
 const HIWIN_DXF = path.join(PARENT_DIR, "HIWIN-HGH25CA-HGR25R.dxf");
@@ -1337,8 +1342,8 @@ test("PERF: detectDwgTools caches PATH lookups, deduplicates dirs, skips directo
     process.env.PATH = [dirA, dirA, dirB, dirB].join(path.delimiter);
     accessCount = 0;
     const cold = await detectDwgTools();
-    assert.equal(cold.dwg2dxf, binBDwg2dxf, "Should skip directory match in dirA and find file in dirB");
-    assert.equal(cold.dxf2dwg, binBDxf2dwg);
+    assertDwgBinaryPath(cold.dwg2dxf, binBDwg2dxf, "Should skip directory match in dirA and find file in dirB");
+    assertDwgBinaryPath(cold.dxf2dwg, binBDxf2dwg);
     assert.equal(spawnMock.mock.callCount(), 0, "detectDwgTools must not spawn which/where subprocesses");
     const coldAccessCount = accessCount;
     assert.ok(coldAccessCount > 0, "Cold lookup should probe filesystem");
@@ -1351,8 +1356,8 @@ test("PERF: detectDwgTools caches PATH lookups, deduplicates dirs, skips directo
     const warmStart = performance.now();
     for (let i = 0; i < 9; i++) {
       const hit = await detectDwgTools();
-      assert.equal(hit.dwg2dxf, binBDwg2dxf);
-      assert.equal(hit.dxf2dwg, binBDxf2dwg);
+      assertDwgBinaryPath(hit.dwg2dxf, binBDwg2dxf);
+      assertDwgBinaryPath(hit.dxf2dwg, binBDxf2dwg);
     }
     const warmElapsedMs = performance.now() - warmStart;
     assert.equal(accessCount, coldAccessCount, "Warm cache hits must not call fs.access");
@@ -1362,8 +1367,8 @@ test("PERF: detectDwgTools caches PATH lookups, deduplicates dirs, skips directo
     // Mutating PATH must immediately use a new cache key
     process.env.PATH = [dirC, dirB].join(path.delimiter);
     const updated = await detectDwgTools();
-    assert.equal(updated.dwg2dxf, binCDwg2dxf);
-    assert.equal(updated.dxf2dwg, binBDxf2dwg);
+    assertDwgBinaryPath(updated.dwg2dxf, binCDwg2dxf);
+    assertDwgBinaryPath(updated.dxf2dwg, binBDxf2dwg);
     assert.ok(accessCount > coldAccessCount, "PATH change must trigger fresh probe");
 
     // Mutating PATHEXT must also produce a new cache key
@@ -1491,7 +1496,7 @@ test("PERF: withDwgTool probes only the required binary, expires negative-miss T
     const baseNow = origNow();
     Date.now = () => baseNow + 31_000;
     const afterTtl = await detectDwgTools();
-    assert.equal(afterTtl.dwg2dxf, installedBin, "Expired negative miss should re-probe and find newly installed binary");
+    assertDwgBinaryPath(afterTtl.dwg2dxf, installedBin, "Expired negative miss should re-probe and find newly installed binary");
 
     // 4. ENOENT eviction: removing a cached binary evicts its cache entry when runConverter fails with ENOENT
     if (process.platform !== "win32") {
@@ -1505,12 +1510,60 @@ test("PERF: withDwgTool probes only the required binary, expires negative-miss T
 
       const afterEvict = await detectDwgTools();
       assert.equal(afterEvict.dwg2dxf, undefined, "ENOENT in runConverter must evict stale cached binary path");
+      await writeFile(installedBin, "stub", { mode: 0o755 });
+      await detectDwgTools({ refresh: true });
     }
+
+    await rm(installedBin);
+    const cachedHit = await detectDwgTools();
+    assertDwgBinaryPath(cachedHit.dwg2dxf, installedBin, "The warm path should retain the cached hit until expiry");
+    Date.now = () => baseNow + 62_000;
+    assert.equal((await detectDwgTools()).dwg2dxf, undefined, "Expired positive hits must recheck the filesystem");
   } finally {
     Date.now = origNow;
     accessMock.mock.restore();
     syncBuiltinESMExports();
     process.env.PATH = origPath;
+    await ctx.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("dwg_tools_status refreshes installed converters in PATH order without an environment change", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "cad-dwg-status-"));
+  const originalPath = process.env.PATH;
+  const ctx = await createConnectedClient();
+  try {
+    const first = path.join(root, "first");
+    const second = path.join(root, "second");
+    await Promise.all([mkdir(first), mkdir(second)]);
+    process.env.PATH = [first, second].join(path.delimiter);
+    const ext = process.platform === "win32" ? ".exe" : "";
+    const preferredImporter = path.join(first, `dwg2dxf${ext}`);
+    const fallbackImporter = path.join(second, `dwg2dxf${ext}`);
+    const exporter = path.join(second, `dxf2dwg${ext}`);
+    const status = async () => (await ctx.callTool("dwg_tools_status", {})).data;
+
+    assert.equal((await status()).available, false);
+    await writeFile(fallbackImporter, "stub", { mode: 0o755 });
+    await writeFile(exporter, "stub", { mode: 0o755 });
+    const installed = await status();
+    assert.equal(installed.available, true);
+    assertDwgBinaryPath(installed.dwg2dxf, fallbackImporter);
+    assertDwgBinaryPath(installed.dxf2dwg, exporter);
+
+    await writeFile(preferredImporter, "stub", { mode: 0o755 });
+    assertDwgBinaryPath((await status()).dwg2dxf, preferredImporter);
+    await rm(preferredImporter);
+    assertDwgBinaryPath((await status()).dwg2dxf, fallbackImporter);
+    await rm(fallbackImporter);
+    const removed = await status();
+    assert.equal(removed.available, false);
+    assert.equal(removed.dwg2dxf, null);
+    assert.equal((await detectDwgTools()).dwg2dxf, undefined);
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
     await ctx.close();
     await rm(root, { recursive: true, force: true });
   }

@@ -1,10 +1,9 @@
 import type { NewEntity2D } from "../core/types.js";
 
 /** Slice-based RFC 4180 CSV parser (avoids char-by-char string concat). */
-function parseCsvMatrix(text: string): string[][] {
+function* scanCsvRows(text: string): Generator<string[]> {
   const input = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
   const len = input.length;
-  const rows: string[][] = [];
   let row: string[] = [];
   let i = 0;
 
@@ -54,7 +53,7 @@ function parseCsvMatrix(text: string): string[][] {
     row.push(field);
 
     if (i >= len) {
-      if (!(row.length === 1 && row[0] === "")) rows.push(row);
+      if (!(row.length === 1 && row[0] === "")) yield row;
       break;
     }
     const sep = input.charCodeAt(i);
@@ -62,16 +61,15 @@ function parseCsvMatrix(text: string): string[][] {
       i++;
       if (i === len) {
         row.push("");
-        rows.push(row);
+        yield row;
       }
     } else {
       if (sep === 13 && i + 1 < len && input.charCodeAt(i + 1) === 10) i += 2;
       else i++;
-      if (!(row.length === 1 && row[0] === "")) rows.push(row);
+      if (!(row.length === 1 && row[0] === "")) yield row;
       row = [];
     }
   }
-  return rows;
 }
 
 export type CsvPointImportOptions = {
@@ -84,15 +82,15 @@ export type CsvPointImportOptions = {
 };
 
 export function parseCsvRows(text: string): Array<Record<string, string>> {
-  const matrix = parseCsvMatrix(text);
-  if (matrix.length === 0) return [];
-  const headers = matrix[0];
-  const out = new Array<Record<string, string>>(matrix.length - 1);
-  for (let r = 1; r < matrix.length; r++) {
-    const vals = matrix[r];
+  const rows = scanCsvRows(text);
+  const first = rows.next();
+  if (first.done) return [];
+  const headers = first.value;
+  const out: Array<Record<string, string>> = [];
+  for (const vals of rows) {
     const obj: Record<string, string> = {};
     for (let c = 0; c < headers.length; c++) obj[headers[c]] = vals[c] ?? "";
-    out[r - 1] = obj;
+    out.push(obj);
   }
   return out;
 }
@@ -107,9 +105,10 @@ export function parseCsvPointsWithStats(
   text: string,
   options: CsvPointImportOptions = {},
 ): CsvPointParseResult {
-  const matrix = parseCsvMatrix(text);
-  if (matrix.length <= 1) return { entities: [], skipped: 0, totalRows: 0 };
-  const headers = matrix[0];
+  const rows = scanCsvRows(text);
+  const first = rows.next();
+  if (first.done) return { entities: [], skipped: 0, totalRows: 0 };
+  const headers = first.value;
   const xColumn = options.xColumn ?? "x";
   const yColumn = options.yColumn ?? "y";
   const zColumn = options.zColumn;
@@ -130,10 +129,10 @@ export function parseCsvPointsWithStats(
 
   const entities: NewEntity2D[] = [];
   let skipped = 0;
-  const totalRows = matrix.length - 1;
+  let totalRows = 0;
 
-  for (let r = 1; r < matrix.length; r++) {
-    const vals = matrix[r];
+  for (const vals of rows) {
+    totalRows++;
     const rawX = xIdx >= 0 ? vals[xIdx] : undefined;
     const rawY = yIdx >= 0 ? vals[yIdx] : undefined;
     if (!rawX || !rawY) {

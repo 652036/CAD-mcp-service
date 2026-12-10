@@ -22,11 +22,11 @@ type Matrix2D = [number, number, number, number, number, number];
 type InputArgs = { content?: string; path?: string; encoding?: "utf8" | "base64" };
 type DwgToolName = "dwg2dxf" | "dxf2dwg";
 type DwgToolBinaries = { dwg2dxf?: string; dxf2dwg?: string };
-type DwgToolCacheEntry = { value: string | undefined; expiresAt?: number };
+type DwgToolCacheEntry = { value: string | undefined; expiresAt: number };
 
 const PATH_PROBE_BATCH_SIZE = 8;
 const DWG_TOOL_CACHE_MAX_ENTRIES = 32;
-const DWG_TOOL_MISS_TTL_MS = 30_000;
+const DWG_TOOL_CACHE_TTL_MS = 30_000;
 const dwgToolCache = new Map<string, DwgToolCacheEntry>();
 const dwgToolInFlight = new Map<string, Promise<string | undefined>>();
 
@@ -365,7 +365,7 @@ function runConverter(binary: string, inputPath: string, outputPath: string): Pr
     p.stdout.on("data", (c) => (stdout += c.toString()));
     p.stderr.on("data", (c) => (stderr += c.toString()));
     p.on("error", (err: NodeJS.ErrnoException) => {
-      if (err?.code === "ENOENT") evictCachedDwgBinary(binary);
+      if (err.code === "ENOENT" || err.code === "ENOTDIR" || err.code === "EACCES") evictCachedDwgBinary(binary);
       reject(err);
     });
     p.on("close", (code) => code === 0 ? resolve() : reject(new Error(`${path.basename(binary)} exited with code ${code}: ${stderr.trim() || stdout.trim()}`)));
@@ -375,7 +375,7 @@ function runConverter(binary: string, inputPath: string, outputPath: string): Pr
 function getDwgToolCacheKey(name: DwgToolName): string {
   const pathEnv = process.env.PATH ?? process.env.Path ?? "";
   const pathExtEnv = process.env.PATHEXT ?? "";
-  return `${process.platform}\0${pathEnv}\0${pathExtEnv}\0${name}`;
+  return `${process.platform}\0${process.cwd()}\0${pathEnv}\0${pathExtEnv}\0${name}`;
 }
 
 function setDwgToolCacheEntry(key: string, value: string | undefined): void {
@@ -387,7 +387,7 @@ function setDwgToolCacheEntry(key: string, value: string | undefined): void {
   }
   dwgToolCache.set(key, {
     value,
-    expiresAt: value === undefined ? Date.now() + DWG_TOOL_MISS_TTL_MS : undefined,
+    expiresAt: Date.now() + DWG_TOOL_CACHE_TTL_MS,
   });
 }
 
@@ -442,7 +442,7 @@ async function findExecutableInPath(name: string): Promise<string | undefined> {
   const fullPaths: string[] = [];
   for (const dir of dirs) {
     for (const c of cands) {
-      fullPaths.push(path.join(dir, c));
+      fullPaths.push(path.resolve(dir, c));
     }
   }
 
@@ -455,20 +455,20 @@ async function findExecutableInPath(name: string): Promise<string | undefined> {
   return undefined;
 }
 
-async function detectDwgTool(name: DwgToolName): Promise<string | undefined> {
+async function detectDwgTool(name: DwgToolName, refresh = false): Promise<string | undefined> {
   const key = getDwgToolCacheKey(name);
-  const cached = dwgToolCache.get(key);
+  const pending = dwgToolInFlight.get(key);
+  if (pending) return pending;
+
+  const cached = refresh ? undefined : dwgToolCache.get(key);
   if (cached) {
-    if (cached.expiresAt === undefined || cached.expiresAt > Date.now()) {
+    if (cached.expiresAt > Date.now()) {
       dwgToolCache.delete(key);
       dwgToolCache.set(key, cached);
       return cached.value;
     }
     dwgToolCache.delete(key);
   }
-
-  const pending = dwgToolInFlight.get(key);
-  if (pending) return pending;
 
   const lookup = (async () => {
     try {
@@ -483,10 +483,10 @@ async function detectDwgTool(name: DwgToolName): Promise<string | undefined> {
   return lookup;
 }
 
-export async function detectDwgTools(): Promise<DwgToolBinaries> {
+export async function detectDwgTools({ refresh = false }: { refresh?: boolean } = {}): Promise<DwgToolBinaries> {
   const [dwg2dxf, dxf2dwg] = await Promise.all([
-    detectDwgTool("dwg2dxf"),
-    detectDwgTool("dxf2dwg"),
+    detectDwgTool("dwg2dxf", refresh),
+    detectDwgTool("dxf2dwg", refresh),
   ]);
   const out: DwgToolBinaries = {};
   if (dwg2dxf) out.dwg2dxf = dwg2dxf;
@@ -653,7 +653,7 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
     description: "Report whether LibreDWG's `dwg2dxf` / `dxf2dwg` binaries are available on PATH so import_dwg / export_dwg can actually convert. Returns the resolved binary paths when present.",
     inputSchema: {},
   }, async () => {
-    const tools = await detectDwgTools(), available = Boolean(tools.dwg2dxf && tools.dxf2dwg);
+    const tools = await detectDwgTools({ refresh: true }), available = Boolean(tools.dwg2dxf && tools.dxf2dwg);
     return mcpJson({ success: true, data: { available, dwg2dxf: tools.dwg2dxf ?? null, dxf2dwg: tools.dxf2dwg ?? null, install_hint: available ? undefined : getDwgInstallHint() } });
   });
 }

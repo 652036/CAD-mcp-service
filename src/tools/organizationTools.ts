@@ -210,8 +210,7 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
     "select_group",
     { description: "Return live entities in a group.", inputSchema: { group_id: idStr } },
     async ({ group_id }) => {
-      const existingIds = new Set(sceneGraph.listEntities().map((e) => e.id));
-      const group = org.pruneGroupEntities(group_id, existingIds);
+      const group = org.pruneGroupEntities(group_id, (id) => sceneGraph.getEntityRef(id) !== undefined);
       return group
         ? mcpJson({ success: true, entity_ids: group.entityIds, data: { group } })
         : mcpJson({ success: false, error: `Group not found: ${group_id}` });
