@@ -50,7 +50,7 @@
 
 `register_crs_definition` accepts positive EPSG numbers (with or without the `EPSG:` prefix) and qualified identifiers such as `CUSTOM:LOCAL_GRID`. Reprojection still accepts full proj4 definitions as inputs.
 
-`render_raster_layer_png` defaults to at most 1024 pixels per side and allows a maximum of 4096 pixels per side and 16,777,216 output pixels. The GeoTIFF reader also checks the estimated source window and decoded block sizes against a 128 MiB limit before reading raster pixels. Crop or downsample larger GeoTIFFs before previewing them.
+`render_raster_layer_png` defaults to at most 1024 pixels per side and allows a maximum of 4096 pixels per side and 16,777,216 output pixels. Each GeoTIFF operation reads at most 128 MiB from disk, including metadata. Before decoding a preview, the reader checks the encoded ranges for all selected blocks, limits the combined estimated decoded block and native window storage to 128 MiB, and allows up to 16,384 block and band combinations. Crop or downsample larger GeoTIFFs before previewing them.
 
 Polygon area tools allow up to one million candidate edge pairs per ring during self-intersection checks.
 

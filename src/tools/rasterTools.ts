@@ -2,17 +2,16 @@ import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { fromFile, type GeoTIFFImage } from "geotiff";
 import sharp from "sharp";
 import { MAX_PREVIEW_DIMENSION, validatePreviewDimensions } from "../core/Renderer.js";
 import type { CadSession } from "../session/index.js";
 import { toolError } from "../utils/common.js";
+import { validateGeoTiffPreviewRead, withGeoTiffImage } from "../utils/geoTiffRead.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { mcpJson } from "./mcpJson.js";
 
 const DEFAULT_RASTER_PREVIEW_DIMENSION = 1024;
-const MAX_RASTER_SOURCE_BYTES = 128 * 1024 * 1024;
 
 type GeoTiffSummary = {
   path: string; width: number; height: number; samplesPerPixel: number;
@@ -49,19 +48,6 @@ function isNoDataValue(v: number, noData: number | null): boolean {
   if (!Number.isFinite(v)) return true;
   if (noData === null || !Number.isFinite(noData)) return false;
   return Math.abs(v - noData) <= Math.max(1e-6, Math.abs(noData) * 1e-6);
-}
-
-async function withGeoTiffImage<T>(
-  filePath: string,
-  callback: (image: GeoTIFFImage) => Promise<T> | T,
-): Promise<T> {
-  const tiff = await fromFile(filePath);
-  try {
-    const image = await tiff.getImage();
-    return await callback(image);
-  } finally {
-    await tiff.close();
-  }
 }
 
 async function loadGeoTiffSummary(filePath: string): Promise<GeoTiffSummary> {
@@ -108,25 +94,10 @@ function makeBandStretch(band: ArrayLike<number>, noData: number | null) {
 }
 
 async function decodeGeoTiffToPng(filePath: string, maxWidth: number, maxHeight: number) {
-  const { outW, outH, noData, samplesPerPixel, raster } = await withGeoTiffImage(filePath, async (image) => {
+  const { outW, outH, noData, samplesPerPixel, raster } = await withGeoTiffImage(filePath, async (image, source) => {
+    const samples = await validateGeoTiffPreviewRead(image, source);
     const fullW = image.getWidth(), fullH = image.getHeight();
     const samplesPerPixel = image.getSamplesPerPixel();
-    const blockW = image.getTileWidth(), blockH = image.getTileHeight();
-    if (![fullW, fullH, samplesPerPixel, blockW, blockH].every((n) => Number.isSafeInteger(n) && n > 0)) {
-      throw new Error("Invalid GeoTIFF dimensions or sample count.");
-    }
-
-    const samples = samplesPerPixel >= 3 ? [0, 1, 2] : [0];
-    const sampleBytes = samples.reduce((total, sample) => total + image.getArrayForSample(sample, 0).BYTES_PER_ELEMENT, 0);
-    const blockBytes = Math.max(sampleBytes, image.getBytesPerPixel());
-    if (!Number.isSafeInteger(blockBytes) || blockBytes <= 0) {
-      throw new Error("Invalid GeoTIFF sample size.");
-    }
-    // GeoTIFF reads the full source window before resampling it to the preview size.
-    if (fullW > Math.floor(MAX_RASTER_SOURCE_BYTES / fullH / sampleBytes) ||
-        blockW > Math.floor(MAX_RASTER_SOURCE_BYTES / blockH / blockBytes)) {
-      throw new Error("GeoTIFF preview exceeds the 128 MiB source read limit. Use a cropped or downsampled GeoTIFF.");
-    }
 
     const scale = Math.min(maxWidth / fullW, maxHeight / fullH, 1);
     const outW = Math.max(1, Math.floor(fullW * scale)), outH = Math.max(1, Math.floor(fullH * scale));
