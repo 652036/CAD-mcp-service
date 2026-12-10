@@ -360,6 +360,207 @@ export class PersistentPowerShellWorker {
 const nonempty = (v: string | undefined, name: string, max = 1024) => { if (v !== undefined && (!v.trim() || v.length > max || v.includes("\0"))) throw new Error(`INVALID_ARGUMENT: ${name} must contain 1..${max} characters and no NUL.`); };
 const intRange = (v: number, name: string, min: number, max: number) => { if (!Number.isInteger(v) || v < min || v > max) throw new Error(`INVALID_ARGUMENT: ${name} must be ${min}..${max}.`); };
 
+export const ALLOWED_AUTOCAD_COMMANDS: ReadonlySet<string> = new Set([
+  // View / navigation / display
+  "ZOOM", "Z", "PAN", "P", "REGEN", "RE", "REGENALL", "REA",
+  "REDRAW", "R", "REDRAWALL", "VIEW", "VPOINT", "PLAN", "UCS", "VPORTS",
+  // Drawing / geometry
+  "LINE", "L", "PLINE", "PL", "POLYLINE", "LWPOLYLINE",
+  "CIRCLE", "C", "ARC", "A", "RECTANG", "RECTANGLE", "REC",
+  "POLYGON", "POL", "ELLIPSE", "EL", "SPLINE", "SPL", "POINT", "PO",
+  "XLINE", "XL", "RAY", "HATCH", "H", "BHATCH",
+  "TEXT", "DTEXT", "MTEXT", "T", "MT",
+  "DONUT", "DO", "SOLID", "REGION", "BOUNDARY", "BO",
+  "3DPOLY", "BOX", "SPHERE", "CYLINDER", "CONE", "WEDGE", "TORUS",
+  "EXTRUDE", "REVOLVE", "SWEEP", "LOFT", "UNION", "SUBTRACT", "INTERSECT",
+  // Modify / editing
+  "ERASE", "E", "MOVE", "M", "COPY", "CO", "CP",
+  "ROTATE", "RO", "SCALE", "SC", "MIRROR", "MI",
+  "OFFSET", "O", "TRIM", "TR", "EXTEND", "EX",
+  "FILLET", "F", "CHAMFER", "CHA", "STRETCH", "S",
+  "BREAK", "BR", "JOIN", "J", "EXPLODE", "X",
+  "ARRAY", "AR", "PEDIT", "PE", "ALIGN", "AL",
+  "LENGTHEN", "LEN", "DIVIDE", "DIV", "MEASURE", "ME", "OVERKILL",
+  // Layers / properties / blocks / dimensions
+  "LAYER", "LA", "CLAYER", "COLOR", "COL",
+  "LINETYPE", "LTYPE", "LT", "LWEIGHT", "LW",
+  "CHPROP", "CHANGE", "MATCHPROP", "MA", "PROPERTIES",
+  "BLOCK", "B", "INSERT", "I",
+  "DIM", "DIMLINEAR", "DIMALIGNED", "DIMRADIUS", "DIMDIAMETER", "DIMANGULAR",
+  "DIMARC", "DIMCONTINUE", "DIMBASELINE", "QDIM", "LEADER", "MLEADER",
+  // History / maintenance / inquiry / settings
+  "UNDO", "U", "REDO", "MREDO", "PURGE", "PU", "AUDIT",
+  "DIST", "DI", "AREA", "AA", "ID", "LIST", "LI",
+  "UNITS", "UN", "LIMITS", "GRID", "SNAP", "ORTHO", "OSNAP", "OS",
+  "QSAVE", "SAVE", "MSPACE", "MS", "PSPACE", "PS", "LAYOUT", "MVIEW", "MV",
+]);
+
+export const BLOCKED_AUTOCAD_COMMANDS: ReadonlySet<string> = new Set([
+  "SHELL", "SH", "STARTAPP", "AI_STARTAPP",
+  "APPLOAD", "AP", "NETLOAD", "ARX", "SCRIPT", "SCR",
+  "VBARUN", "VBAIDE", "VBALOAD", "VBASTMT", "VBAMAN", "VBAUNLOAD",
+  "CUI", "CUILOAD", "CUIUNLOAD", "MENULOAD", "MENUUNLOAD", "MENU",
+  "SYSWINDOWS", "VLISP", "VLIDE",
+  "BROWSER", "GOTOURL", "OPENURL", "INSERTURL",
+  "SETVAR", "REINIT", "SECURELOAD", "TRUSTEDPATHS", "TRUSTEDDOMAINS",
+  "QUIT", "EXIT", "DOS",
+]);
+
+const SAFE_PROMPT_OPTIONS: ReadonlySet<string> = new Set([
+  "ALL", "EXTENTS", "PREVIOUS", "WINDOW", "CENTER", "OBJECT", "SCALE", "DYNAMIC",
+  "YES", "NO", "Y", "N", "ON", "OFF", "MAKE", "SET", "NEW", "FREEZE", "THAW",
+  "LOCK", "UNLOCK", "CLOSE", "WIDTH", "LENGTH", "DIAMETER", "RADIUS",
+  "2P", "3P", "TTR", "REFERENCE", "MULTIPLE", "THROUGH", "LAST", "CROSSING",
+  "FENCE", "W", "D", "K", "G", "V", "Q",
+]);
+
+const COORD_OR_NUMBER_RE = /^[@#]?[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[,<][-+]?(?:\d+(?:\.\d+)?|\.\d+)){0,2}$/;
+const EXPLICIT_CMD_PREFIX_RE = /^(?:'|_[.-]|[.-]_|\.[A-Za-z_])/;
+
+function normalizeCommandToken(raw: string): string {
+  return raw.replace(/^['_.-]+/, "").toUpperCase();
+}
+
+function getExtraAllowedCommands(): Set<string> {
+  const extra = new Set<string>();
+  const raw = process.env.CAD_MCP_AUTOCAD_EXTRA_COMMANDS;
+  if (!raw) return extra;
+  for (const part of raw.split(",")) {
+    const norm = normalizeCommandToken(part.trim());
+    if (norm && /^[A-Z0-9_-]+$/.test(norm) && !BLOCKED_AUTOCAD_COMMANDS.has(norm)) {
+      extra.add(norm);
+    }
+  }
+  return extra;
+}
+
+type ParsedToken =
+  | { kind: "quoted"; raw: string }
+  | { kind: "unquoted"; raw: string }
+  | { kind: "boundary" };
+
+export function validateAutoCadCommand(command: string): void {
+  nonempty(command, "command", 16000);
+
+  const lines: ParsedToken[][] = [[]];
+  let i = 0;
+  while (i < command.length) {
+    const ch = command[i];
+    if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && command[i + 1] === "\n") i += 1;
+      lines.push([]);
+      i += 1;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      i += 1;
+      continue;
+    }
+    if (ch === "\x03" || ch === "\x1b" || ch === ";") {
+      lines[lines.length - 1].push({ kind: "boundary" });
+      i += 1;
+      continue;
+    }
+    if (ch === "(" || ch === ")") {
+      throw new Error("INVALID_ARGUMENT: AutoLISP expressions are not permitted in AutoCAD commands.");
+    }
+    if (ch === '"') {
+      const start = i;
+      i += 1;
+      let closed = false;
+      while (i < command.length) {
+        const qch = command[i];
+        if (qch === "\r" || qch === "\n" || qch === "\x03" || qch === "\x1b") {
+          throw new Error("INVALID_ARGUMENT: Control or newline characters are not permitted inside quoted AutoCAD command arguments.");
+        }
+        if (qch === '"') {
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        throw new Error("INVALID_ARGUMENT: Unterminated double-quoted string in AutoCAD command.");
+      }
+      lines[lines.length - 1].push({ kind: "quoted", raw: command.slice(start, i) });
+      continue;
+    }
+
+    // Unquoted token: scan until whitespace, newline, quote, paren, or boundary char
+    const start = i;
+    while (i < command.length) {
+      const uch = command[i];
+      if (uch === " " || uch === "\t" || uch === "\r" || uch === "\n" || uch === "\x03" || uch === "\x1b" || uch === ";" || uch === '"') {
+        break;
+      }
+      if (uch === "(" || uch === ")") {
+        throw new Error("INVALID_ARGUMENT: AutoLISP expressions are not permitted in AutoCAD commands.");
+      }
+      i += 1;
+    }
+    const raw = command.slice(start, i);
+    // Split on ^C cancel sequences (case-insensitive) so ^C^CSHELL resets to command-start
+    const parts = raw.split(/\^c/i);
+    for (let p = 0; p < parts.length; p++) {
+      if (p > 0) lines[lines.length - 1].push({ kind: "boundary" });
+      if (parts[p].length > 0) {
+        lines[lines.length - 1].push({ kind: "unquoted", raw: parts[p] });
+      }
+    }
+  }
+
+  const extraAllowed = getExtraAllowedCommands();
+  const isAllowed = (cmd: string) =>
+    !BLOCKED_AUTOCAD_COMMANDS.has(cmd) && (ALLOWED_AUTOCAD_COMMANDS.has(cmd) || extraAllowed.has(cmd));
+
+  let expectCommand = true;
+  for (const tokens of lines) {
+    if (tokens.length === 0) {
+      // Blank line terminates an active multi-step command
+      expectCommand = true;
+      continue;
+    }
+    for (let idx = 0; idx < tokens.length; idx++) {
+      const tok = tokens[idx];
+      if (tok.kind === "boundary") {
+        expectCommand = true;
+        continue;
+      }
+      if (expectCommand) {
+        if (tok.kind !== "unquoted") {
+          throw new Error(`INVALID_ARGUMENT: Expected an allowlisted AutoCAD command name, got ${tok.raw}.`);
+        }
+        const norm = normalizeCommandToken(tok.raw);
+        if (!norm || !isAllowed(norm)) {
+          throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is not permitted by the drafting command allowlist.`);
+        }
+        expectCommand = false;
+        continue;
+      }
+
+      if (tok.kind === "quoted") continue;
+
+      const norm = normalizeCommandToken(tok.raw);
+      if (BLOCKED_AUTOCAD_COMMANDS.has(norm)) {
+        throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is blocked for security reasons.`);
+      }
+      if (EXPLICIT_CMD_PREFIX_RE.test(tok.raw)) {
+        if (!norm || !isAllowed(norm)) {
+          throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is not permitted by the drafting command allowlist.`);
+        }
+        continue;
+      }
+      if (idx === 0) {
+        // First token on a continuation line must be an allowlisted command, coordinate/number, or safe prompt option
+        if (!isAllowed(norm) && !COORD_OR_NUMBER_RE.test(tok.raw) && !SAFE_PROMPT_OPTIONS.has(norm)) {
+          throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is not permitted by the drafting command allowlist.`);
+        }
+      }
+    }
+  }
+}
+
 export class AutoCadComBridge {
   private target: AutoCadTarget | null = null;
   private queue: Promise<unknown> = Promise.resolve();
@@ -428,7 +629,7 @@ export class AutoCadComBridge {
   }
   sendCommand(command: string, options: AutoCadCommandOptions = {}): Promise<AutoCadCommandResult> {
     return this.enqueue(() => {
-      nonempty(command, "command", 16000); nonempty(options.document, "document", 4096);
+      validateAutoCadCommand(command); nonempty(options.document, "document", 4096);
       const timeoutMs = options.timeoutMs ?? 10000; intRange(timeoutMs, "timeoutMs", 1000, 30000);
       const cancelActive = options.cancelActive ?? options.cancel_active;
       return this.runJson("command", {

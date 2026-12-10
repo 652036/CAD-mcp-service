@@ -64,7 +64,7 @@ For the repository verification scripts, create local `mcp.config.json` by copyi
 - Use read/query/status tools first, then edit tools only when the user asks for changes.
 - Wrap multi-step CAD edits in transactions when practical: `begin_transaction`, edit tools, then `commit_transaction`; use `rollback_transaction` if a later step fails.
 - Use `push_undo_checkpoint` before risky modifications.
-- Treat `autocad_send_command` as live AutoCAD document mutation. Use it only within the user's authorized live AutoCAD task, after checking status and deliberately selecting the target. Existing authorization does not require repeated confirmation.
+- Treat `autocad_send_command` as live AutoCAD document mutation. Only allowlisted CAD drafting/view commands are permitted; AutoLISP expressions and OS/script/plugin commands (`SHELL`, `SH`, `APPLOAD`, `NETLOAD`, `SCRIPT`, etc.) are blocked. Use it only within the user's authorized live AutoCAD task, after checking status and deliberately selecting the target. Existing authorization does not require repeated confirmation.
 - Remember the in-memory CAD session and live AutoCAD COM bridge are separate workflows. Do not assume objects created in one appear in the other.
 - AutoCAD COM attaches to a running AutoCAD instance. If AutoCAD is started from an elevated process, the MCP host usually needs the same Windows privilege/integrity level to see it.
 - Use `autocad_list_documents` to discover COM-reachable applications and documents, then `autocad_attach` to pin the selected window/process/document. Discovery does not guarantee every process of the same AutoCAD version is reachable. Never substitute a different window after a target-unavailable error.

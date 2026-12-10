@@ -186,6 +186,40 @@ function Get-Status($app, $doc, $identity) {
     isQuiescent = $isQuiescent; commandActive = $commandActive; bound = $null -ne $request.target
   }
 }
+function Assert-SafeAutoCadCommand($raw) {
+  if ([string]::IsNullOrWhiteSpace($raw)) { Fail 'INVALID_ARGUMENT' 'AutoCAD command must not be empty.' }
+  $blocked = @(
+    'SHELL','SH','STARTAPP','AI_STARTAPP','APPLOAD','AP','NETLOAD','ARX','SCRIPT','SCR',
+    'VBARUN','VBAIDE','VBALOAD','VBASTMT','VBAMAN','VBAUNLOAD',
+    'CUI','CUILOAD','CUIUNLOAD','MENULOAD','MENUUNLOAD','MENU','SYSWINDOWS',
+    'VLISP','VLIDE','BROWSER','GOTOURL','OPENURL','INSERTURL',
+    'SETVAR','REINIT','SECURELOAD','TRUSTEDPATHS','TRUSTEDDOMAINS','QUIT','EXIT','DOS'
+  )
+  $sb = New-Object System.Text.StringBuilder
+  $inQuote = $false
+  for ($i = 0; $i -lt $raw.Length; $i++) {
+    $ch = $raw[$i]
+    if ($inQuote) {
+      if ($ch -eq [char]13 -or $ch -eq [char]10 -or $ch -eq [char]3 -or $ch -eq [char]27) {
+        Fail 'INVALID_ARGUMENT' 'Control or newline characters are not permitted inside quoted AutoCAD command arguments.'
+      }
+      if ($ch -eq '"') { $inQuote = $false; [void]$sb.Append(' ') }
+      continue
+    }
+    if ($ch -eq '"') { $inQuote = $true; [void]$sb.Append(' '); continue }
+    if ($ch -eq '(' -or $ch -eq ')') { Fail 'INVALID_ARGUMENT' 'AutoLISP expressions are not permitted in AutoCAD commands.' }
+    [void]$sb.Append($ch)
+  }
+  if ($inQuote) { Fail 'INVALID_ARGUMENT' 'Unterminated double-quoted string in AutoCAD command.' }
+  $unquoted = [regex]::Replace($sb.ToString(), '(?i)\^c', ' ')
+  foreach ($tok in ($unquoted -split '[\s;\x03\x1b]+')) {
+    if ([string]::IsNullOrEmpty($tok)) { continue }
+    $norm = ($tok -replace "^['_.-]+", '').ToUpperInvariant()
+    if ($blocked -contains $norm) {
+      Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok + "' is blocked for security reasons.")
+    }
+  }
+}
 `;
 
 const CAD_MCP_WINDOW_ADD_TYPE = String.raw`  if (-not ('CadMcpWindow' -as [type])) {
@@ -320,6 +354,7 @@ const AUTOCAD_REQUEST_DISPATCH_BODY = String.raw`  $apps = Get-AutoCadApps
           if (!$ready -or $cmdB -ne 0) { Fail 'AUTOCAD_BUSY' 'AutoCAD is busy or awaiting input. Finish or cancel the current command in AutoCAD (or pass cancelActive: true) before sending another.' }
         }
         $txt = [string]$params.command
+        Assert-SafeAutoCadCommand $txt
         if (!$txt.EndsWith([string][char]13) -and !$txt.EndsWith([string][char]10) -and !$txt.EndsWith(' ') -and !$txt.EndsWith([string][char]3) -and !$txt.EndsWith([string][char]27)) { $txt += [char]13 }
         if ($cancel -and !$txt.StartsWith([string][char]3)) { $txt = ([string][char]3 + [string][char]3) + $txt }
         try { $doc.SendCommand($txt) } catch { if (Test-ComBusyError $_) { Fail 'AUTOCAD_BUSY' ('AutoCAD rejected SendCommand (a modal dialog may be blocking input): ' + $_.Exception.Message) }; throw }
