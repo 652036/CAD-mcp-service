@@ -14,6 +14,14 @@ export type SampledProfilePoint = {
 type Point2D = { x: number; y: number };
 const EPS = 1e-9;
 
+export const POLYGON_AREA_LIMITS = Object.freeze({
+  maxSelfIntersectingVertices: 512,
+  maxSelfIntersectingIntersections: 4_096,
+  maxScanlineSlabs: 4_096,
+  maxPolygonBatchEntities: 200,
+  maxIntersectionChecks: 1_000_000,
+});
+
 function shoelaceArea(points: readonly Point2D[]): number {
   const n = points.length;
   if (n < 3) return 0;
@@ -80,6 +88,7 @@ export function isSelfIntersectingPolygon(points: readonly Point2D[]): boolean {
     if (a.y <= b.y) { minY[i] = a.y; maxY[i] = b.y; } else { minY[i] = b.y; maxY[i] = a.y; }
   }
   order.sort((i, j) => minX[i] - minX[j]);
+  let checkedPairs = 0;
   for (let p = 0; p < n; p++) {
     const i = order[p];
     const iMaxX = maxX[i] + EPS;
@@ -88,6 +97,10 @@ export function isSelfIntersectingPolygon(points: readonly Point2D[]): boolean {
     for (let q = p + 1; q < n; q++) {
       const j = order[q];
       if (minX[j] > iMaxX) break; // SAP early exit!
+      checkedPairs += 1;
+      if (checkedPairs > POLYGON_AREA_LIMITS.maxIntersectionChecks) {
+        throw new Error(`Polygon intersection check exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxIntersectionChecks} candidate pairs).`);
+      }
       if (maxY[j] < iMinY || minY[j] > iMaxY) continue;
       const diff = Math.abs(i - j);
       if (diff <= 1 || diff === n - 1) continue; // skip adjacent edges
@@ -110,23 +123,54 @@ export function isSelfIntersectingEntity(entity: Entity): boolean {
 function scanlinePolygonArea(points: readonly Point2D[]): number {
   const n = points.length;
   if (n < 3) return 0;
+  if (n > POLYGON_AREA_LIMITS.maxSelfIntersectingVertices) {
+    throw new Error(
+      `Self-intersecting polygon vertex count (${n}) exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxSelfIntersectingVertices}).`,
+    );
+  }
   const edges: Array<[Point2D, Point2D]> = [];
+  const minX = new Float64Array(n);
+  const maxX = new Float64Array(n);
+  const minY = new Float64Array(n);
+  const maxY = new Float64Array(n);
   const xs: number[] = [];
   for (let i = 0; i < n; i++) {
     const a = points[i], b = points[(i + 1) % n];
     edges.push([a, b]);
+    minX[i] = a.x <= b.x ? a.x : b.x;
+    maxX[i] = a.x <= b.x ? b.x : a.x;
+    minY[i] = a.y <= b.y ? a.y : b.y;
+    maxY[i] = a.y <= b.y ? b.y : a.y;
     xs.push(a.x);
   }
+  let intersectionCount = 0;
   for (let i = 0; i < n; i++) {
-    for (let j = i + 1; j < n; j++) {
+    const iMinX = minX[i] - EPS, iMaxX = maxX[i] + EPS;
+    const iMinY = minY[i] - EPS, iMaxY = maxY[i] + EPS;
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      if (maxX[j] < iMinX || minX[j] > iMaxX || maxY[j] < iMinY || minY[j] > iMaxY) continue;
       const hit = segmentIntersectionPoint(edges[i][0], edges[i][1], edges[j][0], edges[j][1]);
-      if (hit) xs.push(hit.x);
+      if (hit) {
+        intersectionCount++;
+        if (intersectionCount > POLYGON_AREA_LIMITS.maxSelfIntersectingIntersections) {
+          throw new Error(
+            `Self-intersecting polygon intersection count exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxSelfIntersectingIntersections}).`,
+          );
+        }
+        xs.push(hit.x);
+      }
     }
   }
   xs.sort((a, b) => a - b);
   const uniqueXs: number[] = [];
   for (const x of xs) {
     if (uniqueXs.length === 0 || x - uniqueXs[uniqueXs.length - 1] > EPS) uniqueXs.push(x);
+  }
+  if (uniqueXs.length - 1 > POLYGON_AREA_LIMITS.maxScanlineSlabs) {
+    throw new Error(
+      `Self-intersecting polygon slab count (${uniqueXs.length - 1}) exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxScanlineSlabs}).`,
+    );
   }
   let area = 0;
   for (let i = 0; i + 1 < uniqueXs.length; i++) {

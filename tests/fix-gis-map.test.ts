@@ -7,6 +7,7 @@ import path from "node:path";
 import sharp from "sharp";
 import shpwrite from "shp-write";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { MAX_PREVIEW_DIMENSION } from "../src/core/Renderer.js";
 import { CadSession } from "../src/session/CadSession.js";
 import { buildEsriWktForCrs } from "../src/parsers/ShapefileParser.js";
 import { registerGisTools } from "../src/tools/gisTools.js";
@@ -15,6 +16,7 @@ import { registerFieldSurveyTools } from "../src/tools/fieldSurveyTools.js";
 import { registerTerrainAnalysisTools } from "../src/tools/terrainAnalysisTools.js";
 import { registerRasterTools } from "../src/tools/rasterTools.js";
 import { registerMapDrawingTools } from "../src/tools/mapDrawingTools.js";
+import { validateGeoTiffPreviewRead, withGeoTiffImage } from "../src/utils/geoTiffRead.js";
 
 type ToolHandler = (args: Record<string, unknown>) => Promise<{
   content: Array<{ type: string; text: string }>;
@@ -84,9 +86,11 @@ function buildFloat32DemGeoTiff(
   height: number,
   values: number[],
   noDataStr: string,
+  rowsPerStrip = height,
 ): Buffer {
   const pixelBytes = width * height * 4;
   const noDataBuf = Buffer.from(`${noDataStr}\0`, "ascii");
+  const stripCount = Math.ceil(height / rowsPerStrip);
 
   // Tags (sorted ascending by tag ID):
   // 256 ImageWidth (LONG)
@@ -96,15 +100,17 @@ function buildFloat32DemGeoTiff(
   // 262 PhotometricInterpretation (SHORT = 1)
   // 273 StripOffsets (LONG)
   // 277 SamplesPerPixel (SHORT = 1)
-  // 278 RowsPerStrip (LONG = height)
-  // 279 StripByteCounts (LONG = pixelBytes)
+  // 278 RowsPerStrip (LONG)
+  // 279 StripByteCounts (LONG)
   // 339 SampleFormat (SHORT = 3 IEEE float)
   // 42113 GDAL_NODATA (ASCII)
   const tagCount = 11;
   const ifdOffset = 8;
   const ifdSize = 2 + tagCount * 12 + 4;
   const noDataOffset = ifdOffset + ifdSize;
-  const dataOffset = noDataOffset + ((noDataBuf.length + 3) & ~3);
+  const stripOffsetsOffset = noDataOffset + ((noDataBuf.length + 3) & ~3);
+  const stripCountsOffset = stripOffsetsOffset + stripCount * 4;
+  const dataOffset = stripCount === 1 ? stripOffsetsOffset : stripCountsOffset + stripCount * 4;
   const totalSize = dataOffset + pixelBytes;
 
   const buf = Buffer.alloc(totalSize, 0);
@@ -134,15 +140,23 @@ function buildFloat32DemGeoTiff(
   writeTag(258, 3, 1, 32);
   writeTag(259, 3, 1, 1);
   writeTag(262, 3, 1, 1);
-  writeTag(273, 4, 1, dataOffset);
+  writeTag(273, 4, stripCount, stripCount === 1 ? dataOffset : stripOffsetsOffset);
   writeTag(277, 3, 1, 1);
-  writeTag(278, 4, 1, height);
-  writeTag(279, 4, 1, pixelBytes);
+  writeTag(278, 4, 1, rowsPerStrip);
+  writeTag(279, 4, stripCount, stripCount === 1 ? pixelBytes : stripCountsOffset);
   writeTag(339, 3, 1, 3);
   writeTag(42113, 2, noDataBuf.length, noDataOffset);
   buf.writeUInt32LE(0, pos); // next IFD = 0
 
   noDataBuf.copy(buf, noDataOffset);
+  if (stripCount > 1) {
+    const rowBytes = width * 4;
+    for (let strip = 0; strip < stripCount; strip++) {
+      const firstRow = strip * rowsPerStrip;
+      buf.writeUInt32LE(dataOffset + firstRow * rowBytes, stripOffsetsOffset + strip * 4);
+      buf.writeUInt32LE(Math.min(rowsPerStrip, height - firstRow) * rowBytes, stripCountsOffset + strip * 4);
+    }
+  }
   for (let i = 0; i < values.length; i++) {
     buf.writeFloatLE(values[i], dataOffset + i * 4);
   }
@@ -745,6 +759,59 @@ test("HIGH-30 (Raster): render_raster_layer_png excludes GDAL_NODATA from stretc
   }
 });
 
+test("GeoTIFF previews accept bounded dimensions and preserve aspect ratio", async () => {
+  const { call } = createToolHarness();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-raster-preview-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
+  try {
+    const tiffPath = path.join(dir, "preview.tif");
+    await writeFile(tiffPath, buildFloat32DemGeoTiff(8, 4, Array.from({ length: 32 }, (_, i) => i), "-9999"));
+
+    const thumbnail = await call<{ width: number; height: number }>("render_raster_layer_png", {
+      path: tiffPath, max_width: 4, max_height: 4,
+    });
+    assert.equal(thumbnail.success, true);
+    assert.equal(thumbnail.data?.width, 4);
+    assert.equal(thumbnail.data?.height, 2);
+
+    const fullSize = await call<{ width: number; height: number }>("render_raster_layer_png", {
+      path: tiffPath, max_width: MAX_PREVIEW_DIMENSION, max_height: MAX_PREVIEW_DIMENSION,
+    });
+    assert.equal(fullSize.success, true);
+    assert.equal(fullSize.data?.width, 8);
+    assert.equal(fullSize.data?.height, 4);
+
+    const rejected = await call("render_raster_layer_png", { path: tiffPath, max_width: MAX_PREVIEW_DIMENSION + 1 });
+    assert.equal(rejected.success, false);
+    assert.match(rejected.error ?? "", /maximum dimension/i);
+  } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CRS registration accepts normalized EPSG numbers and qualified custom identifiers", async () => {
+  const { call } = createToolHarness();
+  const definition = "+proj=longlat +datum=WGS84 +no_defs";
+  const epsg = await call<{ code: string }>("register_crs_definition", { code: " 999998 ", definition });
+  assert.equal(epsg.success, true);
+  assert.equal(epsg.data?.code, "EPSG:999998");
+
+  const custom = await call<{ code: string }>("register_crs_definition", { code: "CUSTOM:REVIEW_GRID", definition });
+  assert.equal(custom.success, true);
+  assert.equal(custom.data?.code, "CUSTOM:REVIEW_GRID");
+  const reprojected = await call("reproject_point", {
+    from: "epsg:999998", to: "CUSTOM:REVIEW_GRID", point: { x: 30, y: 20 },
+  });
+  assert.equal(reprojected.success, true);
+
+  const malformed = await call("register_crs_definition", { code: "EPSG:local-grid", definition });
+  assert.equal(malformed.success, false);
+  assert.match(malformed.error ?? "", /positive EPSG number or a qualified identifier/i);
+});
+
 test("restored raster paths require explicit reattachment before render by id", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-raster-approval-"));
   const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
@@ -789,23 +856,69 @@ test("restored raster paths require explicit reattachment before render by id", 
   }
 });
 
-test("Raster tools use scoped geotiff fromFile without full-file readFile and do not leak file descriptors", async () => {
-  // 1. Source regression guard: rasterTools.ts must use fromFile + close and never fall back to readFile or fromArrayBuffer
+test("GeoTIFF source budgets account for every strip and the full decoded window", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-tiff-budget-"));
+  try {
+    const file = path.join(dir, "three-strips.tif");
+    const values = Array.from({ length: 20 }, (_, i) => i);
+    await writeFile(file, buildFloat32DemGeoTiff(4, 5, values, "-9999", 2));
+    await withGeoTiffImage(file, async (image, source) => {
+      const limits = { encodedBytes: 80, decodedBytes: 160, blockReads: 3 };
+      assert.deepEqual(await validateGeoTiffPreviewRead(image, source, limits), [0]);
+      await assert.rejects(validateGeoTiffPreviewRead(image, source, { ...limits, encodedBytes: 79 }), /encoded source window/i);
+      await assert.rejects(validateGeoTiffPreviewRead(image, source, { ...limits, decodedBytes: 159 }), /decoded source window/i);
+      await assert.rejects(validateGeoTiffPreviewRead(image, source, { ...limits, blockReads: 2 }), /source block work/i);
+      const raster = await image.readRasters({ samples: [0], interleave: false });
+      assert.deepEqual(Array.from(raster[0] as Float32Array), values);
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("GeoTIFF source budgets include padded RGB tiles and share their encoded storage across bands", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-tiff-tiles-"));
+  try {
+    const file = path.join(dir, "rgb-tiles.tif");
+    const width = 17;
+    const height = 18;
+    const tileSize = 16;
+    const rgba = { r: 12, g: 34, b: 56 };
+    await sharp({ create: { width, height, channels: 3, background: rgba } })
+      .tiff({ compression: "none", tile: true, tileWidth: tileSize, tileHeight: tileSize })
+      .toFile(file);
+    await withGeoTiffImage(file, async (image, source) => {
+      const tileBytes = 4 * tileSize * tileSize * 3;
+      const limits = { encodedBytes: tileBytes, decodedBytes: tileBytes + width * height * 3, blockReads: 12 };
+      assert.deepEqual(await validateGeoTiffPreviewRead(image, source, limits), [0, 1, 2]);
+      await assert.rejects(validateGeoTiffPreviewRead(image, source, { ...limits, encodedBytes: tileBytes - 1 }), /encoded source window/i);
+      await assert.rejects(validateGeoTiffPreviewRead(image, source, { ...limits, decodedBytes: limits.decodedBytes - 1 }), /decoded source window/i);
+      const raster = await image.readRasters({ samples: [0, 1, 2], interleave: false });
+      const lastPixel = width * height - 1;
+      assert.deepEqual(raster.map((band) => band[lastPixel]), [rgba.r, rgba.g, rgba.b]);
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Raster tools use scoped positional file reads and close their file handles", async () => {
+  // 1. Source regression guard: do not fall back to reading the entire file.
   const rasterToolsSrc = await readFile(
-    path.resolve(process.cwd(), "src/tools/rasterTools.ts"),
+    path.resolve(process.cwd(), "src/utils/geoTiffRead.ts"),
     "utf8",
   );
-  assert.ok(rasterToolsSrc.includes("fromFile"), "rasterTools.ts must import and use geotiff fromFile");
-  assert.ok(rasterToolsSrc.includes(".close()"), "rasterTools.ts must close GeoTIFF file handles");
+  assert.match(rasterToolsSrc, /GeoTIFF\.fromSource\(/, "GeoTIFF reads must use the bounded local source");
+  assert.ok(rasterToolsSrc.includes(".close()"), "GeoTIFF file handles must be closed");
   assert.doesNotMatch(
     rasterToolsSrc,
     /\breadFile\b/,
-    "rasterTools.ts must not fall back to full-file readFile",
+    "GeoTIFF reads must use positional I/O",
   );
   assert.doesNotMatch(
     rasterToolsSrc,
     /\bfromArrayBuffer\b/,
-    "rasterTools.ts must not fall back to fromArrayBuffer",
+    "GeoTIFF reads must use the local file-backed source",
   );
 
   // 2. Functional parity for import_geotiff_metadata, attach_raster_layer, render_raster_layer_png, and error paths

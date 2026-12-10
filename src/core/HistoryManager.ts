@@ -1,4 +1,5 @@
 import type { SceneSnapshotV1 } from "./types.js";
+import { safeJsonParse } from "../utils/common.js";
 
 /** Undo/redo stacks storing serialized scene snapshots. */
 export class HistoryManager {
@@ -10,7 +11,7 @@ export class HistoryManager {
   }
 
   private deserialize(raw: string): SceneSnapshotV1 {
-    return JSON.parse(raw) as SceneSnapshotV1;
+    return safeJsonParse<SceneSnapshotV1>(raw);
   }
 
   clearRedo(): void {

@@ -1,6 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { safeJsonParse } from "../utils/common.js";
 
 const TEMPLATE_DIR = path.resolve(
   fileURLToPath(new URL("../../assets/templates", import.meta.url)),
@@ -71,5 +72,5 @@ export async function readDrawingTemplate(
   }
 
   const text = await readFile(resolved, "utf8");
-  return JSON.parse(text) as DrawingTemplateResource;
+  return safeJsonParse<DrawingTemplateResource>(text);
 }

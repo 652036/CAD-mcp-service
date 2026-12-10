@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { SceneSnapshotV1 } from "../core/types.js";
 import type { CadProjectFileV1, CadSessionSnapshotWithRastersV1 } from "./format.js";
+import { safeJsonParse } from "../utils/common.js";
 import { validateTableLayout } from "../utils/tableLimits.js";
 
 const str = z.string();
@@ -115,7 +116,7 @@ export const cadProjectFileV1Schema = z.object({
 });
 
 export function parseProjectFileJson(text: string): CadProjectFileV1 {
-  const parsed = cadProjectFileV1Schema.parse(JSON.parse(text));
+  const parsed = cadProjectFileV1Schema.parse(safeJsonParse(text));
   return { ...parsed, snapshot: parsed.snapshot as SceneSnapshotV1 | CadSessionSnapshotWithRastersV1 };
 }
 

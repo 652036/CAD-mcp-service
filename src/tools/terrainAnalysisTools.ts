@@ -2,12 +2,12 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Entity, Entity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { lengthUnitSchema, toolError } from "../utils/common.js";
+import { isUnsafePropertyKey, lengthUnitSchema, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import {
   computeCutFillVolumeFromSamples, computeGridSurfaceVolume, computeSectionArea,
   getEntityElevation, getEntityPlanarArea, getProfileLength,
-  isSelfIntersectingEntity, sampleProfileFromPoints, selectEntitiesInsidePolygon,
+  isSelfIntersectingEntity, POLYGON_AREA_LIMITS, sampleProfileFromPoints, selectEntitiesInsidePolygon,
 } from "../utils/terrainMath.js";
 import { mcpJson } from "./mcpJson.js";
 import { normalizeLengthUnit, toMillimetres, type LengthUnit } from "./units.js";
@@ -63,22 +63,49 @@ export function registerTerrainAnalysisTools(server: McpServer, session: CadSess
   reg(
     "measure_polygon_area_stats",
     "Summarize polygonal area by entity, optionally grouped by a property field for study zones.",
-    { entity_ids: z.array(z.string()).min(1), group_by: z.string().optional(), unit: lengthUnitSchema },
+    {
+      entity_ids: z.array(z.string()).min(1).max(POLYGON_AREA_LIMITS.maxPolygonBatchEntities),
+      group_by: z.string().optional(),
+      unit: lengthUnitSchema,
+    },
     (args) => {
+      if (args.entity_ids.length > POLYGON_AREA_LIMITS.maxPolygonBatchEntities) {
+        throw new Error(
+          `Polygon area batch exceeds maximum entity limit (${args.entity_ids.length} > ${POLYGON_AREA_LIMITS.maxPolygonBatchEntities}).`,
+        );
+      }
+      if (args.group_by !== undefined && isUnsafePropertyKey(args.group_by)) {
+        throw new Error(`Unsafe group_by property key is not allowed: ${args.group_by}`);
+      }
       const polygons = args.entity_ids.map((id) => getEntity2D(session, id));
       const unit = resolveUniformUnit(args.unit, polygons, true);
       const areaDivisor = toMillimetres(1, unit) ** 2;
       const warnings: string[] = [];
-      const grouped: Record<string, number> = {};
+      const groupedTotals = new Map<string, number>();
+      const measurements = new Map<string, { area: number; selfIntersecting: boolean }>();
       const rows = polygons.map((entity) => {
-        const selfIntersecting = isSelfIntersectingEntity(entity);
+        let measurement = measurements.get(entity.id);
+        if (!measurement) {
+          measurement = {
+            selfIntersecting: isSelfIntersectingEntity(entity),
+            area: getEntityPlanarArea(entity) / areaDivisor,
+          };
+          measurements.set(entity.id, measurement);
+        }
+        const { area, selfIntersecting } = measurement;
         if (selfIntersecting) warnings.push(`Entity "${entity.id}" is a self-intersecting polygon; geometric area was computed without signed cancellation.`);
-        const area = getEntityPlanarArea(entity) / areaDivisor;
-        const group = args.group_by && entity.properties && args.group_by in entity.properties ? entity.properties[args.group_by] : undefined;
+        const group = args.group_by && entity.properties && Object.prototype.hasOwnProperty.call(entity.properties, args.group_by)
+          ? entity.properties[args.group_by]
+          : undefined;
         const key = String(group ?? "ungrouped");
-        grouped[key] = (grouped[key] ?? 0) + area;
+        groupedTotals.set(key, (groupedTotals.get(key) ?? 0) + area);
         return { entity_id: entity.id, type: entity.type, area, self_intersecting: selfIntersecting || undefined, group };
       });
+      const grouped: Record<string, number> = {};
+      for (const [key, total] of groupedTotals) {
+        if (isUnsafePropertyKey(key)) continue;
+        Object.defineProperty(grouped, key, { value: total, enumerable: true, writable: true, configurable: true });
+      }
       return mcpJson({
         success: true,
         data: { rows, grouped, total_area: rows.reduce((s, r) => s + r.area, 0), unit, area_unit: `${unit}^2`, warnings },

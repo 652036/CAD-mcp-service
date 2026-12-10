@@ -18,6 +18,36 @@ export function snapZero(n: number, eps = 1e-12): number {
   return Math.abs(n) < eps ? 0 : n;
 }
 
+export function isUnsafePropertyKey(key: string): boolean {
+  return key === "__proto__" || key === "constructor" || key === "prototype";
+}
+
+export function hasUnsafePropertyKeyDeep(value: unknown, seen = new WeakSet<object>()): boolean {
+  if (value === null || typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (hasUnsafePropertyKeyDeep(value[i], seen)) return true;
+    }
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const k of Object.keys(obj)) {
+    if (isUnsafePropertyKey(k)) return true;
+    if (hasUnsafePropertyKeyDeep(obj[k], seen)) return true;
+  }
+  return Object.prototype.hasOwnProperty.call(obj, "__proto__");
+}
+
+export function safeJsonParse<T = unknown>(text: string): T {
+  return JSON.parse(text, (key, value) => (isUnsafePropertyKey(key) ? undefined : value)) as T;
+}
+
+export function sanitizeJsonValue<T>(value: T): T {
+  return fastClone(value);
+}
+
 /** Fast structural deep clone for JSON-compatible CAD data (15-30x faster than JSON roundtrip). */
 export function fastClone<T>(value: T): T {
   if (value === null || typeof value !== "object") return value;
@@ -33,7 +63,7 @@ export function fastClone<T>(value: T): T {
   const src = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const k in src) {
-    if (Object.prototype.hasOwnProperty.call(src, k)) {
+    if (Object.prototype.hasOwnProperty.call(src, k) && !isUnsafePropertyKey(k)) {
       const v = src[k];
       if (v !== undefined) {
         out[k] = v !== null && typeof v === "object" ? fastClone(v) : v;
