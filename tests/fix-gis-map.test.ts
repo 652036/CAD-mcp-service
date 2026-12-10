@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { existsSync, readdirSync } from "node:fs";
+import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
@@ -788,6 +789,152 @@ test("restored raster paths require explicit reattachment before render by id", 
   }
 });
 
+test("Raster tools use scoped geotiff fromFile without full-file readFile and do not leak file descriptors", async () => {
+  // 1. Source regression guard: rasterTools.ts must use fromFile + close and never fall back to readFile or fromArrayBuffer
+  const rasterToolsSrc = await readFile(
+    path.resolve(process.cwd(), "src/tools/rasterTools.ts"),
+    "utf8",
+  );
+  assert.ok(rasterToolsSrc.includes("fromFile"), "rasterTools.ts must import and use geotiff fromFile");
+  assert.ok(rasterToolsSrc.includes(".close()"), "rasterTools.ts must close GeoTIFF file handles");
+  assert.doesNotMatch(
+    rasterToolsSrc,
+    /\breadFile\b/,
+    "rasterTools.ts must not fall back to full-file readFile",
+  );
+  assert.doesNotMatch(
+    rasterToolsSrc,
+    /\bfromArrayBuffer\b/,
+    "rasterTools.ts must not fall back to fromArrayBuffer",
+  );
+
+  // 2. Functional parity for import_geotiff_metadata, attach_raster_layer, render_raster_layer_png, and error paths
+  const { call } = createToolHarness();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-fromfile-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
+  try {
+    const values: number[] = [];
+    for (let i = 0; i < 64; i++) {
+      values.push(i < 4 ? -9999 : 200 + i);
+    }
+    const tiffPath = path.join(dir, "scoped.tif");
+    await writeFile(tiffPath, buildFloat32DemGeoTiff(8, 8, values, "-9999"));
+
+    const meta = await call<{
+      path: string;
+      width: number;
+      height: number;
+      samplesPerPixel: number;
+      bitsPerSample?: number;
+      sampleFormat?: number;
+      noData: number | null;
+      bbox: { minX: number; minY: number; maxX: number; maxY: number };
+    }>("import_geotiff_metadata", { path: tiffPath });
+    assert.equal(meta.success, true);
+    assert.equal(meta.data!.path, await realpath(tiffPath));
+    assert.equal(meta.data!.width, 8);
+    assert.equal(meta.data!.height, 8);
+    assert.equal(meta.data!.samplesPerPixel, 1);
+    assert.equal(meta.data!.noData, -9999);
+    assert.deepEqual(meta.data!.bbox, { minX: 0, minY: 0, maxX: 8, maxY: 8 });
+
+    const attached = await call<{
+      id: string;
+      path: string;
+      width: number;
+      height: number;
+      samplesPerPixel: number;
+    }>("attach_raster_layer", { path: tiffPath, name: "scoped_dem" });
+    assert.equal(attached.success, true);
+    assert.equal(attached.data!.path, await realpath(tiffPath));
+    assert.equal(attached.data!.width, 8);
+    assert.equal(attached.data!.height, 8);
+    assert.equal(attached.data!.samplesPerPixel, 1);
+
+    const rendered = await call<{
+      png_base64: string;
+      width: number;
+      height: number;
+      no_data: number | null;
+      nodata_pixel_count: number;
+    }>("render_raster_layer_png", { id: attached.data!.id });
+    assert.equal(rendered.success, true);
+    assert.equal(rendered.data!.width, 8);
+    assert.equal(rendered.data!.height, 8);
+    assert.equal(rendered.data!.no_data, -9999);
+    assert.equal(rendered.data!.nodata_pixel_count, 4);
+
+    const decoded = await sharp(Buffer.from(rendered.data!.png_base64, "base64"))
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    assert.equal(decoded.info.width, 8);
+    assert.equal(decoded.info.height, 8);
+    let transparent = 0;
+    let minVal = 255;
+    let maxVal = 0;
+    for (let i = 0; i < 64; i++) {
+      const r = decoded.data[i * 4];
+      const a = decoded.data[i * 4 + 3];
+      if (a === 0) {
+        transparent++;
+      } else {
+        assert.equal(a, 255);
+        if (r < minVal) minVal = r;
+        if (r > maxVal) maxVal = r;
+      }
+    }
+    assert.equal(transparent, 4);
+    assert.equal(minVal, 0);
+    assert.equal(maxVal, 255);
+
+    // Preserved error messages for missing and non-regular paths
+    const missingPath = path.join(dir, "does-not-exist.tif");
+    const missingMeta = await call("import_geotiff_metadata", { path: missingPath });
+    assert.equal(missingMeta.success, false);
+    assert.match(missingMeta.error ?? "", /File not found:/);
+
+    const dirAttach = await call("attach_raster_layer", { path: dir });
+    assert.equal(dirAttach.success, false);
+    assert.match(dirAttach.error ?? "", /not a regular file/i);
+
+    // 3. Repeated calls must not leak open file descriptors
+    const countOpenFds = async (): Promise<number | null> => {
+      try {
+        return (await readdir("/proc/self/fd")).length;
+      } catch {
+        return null;
+      }
+    };
+
+    // Warm up once before measuring baseline open FDs
+    await call("import_geotiff_metadata", { path: tiffPath });
+    await call("render_raster_layer_png", { path: tiffPath, max_width: 4, max_height: 4 });
+    const fdsBefore = await countOpenFds();
+
+    const iterations = 40;
+    for (let i = 0; i < iterations; i++) {
+      const m = await call("import_geotiff_metadata", { path: tiffPath });
+      assert.equal(m.success, true);
+      const r = await call("render_raster_layer_png", { path: tiffPath, max_width: 4, max_height: 4 });
+      assert.equal(r.success, true);
+    }
+
+    const fdsAfter = await countOpenFds();
+    if (fdsBefore !== null && fdsAfter !== null) {
+      assert.ok(
+        fdsAfter - fdsBefore < 10,
+        `Expected no file descriptor leak across ${iterations * 2} GeoTIFF opens (before=${fdsBefore}, after=${fdsAfter})`,
+      );
+    }
+  } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("HIGH-30, CRIT-12, CRIT-14, CRIT-17, MED-23, MED-24: map drawing layouts, templates, atomic annotations, coordinate grid, Chinese SVG & PDF batch export", async () => {
   const { session, call } = createToolHarness();
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-map-"));
@@ -956,6 +1103,186 @@ test("HIGH-30, CRIT-12, CRIT-14, CRIT-17, MED-23, MED-24: map drawing layouts, t
         "startxref offset must point exactly to xref keyword",
       );
     }
+  } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("batch_generate_svg and batch_generate_pdf preserve order, deduplicate filenames, and produce valid outputs", async () => {
+  const { session, call } = createToolHarness();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-batch-order-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
+
+  try {
+    session.sceneGraph.createLine([0, 0, 100, 100]);
+    const layoutA = await call<{ drawing: { id: string } }>("create_map_layout", {
+      name: "Duplicate Sheet",
+      sheet_size: "A3",
+    });
+    const layoutB = await call<{ drawing: { id: string } }>("create_map_layout", {
+      name: "Duplicate Sheet",
+      sheet_size: "A4",
+    });
+    const dA = layoutA.data!.drawing.id;
+    const dB = layoutB.data!.drawing.id;
+
+    await call("add_legend", {
+      drawing_id: dA,
+      position: { x: 10, y: 10 },
+      title: "LegendAlpha",
+      items: ["AlphaItem"],
+    });
+    await call("add_legend", {
+      drawing_id: dB,
+      position: { x: 20, y: 20 },
+      title: "LegendBeta",
+      items: ["BetaItem"],
+    });
+
+    const requestedIds = [dA, dB, dA];
+    const svgOut = await call<{ files: string[]; count: number }>("batch_generate_svg", {
+      drawing_ids: requestedIds,
+      output_dir: dir,
+    });
+    assert.equal(svgOut.success, true);
+    assert.equal(svgOut.data!.count, 3);
+    assert.equal(svgOut.data!.files.length, 3);
+    assert.equal(new Set(svgOut.data!.files).size, 3);
+
+    // Verify deterministic order matching requestedIds ([dA, dB, dA])
+    const svgBasenames = svgOut.data!.files.map((f) => path.basename(f));
+    assert.ok(svgBasenames[0].startsWith(`Duplicate_Sheet_1_${dA.slice(0, 8)}`));
+    assert.ok(svgBasenames[1].startsWith(`Duplicate_Sheet_2_${dB.slice(0, 8)}`));
+    assert.ok(svgBasenames[2].startsWith(`Duplicate_Sheet_3_${dA.slice(0, 8)}`));
+
+    const [svg0, svg1, svg2] = await Promise.all(svgOut.data!.files.map((f) => readFile(f, "utf8")));
+    assert.ok(svg0.includes("LegendAlpha") && !svg0.includes("LegendBeta"));
+    assert.ok(svg1.includes("LegendBeta") && !svg1.includes("LegendAlpha"));
+    assert.ok(svg2.includes("LegendAlpha") && !svg2.includes("LegendBeta"));
+
+    const pdfOut = await call<{ files: string[]; count: number }>("batch_generate_pdf", {
+      drawing_ids: requestedIds,
+      output_dir: dir,
+    });
+    assert.equal(pdfOut.success, true);
+    assert.equal(pdfOut.data!.count, 3);
+    assert.equal(pdfOut.data!.files.length, 3);
+    assert.equal(new Set(pdfOut.data!.files).size, 3);
+
+    const pdfBasenames = pdfOut.data!.files.map((f) => path.basename(f));
+    assert.ok(pdfBasenames[0].startsWith(`Duplicate_Sheet_1_${dA.slice(0, 8)}`));
+    assert.ok(pdfBasenames[1].startsWith(`Duplicate_Sheet_2_${dB.slice(0, 8)}`));
+    assert.ok(pdfBasenames[2].startsWith(`Duplicate_Sheet_3_${dA.slice(0, 8)}`));
+
+    for (const pdfFile of pdfOut.data!.files) {
+      const pdfBuf = await readFile(pdfFile);
+      const pdfLatin1 = pdfBuf.toString("latin1");
+      assert.ok(pdfLatin1.startsWith("%PDF-1.4"), "PDF must start with %PDF-1.4");
+      assert.ok(pdfLatin1.includes("/Im1 Do"), "PDF must embed rendered graphic XObject");
+      const startxrefMatch = /startxref\s+(\d+)\s+%%EOF/.exec(pdfLatin1);
+      assert.ok(startxrefMatch, "PDF must contain startxref");
+      const declaredXrefOffset = Number(startxrefMatch[1]);
+      assert.equal(
+        pdfBuf.subarray(declaredXrefOffset, declaredXrefOffset + 4).toString("ascii"),
+        "xref",
+        "startxref offset must point exactly to xref keyword",
+      );
+    }
+  } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("batch_generate_pdf runs with bounded concurrency and stops claiming jobs on failure", async () => {
+  const { session, call } = createToolHarness();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-batch-conc-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
+  const missingDir = path.join(dir, "should-not-be-created");
+  const failDir = path.join(dir, "fail-out");
+  const pdfDir = path.join(dir, "pdf-out");
+
+  try {
+    session.sceneGraph.createLine([0, 0, 50, 50]);
+    const drawingIds: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const layout = await call<{ drawing: { id: string } }>("create_map_layout", {
+        name: `Sheet ${i + 1}`,
+        sheet_size: "A4",
+      });
+      drawingIds.push(layout.data!.drawing.id);
+    }
+
+    const origRenderSvg = session.renderer.renderSvg.bind(session.renderer);
+
+    // 1. Missing drawing ID fails upfront before mkdir or any render starts
+    let missingRenderCalls = 0;
+    session.renderer.renderSvg = (...args) => {
+      missingRenderCalls++;
+      return origRenderSvg(...args);
+    };
+    const missingRes = await call("batch_generate_pdf", {
+      drawing_ids: [drawingIds[0], "missing-drawing-id"],
+      output_dir: missingDir,
+    });
+    assert.equal(missingRes.success, false);
+    assert.equal(missingRenderCalls, 0);
+    assert.equal(existsSync(missingDir), false);
+
+    // 2. Concurrent overlap: multiple workers begin rendering before the first PDF lands on disk
+    let rendersBeforeFirstFile = 0;
+    let totalRenderCalls = 0;
+    session.renderer.renderSvg = (...args) => {
+      totalRenderCalls++;
+      if (readdirSync(pdfDir).length === 0) {
+        rendersBeforeFirstFile++;
+      }
+      return origRenderSvg(...args);
+    };
+
+    const expectedWorkers = Math.min(drawingIds.length, Math.max(1, Math.min(os.availableParallelism(), 4)));
+    const pdfRes = await call<{ files: string[]; count: number }>("batch_generate_pdf", {
+      drawing_ids: drawingIds,
+      output_dir: pdfDir,
+    });
+    assert.equal(pdfRes.success, true);
+    assert.equal(pdfRes.data!.count, 6);
+    assert.equal(totalRenderCalls, 6);
+    if (expectedWorkers > 1) {
+      assert.ok(
+        rendersBeforeFirstFile >= 2,
+        `Expected concurrent overlap (>=2 renders before first file written), got ${rendersBeforeFirstFile}`,
+      );
+    }
+    assert.ok(
+      rendersBeforeFirstFile <= 4,
+      `Expected bounded concurrency (<=4 renders before first file written), got ${rendersBeforeFirstFile}`,
+    );
+
+    // 3. Worker failure stops claiming remaining jobs and propagates error
+    let failRenderCalls = 0;
+    session.renderer.renderSvg = (...args) => {
+      failRenderCalls++;
+      if (failRenderCalls === 1) {
+        throw new Error("Simulated render failure");
+      }
+      return origRenderSvg(...args);
+    };
+    const failRes = await call("batch_generate_pdf", {
+      drawing_ids: drawingIds,
+      output_dir: failDir,
+    });
+    assert.equal(failRes.success, false);
+    assert.ok(failRes.error?.includes("Simulated render failure"));
+    assert.ok(
+      failRenderCalls < drawingIds.length,
+      `Expected workers to stop claiming jobs after failure, got ${failRenderCalls}/${drawingIds.length}`,
+    );
   } finally {
     if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
     else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
@@ -1173,3 +1500,54 @@ test("P2-7: buildEsriWktForCrs and export_shapefile preserve accurate datums and
   assert.ok(buildEsriWktForCrs(undefined).includes("GCS_WGS_1984"));
 });
 
+test("batch_generate_svg preserves literal $ replacement patterns without SVG amplification", async () => {
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-svg-dollar-")));
+  const previousWorkspace = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
+  try {
+    const { call } = createToolHarness();
+    const repeatedBacktick = "$`".repeat(5);
+    const layout1 = await call<{ drawing: { id: string } }>("create_map_layout", {
+      name: repeatedBacktick,
+      template: "tpl-$&-$$",
+      sheet_size: "A3-$'-$$",
+    });
+    assert.equal(layout1.success, true);
+
+    const layout2 = await call<{ drawing: { id: string } }>("create_map_layout", {
+      name: "Map $` $& $' $$",
+      template: "$`$&$'$$",
+      sheet_size: "A4-$`-$$",
+    });
+    assert.equal(layout2.success, true);
+
+    const svgOut = await call<{ files: string[]; count: number }>("batch_generate_svg", {
+      drawing_ids: [layout1.data!.drawing.id, layout2.data!.drawing.id],
+      output_dir: dir,
+    });
+    assert.equal(svgOut.success, true, svgOut.error);
+    assert.equal(svgOut.data!.count, 2);
+
+    const svg1 = await readFile(svgOut.data!.files[0], "utf8");
+    assert.equal((svg1.match(/<svg\b/g) || []).length, 1, "SVG must not duplicate <svg> tags");
+    assert.equal((svg1.match(/<\/svg>/g) || []).length, 1, "SVG must have exactly one closing </svg> tag");
+    const text1 = /<text\b[^>]*>(Drawing:[\s\S]*?)<\/text>/.exec(svg1);
+    assert.ok(text1, "SVG must contain a summary <text> element");
+    assert.ok(text1[1].includes(`Drawing: ${repeatedBacktick}`), "Summary text must preserve repeated $`");
+    assert.ok(text1[1].includes("Template: tpl-$&amp;-$$"), "Summary text must preserve $& and $$");
+    assert.ok(text1[1].includes("Sheet: A3-$&apos;-$$"), "Summary text must preserve $' and $$");
+
+    const svg2 = await readFile(svgOut.data!.files[1], "utf8");
+    assert.equal((svg2.match(/<svg\b/g) || []).length, 1, "SVG must not duplicate <svg> tags");
+    assert.equal((svg2.match(/<\/svg>/g) || []).length, 1, "SVG must have exactly one closing </svg> tag");
+    const text2 = /<text\b[^>]*>(Drawing:[\s\S]*?)<\/text>/.exec(svg2);
+    assert.ok(text2, "SVG must contain a summary <text> element");
+    assert.ok(text2[1].includes("Drawing: Map $` $&amp; $&apos; $$"), "Summary text must preserve all $ patterns in name");
+    assert.ok(text2[1].includes("Template: $`$&amp;$&apos;$$"), "Summary text must preserve all $ patterns in template");
+    assert.ok(text2[1].includes("Sheet: A4-$`-$$"), "Summary text must preserve $ patterns in sheet_size");
+  } finally {
+    if (previousWorkspace === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = previousWorkspace;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

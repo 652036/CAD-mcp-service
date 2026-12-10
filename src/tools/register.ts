@@ -333,7 +333,7 @@ export function registerTools(server: McpServer, session: CadSession): void {
   server.registerTool(
     "export_dxf",
     {
-      description: "Export AutoCAD 2010 DXF (mm). A nonempty entity_ids limits the selection; optional `path` writes the DXF directly to disk and returns metadata only unless `include_content` is true; hidden layers are excluded unless `include_hidden` is true. Inline responses default to `encoding: \"utf8\"` (omitting `dxf_base64`); pass `encoding: \"base64\"` or `\"both\"` to opt in. Returns the number actually written and reasons for skipped entities.",
+      description: "Export AutoCAD 2010 DXF (mm). A nonempty entity_ids limits the selection; optional `path` writes the DXF directly to disk; hidden layers are excluded unless `include_hidden` is true. Returns UTF-8 and Base64 by default, along with the number actually written and reasons for skipped entities. Use `encoding` to select a single format or `include_content: false` to return metadata only.",
       inputSchema: {
         entity_ids: z.array(z.string()).optional(),
         path: z.string().min(1).optional(),

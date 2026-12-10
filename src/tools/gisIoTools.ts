@@ -143,7 +143,7 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
 
   reg(
     "export_geojson",
-    "Export 2D entities to a GeoJSON FeatureCollection while preserving layer and properties metadata. When `path` is set, writes UTF-8 to disk and returns metadata only unless `include_content` is true. Inline responses default to `encoding: \"utf8\"` (omitting `base64`); pass `encoding: \"base64\"` or `\"both\"` to opt in.",
+    "Export 2D entities to a GeoJSON FeatureCollection while preserving layer and properties metadata. Optional `path` writes UTF-8 to disk. Returns UTF-8 and Base64 by default. Use `encoding` to select a single format or `include_content: false` to return metadata only.",
     { entity_ids: z.array(z.string()).optional(), path: z.string().optional(), ...diskExportOptionsSchema },
     async (args) => {
       const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;

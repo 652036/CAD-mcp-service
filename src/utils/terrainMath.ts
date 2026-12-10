@@ -215,40 +215,341 @@ export function getProfileLength(entity: Entity2D): number {
   return sum;
 }
 
+const PROFILE_TREE_MIN_SEGMENTS = 16;
+const PROFILE_TREE_LEAF_SIZE = 4;
+const BOUND_PAD_FACTOR = 1 + 1e-12;
+
+type ProfileSegmentTree = {
+  segIndices: Int32Array;
+  nodeMinX: Float64Array;
+  nodeMaxX: Float64Array;
+  nodeMinY: Float64Array;
+  nodeMaxY: Float64Array;
+  nodeLeft: Int32Array;
+  nodeRight: Int32Array;
+};
+
+function nthElement(
+  indices: Int32Array,
+  keys: Float64Array,
+  start: number,
+  end: number,
+  target: number,
+): void {
+  let lo = start;
+  let hi = end - 1;
+  while (lo < hi) {
+    const pivot = keys[indices[(lo + hi) >>> 1]];
+    let lt = lo;
+    let i = lo;
+    let gt = hi;
+    while (i <= gt) {
+      const v = keys[indices[i]];
+      if (v < pivot) {
+        const tmp = indices[lt];
+        indices[lt] = indices[i];
+        indices[i] = tmp;
+        lt++;
+        i++;
+      } else if (v > pivot) {
+        const tmp = indices[i];
+        indices[i] = indices[gt];
+        indices[gt] = tmp;
+        gt--;
+      } else {
+        i++;
+      }
+    }
+    if (target < lt) hi = lt - 1;
+    else if (target > gt) lo = gt + 1;
+    else return;
+  }
+}
+
+function buildProfileSegmentTree(
+  segCount: number,
+  segMinX: Float64Array,
+  segMaxX: Float64Array,
+  segMinY: Float64Array,
+  segMaxY: Float64Array,
+): ProfileSegmentTree {
+  const segIndices = new Int32Array(segCount);
+  const centX = new Float64Array(segCount);
+  const centY = new Float64Array(segCount);
+  for (let i = 0; i < segCount; i++) {
+    segIndices[i] = i;
+    centX[i] = segMinX[i] + segMaxX[i];
+    centY[i] = segMinY[i] + segMaxY[i];
+  }
+
+  const maxNodes = segCount * 2;
+  const nodeMinX = new Float64Array(maxNodes);
+  const nodeMaxX = new Float64Array(maxNodes);
+  const nodeMinY = new Float64Array(maxNodes);
+  const nodeMaxY = new Float64Array(maxNodes);
+  const nodeLeft = new Int32Array(maxNodes);
+  const nodeRight = new Int32Array(maxNodes);
+
+  let nextNode = 0;
+  function buildNode(start: number, end: number): number {
+    const node = nextNode++;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let cMinX = Infinity;
+    let cMaxX = -Infinity;
+    let cMinY = Infinity;
+    let cMaxY = -Infinity;
+
+    for (let k = start; k < end; k++) {
+      const idx = segIndices[k];
+      const sMinX = segMinX[idx], sMaxX = segMaxX[idx];
+      const sMinY = segMinY[idx], sMaxY = segMaxY[idx];
+      if (sMinX < minX) minX = sMinX;
+      if (sMaxX > maxX) maxX = sMaxX;
+      if (sMinY < minY) minY = sMinY;
+      if (sMaxY > maxY) maxY = sMaxY;
+      const cx = centX[idx], cy = centY[idx];
+      if (cx < cMinX) cMinX = cx;
+      if (cx > cMaxX) cMaxX = cx;
+      if (cy < cMinY) cMinY = cy;
+      if (cy > cMaxY) cMaxY = cy;
+    }
+
+    nodeMinX[node] = minX;
+    nodeMaxX[node] = maxX;
+    nodeMinY[node] = minY;
+    nodeMaxY[node] = maxY;
+
+    if (end - start <= PROFILE_TREE_LEAF_SIZE) {
+      nodeLeft[node] = -(start + 1);
+      nodeRight[node] = end;
+      return node;
+    }
+
+    const mid = (start + end) >>> 1;
+    const keys = cMaxX - cMinX >= cMaxY - cMinY ? centX : centY;
+    nthElement(segIndices, keys, start, end, mid);
+
+    nodeLeft[node] = buildNode(start, mid);
+    nodeRight[node] = buildNode(mid, end);
+    return node;
+  }
+
+  buildNode(0, segCount);
+  return { segIndices, nodeMinX, nodeMaxX, nodeMinY, nodeMaxY, nodeLeft, nodeRight };
+}
+
 export function sampleProfileFromPoints(
   profile: Entity2D,
   entities: readonly Entity[],
   maxOffset = Infinity,
 ): SampledProfilePoint[] {
   const pts = getEntityLineworkPoints(profile);
-  const segLen: number[] = [];
-  const segCum: number[] = [0];
-  for (let i = 1; i < pts.length; i++) {
-    const d = distance(pts[i - 1], pts[i]);
-    segLen.push(d);
-    segCum.push(segCum[i - 1] + d);
+  const segCount = pts.length - 1;
+  if (segCount <= 0 || maxOffset < 0 || Number.isNaN(maxOffset)) {
+    return [];
   }
+
+  const ax = new Float64Array(segCount);
+  const ay = new Float64Array(segCount);
+  const dx = new Float64Array(segCount);
+  const dy = new Float64Array(segCount);
+  const lenSq = new Float64Array(segCount);
+  const segLen = new Float64Array(segCount);
+  const segCum = new Float64Array(segCount);
+  const segMinX = new Float64Array(segCount);
+  const segMaxX = new Float64Array(segCount);
+  const segMinY = new Float64Array(segCount);
+  const segMaxY = new Float64Array(segCount);
+
+  let profMinX = Infinity;
+  let profMaxX = -Infinity;
+  let profMinY = Infinity;
+  let profMaxY = -Infinity;
+  let cum = 0;
+
+  for (let i = 0; i < segCount; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const sdx = b.x - a.x;
+    const sdy = b.y - a.y;
+    const sLenSq = sdx * sdx + sdy * sdy;
+    const sLen = Math.hypot(sdx, sdy);
+
+    ax[i] = a.x;
+    ay[i] = a.y;
+    dx[i] = sdx;
+    dy[i] = sdy;
+    lenSq[i] = sLenSq;
+    segLen[i] = sLen;
+    segCum[i] = cum;
+    cum += sLen;
+
+    const minX = a.x <= b.x ? a.x : b.x;
+    const maxX = a.x <= b.x ? b.x : a.x;
+    const minY = a.y <= b.y ? a.y : b.y;
+    const maxY = a.y <= b.y ? b.y : a.y;
+    segMinX[i] = minX;
+    segMaxX[i] = maxX;
+    segMinY[i] = minY;
+    segMaxY[i] = maxY;
+
+    if (minX < profMinX) profMinX = minX;
+    if (maxX > profMaxX) profMaxX = maxX;
+    if (minY < profMinY) profMinY = minY;
+    if (maxY > profMaxY) profMaxY = maxY;
+  }
+
+  const hasFiniteMax = Number.isFinite(maxOffset);
+  const maxOffsetPad = hasFiniteMax ? maxOffset * BOUND_PAD_FACTOR : Infinity;
+  const boundMinX = hasFiniteMax ? profMinX - maxOffsetPad : -Infinity;
+  const boundMaxX = hasFiniteMax ? profMaxX + maxOffsetPad : Infinity;
+  const boundMinY = hasFiniteMax ? profMinY - maxOffsetPad : -Infinity;
+  const boundMaxY = hasFiniteMax ? profMaxY + maxOffsetPad : Infinity;
+
+  let initDistSq = Infinity;
+  if (hasFiniteMax) {
+    const rawMaxDistSq = maxOffset * maxOffset;
+    if (Number.isFinite(rawMaxDistSq)) {
+      initDistSq = rawMaxDistSq * BOUND_PAD_FACTOR;
+    }
+  }
+
+  const tree =
+    segCount > PROFILE_TREE_MIN_SEGMENTS
+      ? buildProfileSegmentTree(segCount, segMinX, segMaxX, segMinY, segMaxY)
+      : null;
+  const stack = tree ? new Int32Array(64) : null;
+  const stackDist = tree ? new Float64Array(64) : null;
+
   const samples: SampledProfilePoint[] = [];
-  for (const entity of entities) {
+  for (let eIdx = 0; eIdx < entities.length; eIdx++) {
+    const entity = entities[eIdx];
     if (!is2dEntity(entity) || entity.type !== "point") continue;
     const elevation = getEntityElevation(entity);
     if (elevation === null) continue;
-    const px = entity.coords[0], py = entity.coords[1];
-    let bestOffset = Infinity, bestStation = 0;
-    for (let i = 0; i < segLen.length; i++) {
-      const a = pts[i], b = pts[i + 1];
-      const dx = b.x - a.x, dy = b.y - a.y;
-      const lenSq = dx * dx + dy * dy;
-      const t = lenSq === 0 ? 0 : Math.max(0, Math.min(1, ((px - a.x) * dx + (py - a.y) * dy) / lenSq));
-      const qx = a.x + t * dx, qy = a.y + t * dy;
-      const off = Math.hypot(px - qx, py - qy);
-      if (off < bestOffset) {
-        bestOffset = off;
-        bestStation = segCum[i] + t * segLen[i];
+    const px = entity.coords[0];
+    const py = entity.coords[1];
+    if (hasFiniteMax && (px < boundMinX || px > boundMaxX || py < boundMinY || py > boundMaxY)) {
+      continue;
+    }
+
+    let bestDistSq = initDistSq;
+    let bestSegIdx = segCount;
+    let bestT = 0;
+
+    if (tree && stack && stackDist) {
+      const { segIndices, nodeMinX, nodeMaxX, nodeMinY, nodeMaxY, nodeLeft, nodeRight } = tree;
+      let sp = 1;
+      stack[0] = 0;
+      stackDist[0] = 0;
+
+      while (sp > 0) {
+        sp--;
+        if (stackDist[sp] > bestDistSq) continue;
+        const node = stack[sp];
+        const left = nodeLeft[node];
+        if (left < 0) {
+          const start = -left - 1;
+          const end = nodeRight[node];
+          for (let k = start; k < end; k++) {
+            const segIdx = segIndices[k];
+            const sAx = ax[segIdx];
+            const sAy = ay[segIdx];
+            const sDx = dx[segIdx];
+            const sDy = dy[segIdx];
+            const sLenSq = lenSq[segIdx];
+            let t = 0;
+            if (sLenSq !== 0) {
+              t = ((px - sAx) * sDx + (py - sAy) * sDy) / sLenSq;
+              if (t < 0) t = 0;
+              else if (t > 1) t = 1;
+            }
+            const rx = px - (sAx + t * sDx);
+            const ry = py - (sAy + t * sDy);
+            const dSq = rx * rx + ry * ry;
+            if (dSq < bestDistSq || (dSq === bestDistSq && segIdx < bestSegIdx)) {
+              bestDistSq = dSq;
+              bestSegIdx = segIdx;
+              bestT = t;
+            }
+          }
+        } else {
+          const right = nodeRight[node];
+          const ldx = px < nodeMinX[left] ? nodeMinX[left] - px : px > nodeMaxX[left] ? px - nodeMaxX[left] : 0;
+          const ldy = py < nodeMinY[left] ? nodeMinY[left] - py : py > nodeMaxY[left] ? py - nodeMaxY[left] : 0;
+          const lDistSq = ldx * ldx + ldy * ldy;
+
+          const rdx = px < nodeMinX[right] ? nodeMinX[right] - px : px > nodeMaxX[right] ? px - nodeMaxX[right] : 0;
+          const rdy = py < nodeMinY[right] ? nodeMinY[right] - py : py > nodeMaxY[right] ? py - nodeMaxY[right] : 0;
+          const rDistSq = rdx * rdx + rdy * rdy;
+
+          if (lDistSq <= rDistSq) {
+            if (rDistSq <= bestDistSq) {
+              stack[sp] = right;
+              stackDist[sp] = rDistSq;
+              sp++;
+            }
+            if (lDistSq <= bestDistSq) {
+              stack[sp] = left;
+              stackDist[sp] = lDistSq;
+              sp++;
+            }
+          } else {
+            if (lDistSq <= bestDistSq) {
+              stack[sp] = left;
+              stackDist[sp] = lDistSq;
+              sp++;
+            }
+            if (rDistSq <= bestDistSq) {
+              stack[sp] = right;
+              stackDist[sp] = rDistSq;
+              sp++;
+            }
+          }
+        }
+      }
+    } else {
+      for (let segIdx = 0; segIdx < segCount; segIdx++) {
+        const sAx = ax[segIdx];
+        const sAy = ay[segIdx];
+        const sDx = dx[segIdx];
+        const sDy = dy[segIdx];
+        const sLenSq = lenSq[segIdx];
+        let t = 0;
+        if (sLenSq !== 0) {
+          t = ((px - sAx) * sDx + (py - sAy) * sDy) / sLenSq;
+          if (t < 0) t = 0;
+          else if (t > 1) t = 1;
+        }
+        const rx = px - (sAx + t * sDx);
+        const ry = py - (sAy + t * sDy);
+        const dSq = rx * rx + ry * ry;
+        if (dSq < bestDistSq || (dSq === bestDistSq && segIdx < bestSegIdx)) {
+          bestDistSq = dSq;
+          bestSegIdx = segIdx;
+          bestT = t;
+        }
       }
     }
-    if (bestOffset <= maxOffset) {
-      samples.push({ entityId: entity.id, station: bestStation, offset: bestOffset, elevation, x: px, y: py });
+
+    if (bestSegIdx < segCount) {
+      const qx = ax[bestSegIdx] + bestT * dx[bestSegIdx];
+      const qy = ay[bestSegIdx] + bestT * dy[bestSegIdx];
+      const bestOffset = Math.hypot(px - qx, py - qy);
+      if (bestOffset <= maxOffset) {
+        const bestStation = segCum[bestSegIdx] + bestT * segLen[bestSegIdx];
+        samples.push({
+          entityId: entity.id,
+          station: bestStation,
+          offset: bestOffset,
+          elevation,
+          x: px,
+          y: py,
+        });
+      }
     }
   }
   return samples.sort((a, b) => a.station - b.station);

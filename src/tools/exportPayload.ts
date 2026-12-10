@@ -36,12 +36,12 @@ export function buildTextExportPayload<
   const textField = options.textField ?? ("content" as TTextField);
   const base64Field = options.base64Field ?? ("base64" as TBase64Field);
   const hasPath = Boolean(options.path);
-  const shouldInclude = options.includeContent ?? !hasPath;
+  const shouldInclude = options.includeContent ?? true;
 
   const payload: Record<string, unknown> = {};
 
   if (shouldInclude) {
-    const encoding: ExportEncoding = options.encoding ?? "utf8";
+    const encoding: ExportEncoding = options.encoding ?? "both";
     if (encoding === "utf8" || encoding === "both") {
       payload[textField] = text;
     }

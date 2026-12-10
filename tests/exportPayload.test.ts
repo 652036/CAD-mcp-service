@@ -8,15 +8,16 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createCadMcpServer } from "../src/server/CadMcpServer.js";
 import { buildTextExportPayload } from "../src/tools/exportPayload.js";
 
-test("buildTextExportPayload enforces single-encoding defaults and opt-in controls", () => {
+test("buildTextExportPayload preserves the default payload and supports smaller responses", () => {
   const sample = "hello 尺寸\nworld";
   const expectedBytes = Buffer.byteLength(sample, "utf8");
   const expectedBase64 = Buffer.from(sample, "utf8").toString("base64");
 
-  // Inline default -> utf8 only
   const inlineDefault = buildTextExportPayload(sample);
-  assert.deepEqual(inlineDefault, { content: sample, byte_length: expectedBytes });
-  assert.equal("base64" in inlineDefault, false);
+  assert.deepEqual(inlineDefault, { content: sample, base64: expectedBase64, byte_length: expectedBytes });
+
+  const inlineUtf8 = buildTextExportPayload(sample, { encoding: "utf8" });
+  assert.deepEqual(inlineUtf8, { content: sample, byte_length: expectedBytes });
 
   // Inline explicit base64 -> base64 only
   const inlineBase64 = buildTextExportPayload(sample, { encoding: "base64" });
@@ -27,14 +28,13 @@ test("buildTextExportPayload enforces single-encoding defaults and opt-in contro
   const inlineBoth = buildTextExportPayload(sample, { encoding: "both" });
   assert.deepEqual(inlineBoth, { content: sample, base64: expectedBase64, byte_length: expectedBytes });
 
-  // Disk write default -> metadata only (no text, no base64)
   const diskDefault = buildTextExportPayload(sample, { path: "/tmp/out.txt" });
-  assert.deepEqual(diskDefault, { byte_length: expectedBytes, path: "/tmp/out.txt" });
-  assert.equal("content" in diskDefault, false);
-  assert.equal("base64" in diskDefault, false);
+  assert.deepEqual(diskDefault, { ...inlineDefault, path: "/tmp/out.txt" });
 
-  // Disk write with includeContent: true -> utf8 by default
-  const diskUtf8 = buildTextExportPayload(sample, { path: "/tmp/out.txt", includeContent: true });
+  const diskMetadata = buildTextExportPayload(sample, { path: "/tmp/out.txt", includeContent: false });
+  assert.deepEqual(diskMetadata, { byte_length: expectedBytes, path: "/tmp/out.txt" });
+
+  const diskUtf8 = buildTextExportPayload(sample, { path: "/tmp/out.txt", encoding: "utf8" });
   assert.deepEqual(diskUtf8, { content: sample, byte_length: expectedBytes, path: "/tmp/out.txt" });
   assert.equal("base64" in diskUtf8, false);
 
@@ -51,11 +51,10 @@ test("buildTextExportPayload enforces single-encoding defaults and opt-in contro
 
   // Custom field names for SVG
   const svgDefault = buildTextExportPayload("<svg/>", { textField: "svg", base64Field: "svg_base64" });
-  assert.deepEqual(svgDefault, { svg: "<svg/>", byte_length: 6 });
-  assert.equal("svg_base64" in svgDefault, false);
+  assert.deepEqual(svgDefault, { svg: "<svg/>", svg_base64: Buffer.from("<svg/>").toString("base64"), byte_length: 6 });
 });
 
-test("all nine text export tools default to single encoding and omit inline payloads on disk writes", async () => {
+test("all nine text export tools preserve default content and allow smaller responses", async () => {
   const server = await createCadMcpServer();
   const client = new Client({ name: "export-payload-regression-test", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -102,17 +101,13 @@ test("all nine text export tools default to single encoding and omit inline payl
     ];
 
     for (const tool of diskTools) {
-      // 1. Default inline call: UTF-8 text only, NO base64 field (regression guard against dual encoding)
+      // Existing callers receive both fields even when saving to disk.
       const inlineRes = await call(tool.name, {});
       const inlineData = inlineRes.data!;
       assert.equal(typeof inlineData[tool.textField], "string", `${tool.name} inline should include ${tool.textField}`);
       const inlineText = inlineData[tool.textField] as string;
       assert.ok(inlineText.length > 0, `${tool.name} inline text should be non-empty`);
-      assert.equal(
-        tool.base64Field in inlineData,
-        false,
-        `${tool.name} default inline response must NOT include duplicate ${tool.base64Field}`,
-      );
+      assert.equal(Buffer.from(inlineData[tool.base64Field] as string, "base64").toString("utf8"), inlineText);
       assert.equal(inlineData.byte_length, Buffer.byteLength(inlineText, "utf8"), `${tool.name} byte_length mismatch`);
 
       // 2. Inline encoding: "base64" -> base64 only, NO raw text field
@@ -132,16 +127,23 @@ test("all nine text export tools default to single encoding and omit inline payl
       assert.equal(bothData.byte_length, Buffer.byteLength(bothText, "utf8"));
       if (tool.deterministic) assert.equal(bothText, inlineText);
 
-      // 4. Disk write with path (default include_content: false) -> metadata only, exact bytes on disk
+      // Save to disk with the existing response fields, then verify explicit metadata-only mode.
       const outPath = path.join(tmpDir, `${tool.name}.${tool.ext}`);
       const diskRes = await call(tool.name, { path: outPath });
       const diskData = diskRes.data!;
       assert.equal(diskData.path, outPath);
-      assert.equal(tool.textField in diskData, false, `${tool.name} with path must omit ${tool.textField} by default`);
-      assert.equal(tool.base64Field in diskData, false, `${tool.name} with path must omit ${tool.base64Field} by default`);
       const written = await readFile(outPath, "utf8");
+      assert.equal(diskData[tool.textField], written);
+      assert.equal(Buffer.from(diskData[tool.base64Field] as string, "base64").toString("utf8"), written);
       assert.equal(diskData.byte_length, Buffer.byteLength(written, "utf8"), `${tool.name} disk byte_length must match file`);
       if (tool.deterministic) assert.equal(written, inlineText, `${tool.name} written file must match inline UTF-8 output`);
+
+      const metadataPath = path.join(tmpDir, `${tool.name}-meta.${tool.ext}`);
+      const metadata = (await call(tool.name, { path: metadataPath, include_content: false })).data!;
+      assert.equal(metadata.path, metadataPath);
+      assert.equal(tool.textField in metadata, false);
+      assert.equal(tool.base64Field in metadata, false);
+      assert.equal(metadata.byte_length, (await readFile(metadataPath)).byteLength);
 
       // 5. Disk write with path + include_content: true + encoding: "base64"
       const outPathOpt = path.join(tmpDir, `${tool.name}-opt.${tool.ext}`);
@@ -158,8 +160,8 @@ test("all nine text export tools default to single encoding and omit inline payl
     const genDefault = (await call("generate_svg", {})).data!;
     assert.equal(typeof genDefault.svg, "string");
     assert.ok((genDefault.svg as string).length > 0);
-    assert.equal("svg_base64" in genDefault, false, "generate_svg default response must NOT include duplicate svg_base64");
     const svgText = genDefault.svg as string;
+    assert.equal(Buffer.from(genDefault.svg_base64 as string, "base64").toString("utf8"), svgText);
     const svgByteLen = Buffer.byteLength(svgText, "utf8");
     assert.equal(genDefault.byte_length, svgByteLen);
 

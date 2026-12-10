@@ -420,7 +420,7 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
   for (const [name, encoder] of exports) {
     const fmt = name.replace("export_", "").toUpperCase();
     server.registerTool(name, {
-      description: `Export entities to ${fmt} format. When \`path\` is set, writes UTF-8 to disk and returns metadata only unless \`include_content\` is true. Inline responses default to \`encoding: "utf8"\` (omitting \`base64\`); pass \`encoding: "base64"\` or \`"both"\` to opt in.`,
+      description: `Export entities to ${fmt} format. Optional \`path\` writes UTF-8 to disk. Returns UTF-8 and Base64 by default. Use \`encoding\` to select a single format or \`include_content: false\` to return metadata only.`,
       inputSchema: textExportSchema,
     }, async (args) => {
       try {
