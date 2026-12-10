@@ -441,6 +441,8 @@ test("CRIT-14: buildPdfFromSvg and generate_pdf emit structurally valid PDF with
 
   const ctx = await createConnectedClient();
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-pdf-test-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
   try {
     await ctx.callTool("create_rectangle", { x: 100, y: 200, width: 60, height: 40 });
     await ctx.callTool("add_text", { content: "主轴图_A3", position: { x: 105, y: 215 }, height: 5 });
@@ -465,6 +467,8 @@ test("CRIT-14: buildPdfFromSvg and generate_pdf emit structurally valid PDF with
     });
     assertValidPdfStructure(a4Buf, [0, 0, 595, 842]);
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await ctx.close();
     await rm(dir, { recursive: true, force: true });
   }
@@ -795,6 +799,8 @@ test("HIGH-24, LOW-06, MED-13, MED-21: Prompts tool names/intro, template resour
 test("ioTools 3D mesh export/import integration (STL/OBJ/glTF/3MF binary Buffer)", async () => {
   const ctx = await createConnectedClient();
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-3d-io-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
   try {
     await ctx.callTool("create_box", { width: 20, height: 15, depth: 10 });
     const stlRes = await ctx.callTool("export_stl", {});
@@ -820,6 +826,8 @@ test("ioTools 3D mesh export/import integration (STL/OBJ/glTF/3MF binary Buffer)
     const mfBuf = await readFile(out3mf);
     assert.equal(mfBuf.subarray(0, 2).toString("ascii"), "PK", "3MF must be a valid ZIP archive starting with PK");
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await ctx.close();
     await rm(dir, { recursive: true, force: true });
   }
@@ -1174,6 +1182,8 @@ test("SEC: import_dwg validates paths and delimits dwg2dxf positional input with
   const canaryFile = path.join(dir, "canary.dxf");
   const origPath = process.env.PATH;
   const origCwd = process.cwd();
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
   const ctx = await createConnectedClient();
 
   try {
@@ -1181,7 +1191,7 @@ test("SEC: import_dwg validates paths and delimits dwg2dxf positional input with
     await writeFile(path.join(dir, "-dash-file.dwg"), "stub-dwg", "utf8");
 
     // Create stub dwg2dxf that mimics getopt_long (-o <out> or -o<out>, stopping at --)
-    const { mkdir } = await import("node:fs/promises");
+    const { mkdir, realpath } = await import("node:fs/promises");
     await mkdir(binDir, { recursive: true });
     const minimalDxf = [
       "0", "SECTION", "2", "ENTITIES",
@@ -1257,9 +1267,11 @@ test("SEC: import_dwg validates paths and delimits dwg2dxf positional input with
       assert.equal(argv[2], "--");
       assert.equal(path.isAbsolute(argv[3]), true, `Expected absolute input path, got ${argv[3]}`);
     }
-    assert.equal(calls[0][3], path.resolve(dir, "sample.dwg"));
-    assert.equal(calls[1][3], path.resolve(dir, "-dash-file.dwg"));
+    assert.equal(calls[0][3], await realpath(path.join(dir, "sample.dwg")));
+    assert.equal(calls[1][3], await realpath(path.join(dir, "-dash-file.dwg")));
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     process.chdir(origCwd);
     process.env.PATH = origPath;
     await ctx.close();

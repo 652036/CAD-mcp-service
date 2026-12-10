@@ -1,4 +1,5 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Entity2D, GeoReferenceMetadata, NewEntity2D } from "../core/types.js";
@@ -9,11 +10,13 @@ import type { CadSession } from "../session/index.js";
 import { assertLayerUnlocked, ensureLayerForCreate, lengthUnitSchema, toolError } from "../utils/common.js";
 import { transformBetweenLocalAndWorld } from "../utils/crs.js";
 import { is2dEntity } from "../utils/entityKinds.js";
+import { resolveSafeWritePath } from "../utils/pathConfinement.js";
+import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { normalizeLengthUnit, toMillimetres, type LengthUnit } from "./units.js";
 import { mcpJson } from "./mcpJson.js";
 
 async function loadInput(args: { content?: string; path?: string; encoding?: "utf8" | "base64" }): Promise<string> {
-  if (args.path) return readFile(args.path, "utf8");
+  if (args.path) return readFile(await resolveAllowedReadPath(args.path), "utf8");
   if (!args.content) throw new Error("Either path or content is required");
   return args.encoding === "base64" ? Buffer.from(args.content, "base64").toString("utf8") : args.content;
 }
@@ -142,14 +145,18 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
     "Export 2D entities to a GeoJSON FeatureCollection while preserving layer and properties metadata.",
     { entity_ids: z.array(z.string()).optional(), path: z.string().optional() },
     async (args) => {
+      const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
       const report = exportEntitiesToGeoJsonWithReport(select2dEntities(session, args.entity_ids));
       const content = JSON.stringify(report.featureCollection, null, 2);
       const base64 = Buffer.from(content, "utf8").toString("base64");
-      if (args.path) await writeFile(args.path, content, "utf8");
+      if (safePath) {
+        await mkdir(dirname(safePath), { recursive: true });
+        await writeFile(safePath, content, "utf8");
+      }
       return {
         entity_ids: report.exportedIds,
         data: {
-          content, base64, ...(args.path ? { path: args.path } : {}),
+          content, base64, ...(safePath ? { path: safePath } : {}),
           exported_count: report.exportedIds.length, skipped_ids: report.skippedIds, skipped_count: report.skippedIds.length,
         },
       };
@@ -161,17 +168,21 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
     "Export 2D entities as a zipped ESRI Shapefile package and optionally write it to disk.",
     { entity_ids: z.array(z.string()).optional(), path: z.string().optional() },
     async (args) => {
+      const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
       const entities = select2dEntities(session, args.entity_ids);
       const georef = session.sceneGraph.getGeoReference();
       const nonDefault = (georef.drawingScale ?? 1) !== 1 || (georef.origin?.x ?? 0) !== 0 || (georef.origin?.y ?? 0) !== 0;
       const exportEntities = nonDefault ? entities.map((e) => transformEntityLocalToWorld(e, georef)) : entities;
       const report = exportEntitiesToGeoJsonWithReport(exportEntities);
       const zipped = await exportEntitiesToShapefileZip(exportEntities, { crs: georef.crs });
-      if (args.path) await writeFile(args.path, Buffer.from(zipped));
+      if (safePath) {
+        await mkdir(dirname(safePath), { recursive: true });
+        await writeFile(safePath, Buffer.from(zipped));
+      }
       return {
         entity_ids: report.exportedIds,
         data: {
-          path: args.path, zip_base64: Buffer.from(zipped).toString("base64"), bytes: zipped.byteLength,
+          path: safePath, zip_base64: Buffer.from(zipped).toString("base64"), bytes: zipped.byteLength,
           skipped_ids: report.skippedIds, skipped_count: report.skippedIds.length,
         },
       };

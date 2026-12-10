@@ -72,6 +72,7 @@ For the repository verification scripts, create local `mcp.config.json` by copyi
 - Command submission is not retried. The states `submitted` and `idle_observed` describe transport/idle observations, not successful geometry or settings changes. `timeout` means idle was not observed before the polling deadline and is returned as an MCP error with command observation data. `timeoutMs` bounds idle polling after COM `SendCommand` returns, while a separate 45-second bridge timeout bounds blocking COM calls. Inspect the intended results with entity/variable queries. After a timeout or uncertain failure, do not resend before checking the drawing and command state.
 - For DWG, call `dwg_tools_status` first. DWG import is wired through LibreDWG `dwg2dxf`; DWG export currently depends on strict DXF compatibility and may require external conversion.
 - For geospatial/research outputs, set CRS, extent, and drawing scale metadata before final layout/export.
+- Relative filesystem paths share the read/write root `CAD_MCP_WORKSPACE_ROOT` (default: the MCP server working directory). Additional directories in `CAD_MCP_ALLOWED_DIRS` (platform path-list separator) are read-only and can be addressed by absolute paths. Out-of-root paths and links that escape the corresponding allowed roots are rejected; inline `content` imports remain supported.
 
 ## Validation Checklist
 
