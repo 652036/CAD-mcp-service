@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import fsPromises, { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -1293,5 +1296,222 @@ test("SEC: import_dwg validates paths and delimits dwg2dxf positional input with
     process.env.PATH = origPath;
     await ctx.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("PERF: detectDwgTools caches PATH lookups, deduplicates dirs, skips directories, invalidates on env change, and spawns zero subprocesses", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "cad-dwg-cache-"));
+  const dirA = path.join(root, "a");
+  const dirB = path.join(root, "b");
+  const dirC = path.join(root, "c");
+  const origPath = process.env.PATH;
+  const origPathext = process.env.PATHEXT;
+  const ext = process.platform === "win32" ? ".exe" : "";
+
+  const origAccess = fsPromises.access;
+  let accessCount = 0;
+  const accessMock = t.mock.method(fsPromises, "access", (...args: Parameters<typeof fsPromises.access>) => {
+    accessCount++;
+    return origAccess(...args);
+  });
+  const spawnMock = t.mock.method(childProcess, "spawn");
+  syncBuiltinESMExports();
+
+  try {
+    await mkdir(dirA, { recursive: true });
+    await mkdir(dirB, { recursive: true });
+    await mkdir(dirC, { recursive: true });
+
+    // On POSIX, a directory with mode 0o755 passes access(X_OK) and must be rejected via stat().isFile()
+    if (process.platform !== "win32") {
+      await mkdir(path.join(dirA, "dwg2dxf"), { recursive: true });
+    }
+    const binBDwg2dxf = path.join(dirB, `dwg2dxf${ext}`);
+    const binBDxf2dwg = path.join(dirB, `dxf2dwg${ext}`);
+    const binCDwg2dxf = path.join(dirC, `dwg2dxf${ext}`);
+    await writeFile(binBDwg2dxf, "stub", { mode: 0o755 });
+    await writeFile(binBDxf2dwg, "stub", { mode: 0o755 });
+    await writeFile(binCDwg2dxf, "stub", { mode: 0o755 });
+
+    // Duplicate directories in PATH should be deduplicated while preserving first-seen order
+    process.env.PATH = [dirA, dirA, dirB, dirB].join(path.delimiter);
+    accessCount = 0;
+    const cold = await detectDwgTools();
+    assert.equal(cold.dwg2dxf, binBDwg2dxf, "Should skip directory match in dirA and find file in dirB");
+    assert.equal(cold.dxf2dwg, binBDxf2dwg);
+    assert.equal(spawnMock.mock.callCount(), 0, "detectDwgTools must not spawn which/where subprocesses");
+    const coldAccessCount = accessCount;
+    assert.ok(coldAccessCount > 0, "Cold lookup should probe filesystem");
+    if (process.platform !== "win32") {
+      // Only 2 unique dirs (dirA, dirB) x 2 binaries = 4 access calls
+      assert.equal(coldAccessCount, 4, `Expected deduplicated PATH to perform 4 access calls, got ${coldAccessCount}`);
+    }
+
+    // Benchmark 9 subsequent warm calls (10 total) — zero spawns, zero extra access calls, sub-ms average
+    const warmStart = performance.now();
+    for (let i = 0; i < 9; i++) {
+      const hit = await detectDwgTools();
+      assert.equal(hit.dwg2dxf, binBDwg2dxf);
+      assert.equal(hit.dxf2dwg, binBDxf2dwg);
+    }
+    const warmElapsedMs = performance.now() - warmStart;
+    assert.equal(accessCount, coldAccessCount, "Warm cache hits must not call fs.access");
+    assert.equal(spawnMock.mock.callCount(), 0, "Warm cache hits must not spawn subprocesses");
+    assert.ok(warmElapsedMs / 9 < 1, `Expected sub-millisecond cached lookup, got ${(warmElapsedMs / 9).toFixed(3)} ms`);
+
+    // Mutating PATH must immediately use a new cache key
+    process.env.PATH = [dirC, dirB].join(path.delimiter);
+    const updated = await detectDwgTools();
+    assert.equal(updated.dwg2dxf, binCDwg2dxf);
+    assert.equal(updated.dxf2dwg, binBDxf2dwg);
+    assert.ok(accessCount > coldAccessCount, "PATH change must trigger fresh probe");
+
+    // Mutating PATHEXT must also produce a new cache key
+    const beforePathextCount = accessCount;
+    process.env.PATHEXT = `${origPathext ?? ".EXE"};.CUSTOM`;
+    await detectDwgTools();
+    assert.ok(accessCount > beforePathextCount, "PATHEXT change must trigger fresh probe");
+  } finally {
+    accessMock.mock.restore();
+    spawnMock.mock.restore();
+    syncBuiltinESMExports();
+    process.env.PATH = origPath;
+    if (origPathext === undefined) delete process.env.PATHEXT;
+    else process.env.PATHEXT = origPathext;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("PERF: detectDwgTools runs binary lookups in parallel, deduplicates in-flight calls, and caps cache at 32 entries", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "cad-dwg-parallel-"));
+  const origPath = process.env.PATH;
+  const origAccess = fsPromises.access;
+
+  let activeAccess = 0;
+  let maxConcurrentAccess = 0;
+  let accessCount = 0;
+  const accessMock = t.mock.method(fsPromises, "access", async (...args: Parameters<typeof fsPromises.access>) => {
+    accessCount++;
+    activeAccess++;
+    maxConcurrentAccess = Math.max(maxConcurrentAccess, activeAccess);
+    await new Promise((r) => setTimeout(r, 5));
+    try {
+      return await origAccess(...args);
+    } finally {
+      activeAccess--;
+    }
+  });
+  syncBuiltinESMExports();
+
+  try {
+    const emptyDirs = await Promise.all(
+      Array.from({ length: 4 }, async (_, i) => {
+        const d = path.join(root, `d${i}`);
+        await mkdir(d, { recursive: true });
+        return d;
+      }),
+    );
+
+    // Concurrent detectDwgTools calls on same PATH should deduplicate in-flight probes and run in parallel
+    process.env.PATH = emptyDirs.join(path.delimiter);
+    accessCount = 0;
+    const [r1, r2] = await Promise.all([detectDwgTools(), detectDwgTools()]);
+    assert.deepEqual(r1, {});
+    assert.deepEqual(r2, {});
+    assert.ok(maxConcurrentAccess >= 2, `Expected parallel probing (maxConcurrentAccess >= 2), got ${maxConcurrentAccess}`);
+    if (process.platform !== "win32") {
+      // 4 dirs x 2 binaries = 8 total probes across both concurrent calls (in-flight dedup)
+      assert.equal(accessCount, 8, `Expected 8 deduplicated access calls, got ${accessCount}`);
+    }
+
+    // Fill cache with > 32 entries (17 unique PATHs x 2 binaries = 34 entries) so oldest PATH is evicted
+    const firstPath = process.env.PATH;
+    for (let i = 0; i < 17; i++) {
+      process.env.PATH = path.join(root, `cap-${i}`);
+      await detectDwgTools();
+    }
+    const beforeRequery = accessCount;
+    process.env.PATH = firstPath;
+    await detectDwgTools();
+    assert.ok(accessCount > beforeRequery, "Oldest entry should have been evicted once cache exceeded 32 entries");
+  } finally {
+    accessMock.mock.restore();
+    syncBuiltinESMExports();
+    process.env.PATH = origPath;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("PERF: withDwgTool probes only the required binary, expires negative-miss TTL, and evicts cache on ENOENT", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "cad-dwg-single-"));
+  const binDir = path.join(root, "bin");
+  const origPath = process.env.PATH;
+  const origNow = Date.now;
+  const origAccess = fsPromises.access;
+  const probedPaths: string[] = [];
+
+  const accessMock = t.mock.method(fsPromises, "access", (...args: Parameters<typeof fsPromises.access>) => {
+    probedPaths.push(String(args[0]));
+    return origAccess(...args);
+  });
+  syncBuiltinESMExports();
+
+  const ctx = await createConnectedClient();
+  try {
+    await mkdir(binDir, { recursive: true });
+    process.env.PATH = binDir;
+
+    // 1. import_dwg only probes dwg2dxf (not dxf2dwg)
+    probedPaths.length = 0;
+    const impMissing = await ctx.callTool("import_dwg", {
+      content: Buffer.from("stub", "utf8").toString("base64"),
+      encoding: "base64",
+    });
+    assert.equal(impMissing.success, false);
+    assert.match(impMissing.error, /dwg2dxf binary not found/i);
+    assert.ok(probedPaths.some((p) => path.basename(p).startsWith("dwg2dxf")));
+    assert.equal(probedPaths.some((p) => path.basename(p).startsWith("dxf2dwg")), false, "import_dwg must not probe dxf2dwg");
+
+    // 2. export_dwg only probes dxf2dwg (not dwg2dxf)
+    probedPaths.length = 0;
+    const expMissing = await ctx.callTool("export_dwg", {});
+    assert.equal(expMissing.success, false);
+    assert.match(expMissing.error, /dxf2dwg binary not found/i);
+    assert.ok(probedPaths.some((p) => path.basename(p).startsWith("dxf2dwg")));
+    assert.equal(probedPaths.some((p) => path.basename(p).startsWith("dwg2dxf")), false, "export_dwg must not probe dwg2dxf");
+
+    // 3. Negative-miss TTL: newly installed binary is not seen before 30s, but is detected after 30s TTL expires
+    const ext = process.platform === "win32" ? ".exe" : "";
+    const installedBin = path.join(binDir, `dwg2dxf${ext}`);
+    await writeFile(installedBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    const cachedMiss = await detectDwgTools();
+    assert.equal(cachedMiss.dwg2dxf, undefined, "Negative miss should remain cached within 30s TTL");
+
+    const baseNow = origNow();
+    Date.now = () => baseNow + 31_000;
+    const afterTtl = await detectDwgTools();
+    assert.equal(afterTtl.dwg2dxf, installedBin, "Expired negative miss should re-probe and find newly installed binary");
+
+    // 4. ENOENT eviction: removing a cached binary evicts its cache entry when runConverter fails with ENOENT
+    if (process.platform !== "win32") {
+      await rm(installedBin);
+      const enoentRes = await ctx.callTool("import_dwg", {
+        content: Buffer.from("stub", "utf8").toString("base64"),
+        encoding: "base64",
+      });
+      assert.equal(enoentRes.success, false);
+      assert.match(enoentRes.error, /ENOENT/i);
+
+      const afterEvict = await detectDwgTools();
+      assert.equal(afterEvict.dwg2dxf, undefined, "ENOENT in runConverter must evict stale cached binary path");
+    }
+  } finally {
+    Date.now = origNow;
+    accessMock.mock.restore();
+    syncBuiltinESMExports();
+    process.env.PATH = origPath;
+    await ctx.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
