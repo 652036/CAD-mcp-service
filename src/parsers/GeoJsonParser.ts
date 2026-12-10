@@ -1,4 +1,5 @@
 import type { Entity2D, NewEntity2D } from "../core/types.js";
+import { safeJsonParse, sanitizeJsonValue } from "../utils/common.js";
 
 type GeoJsonGeometry =
   | { type: "Point"; coordinates: number[] }
@@ -75,8 +76,11 @@ function polygonEntity(
 function featureToEntities(feature: GeoJsonFeature, source = "geojson"): NewEntity2D[] {
   const g = feature.geometry;
   if (!g) return [];
-  const props: Record<string, unknown> = { ...(feature.properties ?? {}), source, geoJsonId: feature.id };
-  const rawLayer = feature.properties?.layer;
+  const rawProps = feature.properties && typeof feature.properties === "object" && !Array.isArray(feature.properties)
+    ? sanitizeJsonValue(feature.properties)
+    : {};
+  const props: Record<string, unknown> = { ...rawProps, source, geoJsonId: feature.id };
+  const rawLayer = rawProps.layer;
   const layer = typeof rawLayer === "string" && rawLayer.trim() ? rawLayer.trim() : undefined;
   const mapMany = <T>(items: T[], multi: boolean, build: (item: T, id?: string) => NewEntity2D | null) =>
     items.flatMap((item, i) => {
@@ -115,7 +119,7 @@ export function parseGeoJsonObjectToEntities(
 }
 
 export function parseGeoJsonToEntities(text: string): NewEntity2D[] {
-  return parseGeoJsonObjectToEntities(JSON.parse(text) as GeoJsonFeatureCollection | GeoJsonFeature);
+  return parseGeoJsonObjectToEntities(safeJsonParse<GeoJsonFeatureCollection | GeoJsonFeature>(text));
 }
 
 function entityToGeometry(entity: Entity2D, properties: Record<string, unknown>): GeoJsonGeometry | null {

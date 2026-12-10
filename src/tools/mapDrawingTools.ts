@@ -18,6 +18,10 @@ const optStr = z.string().optional();
 const SAFE_TEMPLATE_FILENAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]*\.json$/;
 const MAX_GRID_LINES_PER_AXIS = 200;
 const MAX_TOTAL_GRID_LINES = 400;
+export const MAX_BATCH_DRAWINGS = 50;
+export const BATCH_DRAWING_LIMITS = Object.freeze({
+  maxDrawings: MAX_BATCH_DRAWINGS,
+});
 
 function assertDrawingExists(session: CadSession, drawingId: string): DrawingRecord {
   const drawing = session.drawingManager.getDrawing(drawingId);
@@ -286,8 +290,11 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
     renderFile: (drawing: DrawingRecord) => Promise<string | Buffer>,
   ) => reg(
     name, `Generate ${ext.toUpperCase()} files for one or more drawings and write them into an output directory.`,
-    { drawing_ids: z.array(z.string()).min(1), output_dir: idStr },
+    { drawing_ids: z.array(z.string()).min(1).max(MAX_BATCH_DRAWINGS), output_dir: idStr },
     async (args) => {
+      if (args.drawing_ids.length > MAX_BATCH_DRAWINGS) {
+        throw new Error(`Batch export exceeds maximum drawing limit (${args.drawing_ids.length} > ${MAX_BATCH_DRAWINGS}); split into smaller batches.`);
+      }
       const safeOutputDir = await resolveSafeWriteDir(args.output_dir);
       const drawings = args.drawing_ids.map((id) => assertDrawingExists(session, id));
       await mkdir(safeOutputDir, { recursive: true });
