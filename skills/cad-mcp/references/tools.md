@@ -36,6 +36,7 @@
 - Dimensions: `add_dimension_linear`, `add_dimension_angular`, `add_dimension_radial`, `add_dimension_diameter`, `add_linear_dimension`, `add_aligned_dimension`, `add_angular_dimension`, `add_radius_dimension`, `add_diameter_dimension`, `add_ordinate_dimension`, `add_baseline_dimension`, `add_continued_dimension`
 - Annotation: `add_text`, `add_mtext`, `add_leader`, `add_multileader`, `create_table`, `set_table_cell`, `add_surface_finish_symbol`, `add_weld_symbol`, `add_gdt_frame`, `add_center_mark`, `add_center_line`
 - Drawings: `create_viewport`, `set_view_standard`, `set_visual_style`, `create_drawing`, `add_view`, `add_section_view`, `add_detail_view`, `add_auxiliary_view`, `update_drawing_views`, `generate_pdf`, `generate_svg`
+  - View creation and `update_drawing_views` keep per-entity projection details by default. Set `compact_snapshot: true` to store digests instead. A later update without the option rebuilds the full details.
 
 ## Files, GIS, Raster, And Research Mapping
 
