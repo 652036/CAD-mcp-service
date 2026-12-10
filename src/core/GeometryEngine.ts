@@ -224,16 +224,43 @@ function classifyAxisFaceName([nx, ny, nz]: Vec3): string | undefined {
   return undefined;
 }
 
+const OCCT_SHAPE_HASH_UPPER_BOUND = 2147483647;
+
+export function createOcctShapeDeduplicator(oc?: OcctAny) {
+  const buckets = new Map<number, OcctAny[]>();
+  const hashShape = (shape: OcctAny): number => {
+    if (typeof shape?.HashCode === "function") return shape.HashCode(OCCT_SHAPE_HASH_UPPER_BOUND);
+    if (typeof oc?.TopTools_ShapeMapHasher?.HashCode === "function") {
+      return oc.TopTools_ShapeMapHasher.HashCode(shape, OCCT_SHAPE_HASH_UPPER_BOUND);
+    }
+    return 0;
+  };
+  return {
+    add(shape: OcctAny): boolean {
+      const key = hashShape(shape);
+      const bucket = buckets.get(key);
+      if (bucket) {
+        for (const existing of bucket) {
+          if (existing.IsSame(shape)) return false;
+        }
+        bucket.push(shape);
+        return true;
+      }
+      buckets.set(key, [shape]);
+      return true;
+    },
+  };
+}
+
 function extractShapeTopologyOcct(oc: OcctAny, shape: unknown, entityType?: string) {
-  const rawFaces: RawFace[] = [], seenFaces: OcctAny[] = [], st = oc.GeomAbs_SurfaceType;
+  const rawFaces: RawFace[] = [], seenFaces = createOcctShapeDeduplicator(oc), st = oc.GeomAbs_SurfaceType;
   const surfNames: Array<[unknown, string]> = [
     [st?.GeomAbs_Plane, "plane"], [st?.GeomAbs_Cylinder, "cylinder"], [st?.GeomAbs_Cone, "cone"],
     [st?.GeomAbs_Sphere, "sphere"], [st?.GeomAbs_Torus, "torus"], [st?.GeomAbs_BSplineSurface, "bspline"],
   ];
   forEachTopo(oc, shape, oc.TopAbs_ShapeEnum.TopAbs_FACE, (cur) => {
     const face = oc.TopoDS.Face_1(cur);
-    if (seenFaces.some((f) => f.IsSame(face))) return;
-    seenFaces.push(face);
+    if (!seenFaces.add(face)) return;
     const props = new oc.GProp_GProps_1();
     oc.BRepGProp.SurfaceProperties_1(face, props, false, false);
     const c = props.CentreOfMass();
@@ -261,11 +288,10 @@ function extractShapeTopologyOcct(oc: OcctAny, shape: unknown, entityType?: stri
     rawFaces[0].id = "surface";
   }
 
-  const rawEdges: RawEdge[] = [], seenEdges: OcctAny[] = [];
+  const rawEdges: RawEdge[] = [], seenEdges = createOcctShapeDeduplicator(oc);
   forEachTopo(oc, shape, oc.TopAbs_ShapeEnum.TopAbs_EDGE, (cur) => {
     const edge = oc.TopoDS.Edge_1(cur);
-    if (seenEdges.some((e) => e.IsSame(edge)) || oc.BRep_Tool.Degenerated(edge)) return;
-    seenEdges.push(edge);
+    if (oc.BRep_Tool.Degenerated(edge) || !seenEdges.add(edge)) return;
     const lp = new oc.GProp_GProps_1();
     oc.BRepGProp.LinearProperties(edge, lp, false, false);
     const pts: Vec3[] = [];
