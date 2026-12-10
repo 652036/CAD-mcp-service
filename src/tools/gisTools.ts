@@ -26,18 +26,21 @@ proj4.defs([
 
 const point3dSchema = z.object({ x: z.number(), y: z.number(), z: z.number().optional() });
 
-function reprojectCoord(from: string, to: string, point: { x: number; y: number; z?: number }) {
-  if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || (point.z !== undefined && !Number.isFinite(point.z))) {
-    throw new Error("Input coordinates must be finite numbers");
-  }
-  const input = point.z !== undefined ? [point.x, point.y, point.z] : [point.x, point.y];
-  const result = proj4(from, to, input);
-  const [x, y] = result;
-  const zVal = result.length >= 3 && result[2] !== undefined ? result[2] : point.z;
-  if (!Number.isFinite(x) || !Number.isFinite(y) || (zVal !== undefined && !Number.isFinite(zVal))) {
-    throw new Error(`Reprojection from ${from} to ${to} produced non-finite coordinates for (${point.x}, ${point.y}${point.z !== undefined ? `, ${point.z}` : ""})`);
-  }
-  return { x, y, z: zVal };
+function createReprojector(from: string, to: string) {
+  let converter: proj4.Converter | undefined;
+  return (point: { x: number; y: number; z?: number }) => {
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || (point.z !== undefined && !Number.isFinite(point.z))) {
+      throw new Error("Input coordinates must be finite numbers");
+    }
+    const input = point.z !== undefined ? [point.x, point.y, point.z] : [point.x, point.y];
+    const result = (converter ??= proj4(from, to)).forward(input);
+    const [x, y] = result;
+    const zVal = result.length >= 3 && result[2] !== undefined ? result[2] : point.z;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || (zVal !== undefined && !Number.isFinite(zVal))) {
+      throw new Error(`Reprojection from ${from} to ${to} produced non-finite coordinates for (${point.x}, ${point.y}${point.z !== undefined ? `, ${point.z}` : ""})`);
+    }
+    return { x, y, z: zVal };
+  };
 }
 
 function normalizeCrsKey(input: string): string {
@@ -112,7 +115,7 @@ export function registerGisTools(server: McpServer, session: CadSession): void {
     { from: z.string().min(1), to: z.string().min(1), point: point3dSchema },
     (args) => {
       const from = normalizeCrsKey(args.from), to = normalizeCrsKey(args.to);
-      return { point: reprojectCoord(from, to, args.point), from, to };
+      return { point: createReprojector(from, to)(args.point), from, to };
     },
   );
 
@@ -122,7 +125,7 @@ export function registerGisTools(server: McpServer, session: CadSession): void {
     { from: z.string().min(1), to: z.string().min(1), points: z.array(point3dSchema).min(1) },
     (args) => {
       const from = normalizeCrsKey(args.from), to = normalizeCrsKey(args.to);
-      const points = args.points.map((p) => reprojectCoord(from, to, p));
+      const points = args.points.map(createReprojector(from, to));
       return { points, count: points.length, from, to };
     },
   );

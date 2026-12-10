@@ -422,7 +422,7 @@ export class GeometryEngine {
 
   private computeEntityShapeFingerprint(entity: Entity3D): string {
     const props = entity.properties ?? {}, brep = typeof props.occtBrep === "string" ? props.occtBrep : undefined;
-    const profile = typeof props.profileId === "string" ? this.sceneGraph.getEntity(props.profileId) : undefined;
+    const profile = typeof props.profileId === "string" ? this.sceneGraph.getEntityRef(props.profileId) : undefined;
     const m = getStoredOcctMetrics(entity);
     const picked: Record<string, unknown> = {
       occtBrepHash: brep ? createHash("sha256").update(brep).digest("hex").slice(0, 16) : undefined,
@@ -449,7 +449,7 @@ export class GeometryEngine {
 
   private resolveSolidEntity(entityId: string, entity?: Entity3D): Entity3D | undefined {
     if (entity) return entity;
-    const sg = this.sceneGraph.getEntity(entityId);
+    const sg = this.sceneGraph.getEntityRef(entityId);
     return sg && is3dEntity(sg) ? sg : undefined;
   }
 

@@ -1,4 +1,5 @@
-import { deflateSync } from "node:zlib";
+import { promisify } from "node:util";
+import { deflate } from "node:zlib";
 import { escapeXml, FONT_FAMILY } from "./common.js";
 
 export interface PdfSheetSpec {
@@ -8,6 +9,7 @@ export interface PdfSheetSpec {
 }
 
 const MM_TO_PT = 72 / 25.4;
+const deflateAsync = promisify(deflate);
 
 /** [widthMm, heightMm, defaultLandscape] */
 const STANDARD_SHEETS: Record<string, readonly [number, number, boolean]> = {
@@ -92,7 +94,7 @@ export async function buildPdfFromSvg(options: {
     .raw()
     .toBuffer({ resolveWithObject: true });
 
-  const compressedImage = deflateSync(rendered.data, { level: 6 });
+  const compressedImage = await deflateAsync(rendered.data, { level: 6 });
   const contentStream = Buffer.from(
     `q\n${sheet.widthPt} 0 0 ${sheet.heightPt} 0 0 cm\n/Im1 Do\nQ\n0.5 w 0 0 0 RG\n12 12 ${Math.max(1, sheet.widthPt - 24)} ${Math.max(1, sheet.heightPt - 24)} re S`,
     "utf8",

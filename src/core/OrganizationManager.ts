@@ -96,10 +96,10 @@ export class OrganizationManager {
     }
   }
 
-  pruneGroupEntities(groupId: string, existingIds: ReadonlySet<string>): GroupRecord | undefined {
+  pruneGroupEntities(groupId: string, entityExists: (id: string) => boolean): GroupRecord | undefined {
     const group = this.groups.get(groupId);
     if (!group) return undefined;
-    group.entityIds = group.entityIds.filter((id) => existingIds.has(id));
+    group.entityIds = group.entityIds.filter(entityExists);
     return fastClone(group);
   }
 }

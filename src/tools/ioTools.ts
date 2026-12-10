@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -20,7 +20,15 @@ import { mcpJson } from "./mcpJson.js";
 
 type Matrix2D = [number, number, number, number, number, number];
 type InputArgs = { content?: string; path?: string; encoding?: "utf8" | "base64" };
+type DwgToolName = "dwg2dxf" | "dxf2dwg";
 type DwgToolBinaries = { dwg2dxf?: string; dxf2dwg?: string };
+type DwgToolCacheEntry = { value: string | undefined; expiresAt: number };
+
+const PATH_PROBE_BATCH_SIZE = 8;
+const DWG_TOOL_CACHE_MAX_ENTRIES = 32;
+const DWG_TOOL_CACHE_TTL_MS = 30_000;
+const dwgToolCache = new Map<string, DwgToolCacheEntry>();
+const dwgToolInFlight = new Map<string, Promise<string | undefined>>();
 
 const IDENTITY: Matrix2D = [1, 0, 0, 1, 0, 0];
 const SVG_SKIP = new Set(["defs", "clippath", "mask", "style", "title", "desc", "metadata", "script", "marker", "pattern", "lineargradient", "radialgradient", "filter"]);
@@ -356,35 +364,133 @@ function runConverter(binary: string, inputPath: string, outputPath: string): Pr
     let stdout = "", stderr = "";
     p.stdout.on("data", (c) => (stdout += c.toString()));
     p.stderr.on("data", (c) => (stderr += c.toString()));
-    p.on("error", reject);
+    p.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT" || err.code === "ENOTDIR" || err.code === "EACCES") evictCachedDwgBinary(binary);
+      reject(err);
+    });
     p.on("close", (code) => code === 0 ? resolve() : reject(new Error(`${path.basename(binary)} exited with code ${code}: ${stderr.trim() || stdout.trim()}`)));
   });
 }
 
+function getDwgToolCacheKey(name: DwgToolName): string {
+  const pathEnv = process.env.PATH ?? process.env.Path ?? "";
+  const pathExtEnv = process.env.PATHEXT ?? "";
+  return `${process.platform}\0${process.cwd()}\0${pathEnv}\0${pathExtEnv}\0${name}`;
+}
+
+function setDwgToolCacheEntry(key: string, value: string | undefined): void {
+  if (dwgToolCache.has(key)) {
+    dwgToolCache.delete(key);
+  } else if (dwgToolCache.size >= DWG_TOOL_CACHE_MAX_ENTRIES) {
+    const oldestKey = dwgToolCache.keys().next().value;
+    if (oldestKey !== undefined) dwgToolCache.delete(oldestKey);
+  }
+  dwgToolCache.set(key, {
+    value,
+    expiresAt: Date.now() + DWG_TOOL_CACHE_TTL_MS,
+  });
+}
+
+function evictCachedDwgBinary(binary: string): void {
+  for (const [key, entry] of dwgToolCache.entries()) {
+    if (entry.value === binary) dwgToolCache.delete(key);
+  }
+}
+
+async function isExecutableFile(filePath: string, isWin: boolean): Promise<boolean> {
+  try {
+    await access(filePath, isWin ? fsConstants.F_OK : fsConstants.X_OK);
+    const info = await stat(filePath);
+    return info.isFile();
+  } catch {
+    return false;
+  }
+}
+
 async function findExecutableInPath(name: string): Promise<string | undefined> {
   const isWin = process.platform === "win32";
-  const dirs = (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter).filter(Boolean);
-  const exts = isWin ? (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").map((e) => e.trim()).filter(Boolean) : [""];
-  const cands = path.extname(name) ? [name] : isWin ? [...exts.map((e) => `${name}${e}`), name] : [name];
-  for (const dir of dirs) for (const c of cands) {
-    const full = path.join(dir, c);
-    try { await access(full, isWin ? fsConstants.F_OK : fsConstants.X_OK); return full; } catch { /* next */ }
+  const rawDirs = (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter);
+  const dirs: string[] = [];
+  const seenDirs = new Set<string>();
+  for (const rawDir of rawDirs) {
+    const dir = isWin ? rawDir.replace(/^"(.*)"$/, "$1") : rawDir;
+    if (!dir) continue;
+    const dedupKey = isWin ? dir.toLowerCase() : dir;
+    if (seenDirs.has(dedupKey)) continue;
+    seenDirs.add(dedupKey);
+    dirs.push(dir);
+  }
+
+  let cands: string[];
+  if (path.extname(name)) {
+    cands = [name];
+  } else if (isWin) {
+    const rawExts = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").map((e) => e.trim()).filter(Boolean);
+    const seenExts = new Set<string>();
+    cands = [];
+    for (const ext of rawExts) {
+      const extKey = ext.toLowerCase();
+      if (seenExts.has(extKey)) continue;
+      seenExts.add(extKey);
+      cands.push(`${name}${ext}`);
+    }
+    cands.push(name);
+  } else {
+    cands = [name];
+  }
+
+  const fullPaths: string[] = [];
+  for (const dir of dirs) {
+    for (const c of cands) {
+      fullPaths.push(path.resolve(dir, c));
+    }
+  }
+
+  for (let i = 0; i < fullPaths.length; i += PATH_PROBE_BATCH_SIZE) {
+    const batch = fullPaths.slice(i, i + PATH_PROBE_BATCH_SIZE);
+    const matches = await Promise.all(batch.map((candidate) => isExecutableFile(candidate, isWin)));
+    const hitIndex = matches.findIndex(Boolean);
+    if (hitIndex !== -1) return batch[hitIndex];
   }
   return undefined;
 }
 
-export async function detectDwgTools(): Promise<DwgToolBinaries> {
-  const out: DwgToolBinaries = {}, locator = process.platform === "win32" ? "where" : "which";
-  for (const name of ["dwg2dxf", "dxf2dwg"] as const) {
-    const found = (await new Promise<string | undefined>((resolve) => {
-      const p = spawn(locator, [name], { windowsHide: true });
-      let buf = "";
-      p.stdout.on("data", (c) => (buf += c.toString()));
-      p.on("close", (code) => resolve(code === 0 ? buf.split(/\r?\n/).map((l) => l.trim()).find(Boolean) : undefined));
-      p.on("error", () => resolve(undefined));
-    })) ?? (await findExecutableInPath(name));
-    if (found) out[name] = found;
+async function detectDwgTool(name: DwgToolName, refresh = false): Promise<string | undefined> {
+  const key = getDwgToolCacheKey(name);
+  const pending = dwgToolInFlight.get(key);
+  if (pending) return pending;
+
+  const cached = refresh ? undefined : dwgToolCache.get(key);
+  if (cached) {
+    if (cached.expiresAt > Date.now()) {
+      dwgToolCache.delete(key);
+      dwgToolCache.set(key, cached);
+      return cached.value;
+    }
+    dwgToolCache.delete(key);
   }
+
+  const lookup = (async () => {
+    try {
+      const found = await findExecutableInPath(name);
+      setDwgToolCacheEntry(key, found);
+      return found;
+    } finally {
+      dwgToolInFlight.delete(key);
+    }
+  })();
+  dwgToolInFlight.set(key, lookup);
+  return lookup;
+}
+
+export async function detectDwgTools({ refresh = false }: { refresh?: boolean } = {}): Promise<DwgToolBinaries> {
+  const [dwg2dxf, dxf2dwg] = await Promise.all([
+    detectDwgTool("dwg2dxf", refresh),
+    detectDwgTool("dxf2dwg", refresh),
+  ]);
+  const out: DwgToolBinaries = {};
+  if (dwg2dxf) out.dwg2dxf = dwg2dxf;
+  if (dxf2dwg) out.dxf2dwg = dxf2dwg;
   return out;
 }
 
@@ -480,11 +586,11 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
     } catch (err) { return toolError(err); }
   });
 
-  const withDwgTool = async (bin: "dwg2dxf" | "dxf2dwg", prefix: string, fn: (binary: string, scratch: string) => Promise<ReturnType<typeof mcpJson>>) => {
-    const tools = await detectDwgTools();
-    if (!tools[bin]) return mcpJson({ success: false, error: `${bin} binary not found on PATH. ${getDwgInstallHint()}` });
+  const withDwgTool = async (bin: DwgToolName, prefix: string, fn: (binary: string, scratch: string) => Promise<ReturnType<typeof mcpJson>>) => {
+    const binary = await detectDwgTool(bin);
+    if (!binary) return mcpJson({ success: false, error: `${bin} binary not found on PATH. ${getDwgInstallHint()}` });
     const scratch = await mkdtemp(path.join(tmpdir(), prefix));
-    try { return await fn(tools[bin]!, scratch); } catch (err) { return toolError(err); } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
+    try { return await fn(binary, scratch); } catch (err) { return toolError(err); } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
   };
 
   server.registerTool("import_dwg", {
@@ -547,7 +653,7 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
     description: "Report whether LibreDWG's `dwg2dxf` / `dxf2dwg` binaries are available on PATH so import_dwg / export_dwg can actually convert. Returns the resolved binary paths when present.",
     inputSchema: {},
   }, async () => {
-    const tools = await detectDwgTools(), available = Boolean(tools.dwg2dxf && tools.dxf2dwg);
+    const tools = await detectDwgTools({ refresh: true }), available = Boolean(tools.dwg2dxf && tools.dxf2dwg);
     return mcpJson({ success: true, data: { available, dwg2dxf: tools.dwg2dxf ?? null, dxf2dwg: tools.dxf2dwg ?? null, install_hint: available ? undefined : getDwgInstallHint() } });
   });
 }
