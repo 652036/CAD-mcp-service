@@ -171,6 +171,31 @@ export function projectEntityTo2d(entity: Entity, viewInput?: string, viewStanda
   throw new Error(`Unsupported 3D entity type: ${(entity as Entity).type}`);
 }
 
+export const MAX_PREVIEW_DIMENSION = 4096;
+export const MAX_PREVIEW_PIXELS = 16_777_216;
+export const PREVIEW_LIMITS = Object.freeze({
+  maxDimension: MAX_PREVIEW_DIMENSION,
+  maxPixels: MAX_PREVIEW_PIXELS,
+});
+
+export function validatePreviewDimensions(width: number, height: number): void {
+  if (typeof width !== "number" || !Number.isSafeInteger(width) || width <= 0) {
+    throw new Error(`Invalid preview width: must be a positive safe integer (1..${MAX_PREVIEW_DIMENSION})`);
+  }
+  if (width > MAX_PREVIEW_DIMENSION) {
+    throw new Error(`Invalid preview width: ${width} exceeds maximum dimension ${MAX_PREVIEW_DIMENSION}`);
+  }
+  if (typeof height !== "number" || !Number.isSafeInteger(height) || height <= 0) {
+    throw new Error(`Invalid preview height: must be a positive safe integer (1..${MAX_PREVIEW_DIMENSION})`);
+  }
+  if (height > MAX_PREVIEW_DIMENSION) {
+    throw new Error(`Invalid preview height: ${height} exceeds maximum dimension ${MAX_PREVIEW_DIMENSION}`);
+  }
+  if (width > Math.floor(MAX_PREVIEW_PIXELS / height)) {
+    throw new Error(`Invalid preview dimensions: ${width}x${height} exceeds maximum pixel count ${MAX_PREVIEW_PIXELS}`);
+  }
+}
+
 const toSvgPreview = (svg: string) => ({
   mimeType: "image/svg+xml", imageBase64: Buffer.from(svg, "utf8").toString("base64"), svg,
 });
@@ -187,6 +212,7 @@ export class Renderer {
   }
 
   async renderImagePreview(entities: readonly Entity[], width = 512, height = 512, options?: RendererOptions) {
+    validatePreviewDimensions(width, height);
     const svg = this.renderSvg(entities, options);
     try {
       const sharp = (await import("sharp")).default;

@@ -1216,16 +1216,11 @@ test("SEC: import_dwg validates paths and delimits dwg2dxf positional input with
       `fs.writeFileSync(outPath, ${JSON.stringify(minimalDxf)}, "utf8");`,
     ].join("\n");
 
-    if (process.platform === "win32") {
-      const stubJs = path.join(binDir, "dwg2dxf-stub.cjs");
-      await writeFile(stubJs, stubScript, "utf8");
-      await writeFile(path.join(binDir, "dwg2dxf.cmd"), `@echo off\r\n"${process.execPath}" "${stubJs}" %*\r\n`, "utf8");
-    } else {
+    if (process.platform !== "win32") {
       const stubBin = path.join(binDir, "dwg2dxf");
       await writeFile(stubBin, `#!${process.execPath}\n${stubScript}\n`, { mode: 0o755 });
+      process.env.PATH = `${binDir}${path.delimiter}${origPath ?? ""}`;
     }
-
-    process.env.PATH = `${binDir}${path.delimiter}${origPath ?? ""}`;
 
     // 1. Leading-hyphen option injection payloads must be rejected without invoking dwg2dxf
     for (const badPath of [`-o${canaryFile}`, "--help", "-", "", "   ", `bad\0path.dwg`]) {
@@ -1235,6 +1230,28 @@ test("SEC: import_dwg validates paths and delimits dwg2dxf positional input with
     }
     assert.equal(existsSync(canaryFile), false, "Canary output file must not be created");
     assert.equal(existsSync(argsLogPath), false, "Stub dwg2dxf must not be invoked for rejected paths");
+
+    // Windows cannot spawn a batch stub directly. Exercise the native tools if installed.
+    if (process.platform === "win32") {
+      const converters = await detectDwgTools();
+      if (!converters.dwg2dxf || !converters.dxf2dwg) return;
+
+      const line = await ctx.callTool("create_line", { x1: 0, y1: 0, x2: 10, y2: 0 });
+      assert.equal(line.success, true, line.error);
+      const drawing = path.join(dir, "Sample drawing.dwg");
+      const exported = await ctx.callTool("export_dwg", { path: drawing, entity_ids: line.entity_ids });
+      assert.equal(exported.success, true, exported.error);
+
+      const importedFile = await ctx.callTool("import_dwg", { path: drawing });
+      assert.equal(importedFile.success, true, importedFile.error);
+      assert.equal(importedFile.entity_ids.length, 1);
+      const importedBytes = await ctx.callTool("import_dwg", {
+        content: (await readFile(drawing)).toString("base64"), encoding: "base64",
+      });
+      assert.equal(importedBytes.success, true, importedBytes.error);
+      assert.equal(importedBytes.entity_ids.length, 1);
+      return;
+    }
 
     // 2. Valid relative path and ./-prefixed filename resolve to absolute paths and are delimited by --
     process.chdir(dir);

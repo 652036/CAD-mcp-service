@@ -318,6 +318,7 @@ test("stdio dist/index.js rejects traversal in import_csv_points and external ex
     env,
     stdio: ["pipe", "pipe", "pipe"],
   });
+  const childClosed = new Promise<void>((resolve) => child.once("close", () => resolve()));
 
   let nextId = 1;
   let buffer = "";
@@ -400,6 +401,7 @@ test("stdio dist/index.js rejects traversal in import_csv_points and external ex
     assert.equal(probeMissingResp.error, probeExistResp.error);
   } finally {
     child.kill();
+    await childClosed;
     await rm(base, { recursive: true, force: true });
   }
 });
