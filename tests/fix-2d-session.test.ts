@@ -1232,3 +1232,127 @@ test("save_project validates the saved JSON and avoids double JSON.stringify", a
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("array_rectangular and array_polar enforce dimension and created-entity caps", async () => {
+  await withMcpClient(async (call) => {
+    const seedId = (await call("create_point", { x: 0, y: 0 })).entity_ids![0];
+    assert.equal((await call("list_entities")).data!.count, 1);
+
+    // Oversized single dimension rejected by schema validation
+    const tooManyRows = await call("array_rectangular", {
+      entity_ids: [seedId],
+      rows: 1001,
+      cols: 1,
+      dx: 1,
+      dy: 1,
+    });
+    assert.equal(tooManyRows.success, false);
+
+    const tooManyCols = await call("array_rectangular", {
+      entity_ids: [seedId],
+      rows: 1,
+      cols: 1001,
+      dx: 1,
+      dy: 1,
+    });
+    assert.equal(tooManyCols.success, false);
+
+    const tooManyPolar = await call("array_polar", {
+      entity_ids: [seedId],
+      center: { x: 10, y: 10 },
+      count: 1001,
+    });
+    assert.equal(tooManyPolar.success, false);
+
+    const hugePolar = await call("array_polar", {
+      entity_ids: [seedId],
+      center: { x: 10, y: 10 },
+      count: 25000,
+    });
+    assert.equal(hugePolar.success, false);
+
+    // Dimensions within individual limits but product exceeds maxCreatedEntities (39,999 > 10,000)
+    const oversizedRectProduct = await call("array_rectangular", {
+      entity_ids: [seedId],
+      rows: 200,
+      cols: 200,
+      dx: 1,
+      dy: 1,
+    });
+    assert.equal(oversizedRectProduct.success, false);
+    assert.match(oversizedRectProduct.error ?? "", /maximum of 10000/i);
+
+    // No entities created by any rejected call above
+    assert.equal((await call("list_entities")).data!.count, 1);
+
+    // Multi-entity product exceeding maxCreatedEntities
+    const extraIds: string[] = [seedId];
+    for (let i = 1; i < 50; i++) {
+      const id = (await call("create_point", { x: i, y: 0 })).entity_ids![0];
+      extraIds.push(id);
+    }
+    const countBeforeMulti = (await call("list_entities")).data!.count;
+    assert.equal(countBeforeMulti, 50);
+
+    // 50 * (15 * 15 - 1) = 11,200 > 10,000
+    const oversizedMultiRect = await call("array_rectangular", {
+      entity_ids: extraIds,
+      rows: 15,
+      cols: 15,
+      dx: 1,
+      dy: 1,
+    });
+    assert.equal(oversizedMultiRect.success, false);
+    assert.match(oversizedMultiRect.error ?? "", /maximum of 10000/i);
+
+    // 50 * (202 - 1) = 10,050 > 10,000
+    const oversizedMultiPolar = await call("array_polar", {
+      entity_ids: extraIds,
+      center: { x: 0, y: 10 },
+      count: 202,
+    });
+    assert.equal(oversizedMultiPolar.success, false);
+    assert.match(oversizedMultiPolar.error ?? "", /maximum of 10000/i);
+
+    // Still unchanged
+    assert.equal((await call("list_entities")).data!.count, countBeforeMulti);
+
+    // Degenerate 1x1 / count=1 (0 copies) and normal arrays succeed
+    const noopRect = await call("array_rectangular", {
+      entity_ids: [seedId],
+      rows: 1,
+      cols: 1,
+      dx: 5,
+      dy: 5,
+    });
+    assert.equal(noopRect.success, true);
+    assert.equal(noopRect.data!.created_count, 0);
+
+    const noopPolar = await call("array_polar", {
+      entity_ids: [seedId],
+      center: { x: 10, y: 10 },
+      count: 1,
+    });
+    assert.equal(noopPolar.success, true);
+    assert.equal(noopPolar.data!.created_count, 0);
+
+    const validRect = await call("array_rectangular", {
+      entity_ids: [seedId],
+      rows: 2,
+      cols: 3,
+      dx: 5,
+      dy: 5,
+    });
+    assert.equal(validRect.success, true);
+    assert.equal(validRect.data!.created_count, 5);
+
+    const validPolar = await call("array_polar", {
+      entity_ids: [seedId],
+      center: { x: 10, y: 10 },
+      count: 4,
+    });
+    assert.equal(validPolar.success, true);
+    assert.equal(validPolar.data!.created_count, 3);
+    assert.equal((await call("list_entities")).data!.count, countBeforeMulti + 8);
+  });
+});

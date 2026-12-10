@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync } from "node:fs";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
@@ -782,6 +782,152 @@ test("restored raster paths require explicit reattachment before render by id", 
 
     const rendered = await call("render_raster_layer_png", { id: persistedLayer.id });
     assert.equal(rendered.success, true);
+  } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Raster tools use scoped geotiff fromFile without full-file readFile and do not leak file descriptors", async () => {
+  // 1. Source regression guard: rasterTools.ts must use fromFile + close and never fall back to readFile or fromArrayBuffer
+  const rasterToolsSrc = await readFile(
+    path.resolve(process.cwd(), "src/tools/rasterTools.ts"),
+    "utf8",
+  );
+  assert.ok(rasterToolsSrc.includes("fromFile"), "rasterTools.ts must import and use geotiff fromFile");
+  assert.ok(rasterToolsSrc.includes(".close()"), "rasterTools.ts must close GeoTIFF file handles");
+  assert.doesNotMatch(
+    rasterToolsSrc,
+    /\breadFile\b/,
+    "rasterTools.ts must not fall back to full-file readFile",
+  );
+  assert.doesNotMatch(
+    rasterToolsSrc,
+    /\bfromArrayBuffer\b/,
+    "rasterTools.ts must not fall back to fromArrayBuffer",
+  );
+
+  // 2. Functional parity for import_geotiff_metadata, attach_raster_layer, render_raster_layer_png, and error paths
+  const { call } = createToolHarness();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-fromfile-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
+  try {
+    const values: number[] = [];
+    for (let i = 0; i < 64; i++) {
+      values.push(i < 4 ? -9999 : 200 + i);
+    }
+    const tiffPath = path.join(dir, "scoped.tif");
+    await writeFile(tiffPath, buildFloat32DemGeoTiff(8, 8, values, "-9999"));
+
+    const meta = await call<{
+      path: string;
+      width: number;
+      height: number;
+      samplesPerPixel: number;
+      bitsPerSample?: number;
+      sampleFormat?: number;
+      noData: number | null;
+      bbox: { minX: number; minY: number; maxX: number; maxY: number };
+    }>("import_geotiff_metadata", { path: tiffPath });
+    assert.equal(meta.success, true);
+    assert.equal(meta.data!.path, await realpath(tiffPath));
+    assert.equal(meta.data!.width, 8);
+    assert.equal(meta.data!.height, 8);
+    assert.equal(meta.data!.samplesPerPixel, 1);
+    assert.equal(meta.data!.noData, -9999);
+    assert.deepEqual(meta.data!.bbox, { minX: 0, minY: 0, maxX: 8, maxY: 8 });
+
+    const attached = await call<{
+      id: string;
+      path: string;
+      width: number;
+      height: number;
+      samplesPerPixel: number;
+    }>("attach_raster_layer", { path: tiffPath, name: "scoped_dem" });
+    assert.equal(attached.success, true);
+    assert.equal(attached.data!.path, await realpath(tiffPath));
+    assert.equal(attached.data!.width, 8);
+    assert.equal(attached.data!.height, 8);
+    assert.equal(attached.data!.samplesPerPixel, 1);
+
+    const rendered = await call<{
+      png_base64: string;
+      width: number;
+      height: number;
+      no_data: number | null;
+      nodata_pixel_count: number;
+    }>("render_raster_layer_png", { id: attached.data!.id });
+    assert.equal(rendered.success, true);
+    assert.equal(rendered.data!.width, 8);
+    assert.equal(rendered.data!.height, 8);
+    assert.equal(rendered.data!.no_data, -9999);
+    assert.equal(rendered.data!.nodata_pixel_count, 4);
+
+    const decoded = await sharp(Buffer.from(rendered.data!.png_base64, "base64"))
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    assert.equal(decoded.info.width, 8);
+    assert.equal(decoded.info.height, 8);
+    let transparent = 0;
+    let minVal = 255;
+    let maxVal = 0;
+    for (let i = 0; i < 64; i++) {
+      const r = decoded.data[i * 4];
+      const a = decoded.data[i * 4 + 3];
+      if (a === 0) {
+        transparent++;
+      } else {
+        assert.equal(a, 255);
+        if (r < minVal) minVal = r;
+        if (r > maxVal) maxVal = r;
+      }
+    }
+    assert.equal(transparent, 4);
+    assert.equal(minVal, 0);
+    assert.equal(maxVal, 255);
+
+    // Preserved error messages for missing and non-regular paths
+    const missingPath = path.join(dir, "does-not-exist.tif");
+    const missingMeta = await call("import_geotiff_metadata", { path: missingPath });
+    assert.equal(missingMeta.success, false);
+    assert.match(missingMeta.error ?? "", /File not found:/);
+
+    const dirAttach = await call("attach_raster_layer", { path: dir });
+    assert.equal(dirAttach.success, false);
+    assert.match(dirAttach.error ?? "", /not a regular file/i);
+
+    // 3. Repeated calls must not leak open file descriptors
+    const countOpenFds = async (): Promise<number | null> => {
+      try {
+        return (await readdir("/proc/self/fd")).length;
+      } catch {
+        return null;
+      }
+    };
+
+    // Warm up once before measuring baseline open FDs
+    await call("import_geotiff_metadata", { path: tiffPath });
+    await call("render_raster_layer_png", { path: tiffPath, max_width: 4, max_height: 4 });
+    const fdsBefore = await countOpenFds();
+
+    const iterations = 40;
+    for (let i = 0; i < iterations; i++) {
+      const m = await call("import_geotiff_metadata", { path: tiffPath });
+      assert.equal(m.success, true);
+      const r = await call("render_raster_layer_png", { path: tiffPath, max_width: 4, max_height: 4 });
+      assert.equal(r.success, true);
+    }
+
+    const fdsAfter = await countOpenFds();
+    if (fdsBefore !== null && fdsAfter !== null) {
+      assert.ok(
+        fdsAfter - fdsBefore < 10,
+        `Expected no file descriptor leak across ${iterations * 2} GeoTIFF opens (before=${fdsBefore}, after=${fdsAfter})`,
+      );
+    }
   } finally {
     if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
     else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
