@@ -4,11 +4,15 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { fromFile, type GeoTIFFImage } from "geotiff";
 import sharp from "sharp";
+import { MAX_PREVIEW_DIMENSION, validatePreviewDimensions } from "../core/Renderer.js";
 import type { CadSession } from "../session/index.js";
 import { toolError } from "../utils/common.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { mcpJson } from "./mcpJson.js";
+
+const DEFAULT_RASTER_PREVIEW_DIMENSION = 1024;
+const MAX_RASTER_SOURCE_BYTES = 128 * 1024 * 1024;
 
 type GeoTiffSummary = {
   path: string; width: number; height: number; samplesPerPixel: number;
@@ -103,15 +107,34 @@ function makeBandStretch(band: ArrayLike<number>, noData: number | null) {
   return (v: number) => Math.max(0, Math.min(255, Math.round(((v - min) / range) * 255)));
 }
 
-async function decodeGeoTiffToPng(filePath: string, options: { maxWidth?: number; maxHeight?: number } = {}) {
+async function decodeGeoTiffToPng(filePath: string, maxWidth: number, maxHeight: number) {
   const { outW, outH, noData, samplesPerPixel, raster } = await withGeoTiffImage(filePath, async (image) => {
     const fullW = image.getWidth(), fullH = image.getHeight();
-    const scale = Math.min((options.maxWidth ?? 1024) / fullW, (options.maxHeight ?? 1024) / fullH, 1);
-    const outW = Math.max(1, Math.floor(fullW * scale)), outH = Math.max(1, Math.floor(fullH * scale));
-    const noData = readGdalNoData(image);
     const samplesPerPixel = image.getSamplesPerPixel();
+    const blockW = image.getTileWidth(), blockH = image.getTileHeight();
+    if (![fullW, fullH, samplesPerPixel, blockW, blockH].every((n) => Number.isSafeInteger(n) && n > 0)) {
+      throw new Error("Invalid GeoTIFF dimensions or sample count.");
+    }
+
+    const samples = samplesPerPixel >= 3 ? [0, 1, 2] : [0];
+    const sampleBytes = samples.reduce((total, sample) => total + image.getArrayForSample(sample, 0).BYTES_PER_ELEMENT, 0);
+    const blockBytes = Math.max(sampleBytes, image.getBytesPerPixel());
+    if (!Number.isSafeInteger(blockBytes) || blockBytes <= 0) {
+      throw new Error("Invalid GeoTIFF sample size.");
+    }
+    // GeoTIFF reads the full source window before resampling it to the preview size.
+    if (fullW > Math.floor(MAX_RASTER_SOURCE_BYTES / fullH / sampleBytes) ||
+        blockW > Math.floor(MAX_RASTER_SOURCE_BYTES / blockH / blockBytes)) {
+      throw new Error("GeoTIFF preview exceeds the 128 MiB source read limit. Use a cropped or downsampled GeoTIFF.");
+    }
+
+    const scale = Math.min(maxWidth / fullW, maxHeight / fullH, 1);
+    const outW = Math.max(1, Math.floor(fullW * scale)), outH = Math.max(1, Math.floor(fullH * scale));
+    validatePreviewDimensions(outW, outH);
+    const noData = readGdalNoData(image);
     const raster = (await image.readRasters({
-      width: outW, height: outH, interleave: false, resampleMethod: noData !== null ? "nearest" : undefined,
+      width: outW, height: outH, samples, interleave: false,
+      resampleMethod: noData !== null ? "nearest" : undefined,
     })) as unknown as ArrayLike<number>[];
     return { outW, outH, noData, samplesPerPixel, raster };
   });
@@ -205,13 +228,17 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
 
   reg(
     "render_raster_layer_png",
-    "Decode an explicitly attached raster layer (or a GeoTIFF path supplied in this call) into a PNG preview. Restored project layers must be reattached first. Single-band rasters are auto-stretched to grayscale; multi-band rasters use the first three bands. Returns base64 PNG bytes; pass `output_path` to also write to disk.",
+    `Decode an explicitly attached raster layer (or a GeoTIFF path supplied in this call) into a PNG preview up to ${MAX_PREVIEW_DIMENSION} pixels per side, subject to a source read budget. Restored project layers must be reattached first. Single-band rasters are auto-stretched to grayscale; multi-band rasters use the first three bands. Returns base64 PNG bytes; pass \`output_path\` to also write to disk.`,
     {
       id: z.string().optional(), path: z.string().optional(),
-      max_width: z.number().int().positive().optional(), max_height: z.number().int().positive().optional(),
+      max_width: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional(),
+      max_height: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional(),
       output_path: z.string().optional(),
     },
     async (args) => {
+      const maxWidth = args.max_width ?? DEFAULT_RASTER_PREVIEW_DIMENSION;
+      const maxHeight = args.max_height ?? DEFAULT_RASTER_PREVIEW_DIMENSION;
+      validatePreviewDimensions(maxWidth, maxHeight);
       const safeOutputPath = args.output_path !== undefined
         ? await resolveSafeWritePath(args.output_path)
         : undefined;
@@ -231,9 +258,7 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
         filePath = await resolveRegularFilePath(approvedPath);
       }
       if (!filePath) throw new Error("Either `id` or `path` is required");
-      const { pngBuffer, width, height, noData, noDataPixelCount } = await decodeGeoTiffToPng(filePath, {
-        maxWidth: args.max_width, maxHeight: args.max_height,
-      });
+      const { pngBuffer, width, height, noData, noDataPixelCount } = await decodeGeoTiffToPng(filePath, maxWidth, maxHeight);
       if (safeOutputPath) {
         await mkdir(path.dirname(safeOutputPath), { recursive: true });
         await writeFile(safeOutputPath, pngBuffer);

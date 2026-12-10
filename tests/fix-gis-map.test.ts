@@ -7,6 +7,7 @@ import path from "node:path";
 import sharp from "sharp";
 import shpwrite from "shp-write";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { MAX_PREVIEW_DIMENSION } from "../src/core/Renderer.js";
 import { CadSession } from "../src/session/CadSession.js";
 import { buildEsriWktForCrs } from "../src/parsers/ShapefileParser.js";
 import { registerGisTools } from "../src/tools/gisTools.js";
@@ -743,6 +744,59 @@ test("HIGH-30 (Raster): render_raster_layer_png excludes GDAL_NODATA from stretc
     else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("GeoTIFF previews accept bounded dimensions and preserve aspect ratio", async () => {
+  const { call } = createToolHarness();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-raster-preview-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
+  try {
+    const tiffPath = path.join(dir, "preview.tif");
+    await writeFile(tiffPath, buildFloat32DemGeoTiff(8, 4, Array.from({ length: 32 }, (_, i) => i), "-9999"));
+
+    const thumbnail = await call<{ width: number; height: number }>("render_raster_layer_png", {
+      path: tiffPath, max_width: 4, max_height: 4,
+    });
+    assert.equal(thumbnail.success, true);
+    assert.equal(thumbnail.data?.width, 4);
+    assert.equal(thumbnail.data?.height, 2);
+
+    const fullSize = await call<{ width: number; height: number }>("render_raster_layer_png", {
+      path: tiffPath, max_width: MAX_PREVIEW_DIMENSION, max_height: MAX_PREVIEW_DIMENSION,
+    });
+    assert.equal(fullSize.success, true);
+    assert.equal(fullSize.data?.width, 8);
+    assert.equal(fullSize.data?.height, 4);
+
+    const rejected = await call("render_raster_layer_png", { path: tiffPath, max_width: MAX_PREVIEW_DIMENSION + 1 });
+    assert.equal(rejected.success, false);
+    assert.match(rejected.error ?? "", /maximum dimension/i);
+  } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CRS registration accepts normalized EPSG numbers and qualified custom identifiers", async () => {
+  const { call } = createToolHarness();
+  const definition = "+proj=longlat +datum=WGS84 +no_defs";
+  const epsg = await call<{ code: string }>("register_crs_definition", { code: " 999998 ", definition });
+  assert.equal(epsg.success, true);
+  assert.equal(epsg.data?.code, "EPSG:999998");
+
+  const custom = await call<{ code: string }>("register_crs_definition", { code: "CUSTOM:REVIEW_GRID", definition });
+  assert.equal(custom.success, true);
+  assert.equal(custom.data?.code, "CUSTOM:REVIEW_GRID");
+  const reprojected = await call("reproject_point", {
+    from: "epsg:999998", to: "CUSTOM:REVIEW_GRID", point: { x: 30, y: 20 },
+  });
+  assert.equal(reprojected.success, true);
+
+  const malformed = await call("register_crs_definition", { code: "EPSG:local-grid", definition });
+  assert.equal(malformed.success, false);
+  assert.match(malformed.error ?? "", /positive EPSG number or a qualified identifier/i);
 });
 
 test("restored raster paths require explicit reattachment before render by id", async () => {

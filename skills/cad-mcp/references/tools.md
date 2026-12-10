@@ -48,6 +48,12 @@
 - Terrain helpers: `measure_polygon_area_stats`, `measure_profile_length`, `compute_section_area`, `compute_cut_fill_volume`, `compute_grid_surface_volume`
 - Raster: `import_geotiff_metadata`, `attach_raster_layer`, `list_raster_layers`, `get_raster_layer`, `remove_raster_layer`, `set_raster_layer_visible`, `rename_raster_layer`, `render_raster_layer_png`
 
+`register_crs_definition` accepts positive EPSG numbers (with or without the `EPSG:` prefix) and qualified identifiers such as `CUSTOM:LOCAL_GRID`. Reprojection still accepts full proj4 definitions as inputs.
+
+`render_raster_layer_png` defaults to at most 1024 pixels per side and allows a maximum of 4096 pixels per side and 16,777,216 output pixels. The GeoTIFF reader also checks the estimated source window and decoded block sizes against a 128 MiB limit before reading raster pixels. Crop or downsample larger GeoTIFFs before previewing them.
+
+Polygon area tools allow up to one million candidate edge pairs per ring during self-intersection checks.
+
 ## Live AutoCAD Tools
 
 - `autocad_status`

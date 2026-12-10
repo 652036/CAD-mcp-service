@@ -197,6 +197,14 @@ test("measure_polygon_area_stats enforces batch limit and safe group_by handling
     assert.equal(okPayload.data.grouped.north, 100);
     assert.equal(okPayload.data.grouped.toString, 100);
 
+    const duplicateRes = await client.callTool({
+      name: "measure_polygon_area_stats",
+      arguments: { entity_ids: [id1, id1], group_by: "zone" },
+    });
+    const duplicatePayload = JSON.parse((duplicateRes.content as Array<{ text: string }>)[0].text);
+    assert.equal(duplicatePayload.data.rows.length, 2);
+    assert.equal(duplicatePayload.data.grouped.north, 200);
+
     // Unsafe group_by key is rejected
     const badGroup = await client.callTool({
       name: "measure_polygon_area_stats",

@@ -82,10 +82,18 @@ export function registerTerrainAnalysisTools(server: McpServer, session: CadSess
       const areaDivisor = toMillimetres(1, unit) ** 2;
       const warnings: string[] = [];
       const groupedTotals = new Map<string, number>();
+      const measurements = new Map<string, { area: number; selfIntersecting: boolean }>();
       const rows = polygons.map((entity) => {
-        const selfIntersecting = isSelfIntersectingEntity(entity);
+        let measurement = measurements.get(entity.id);
+        if (!measurement) {
+          measurement = {
+            selfIntersecting: isSelfIntersectingEntity(entity),
+            area: getEntityPlanarArea(entity) / areaDivisor,
+          };
+          measurements.set(entity.id, measurement);
+        }
+        const { area, selfIntersecting } = measurement;
         if (selfIntersecting) warnings.push(`Entity "${entity.id}" is a self-intersecting polygon; geometric area was computed without signed cancellation.`);
-        const area = getEntityPlanarArea(entity) / areaDivisor;
         const group = args.group_by && entity.properties && Object.prototype.hasOwnProperty.call(entity.properties, args.group_by)
           ? entity.properties[args.group_by]
           : undefined;

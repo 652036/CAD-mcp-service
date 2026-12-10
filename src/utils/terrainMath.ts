@@ -19,6 +19,7 @@ export const POLYGON_AREA_LIMITS = Object.freeze({
   maxSelfIntersectingIntersections: 4_096,
   maxScanlineSlabs: 4_096,
   maxPolygonBatchEntities: 200,
+  maxIntersectionChecks: 1_000_000,
 });
 
 function shoelaceArea(points: readonly Point2D[]): number {
@@ -87,6 +88,7 @@ export function isSelfIntersectingPolygon(points: readonly Point2D[]): boolean {
     if (a.y <= b.y) { minY[i] = a.y; maxY[i] = b.y; } else { minY[i] = b.y; maxY[i] = a.y; }
   }
   order.sort((i, j) => minX[i] - minX[j]);
+  let checkedPairs = 0;
   for (let p = 0; p < n; p++) {
     const i = order[p];
     const iMaxX = maxX[i] + EPS;
@@ -95,6 +97,10 @@ export function isSelfIntersectingPolygon(points: readonly Point2D[]): boolean {
     for (let q = p + 1; q < n; q++) {
       const j = order[q];
       if (minX[j] > iMaxX) break; // SAP early exit!
+      checkedPairs += 1;
+      if (checkedPairs > POLYGON_AREA_LIMITS.maxIntersectionChecks) {
+        throw new Error(`Polygon intersection check exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxIntersectionChecks} candidate pairs).`);
+      }
       if (maxY[j] < iMinY || minY[j] > iMaxY) continue;
       const diff = Math.abs(i - j);
       if (diff <= 1 || diff === n - 1) continue; // skip adjacent edges
