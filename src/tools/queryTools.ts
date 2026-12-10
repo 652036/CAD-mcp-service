@@ -5,6 +5,7 @@ import type { CadSession } from "../session/index.js";
 import { DEFAULT_LAYER, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { arcSweepAngle, distance, ellipsePerimeter, pointsFromCoords, splineArcLength } from "../utils/math2d.js";
+import { validateTableLayout } from "../utils/tableLimits.js";
 import { mcpJson } from "./mcpJson.js";
 import { computeBBox } from "./preview/svgPreview.js";
 
@@ -208,6 +209,7 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
           } else {
             next = patchEntityProperties(entity, { [property]: value });
           }
+          if (next.type === "table") validateTableLayout(next.properties);
           sceneGraph.replaceEntity(next);
         }
         return mcpJson({ success: true, entity_ids: [entity_id], data: { entity: next } });

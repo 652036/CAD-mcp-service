@@ -15,6 +15,7 @@ import { DEFAULT_LAYER, ensureLayerForCreate, getLayerColorMap, toolError, unesc
 import { is3dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
+import { buildTextExportPayload, diskExportOptionsSchema } from "./exportPayload.js";
 import { mcpJson } from "./mcpJson.js";
 
 type Matrix2D = [number, number, number, number, number, number];
@@ -371,6 +372,7 @@ const getDwgInstallHint = () => process.platform === "win32"
 export function registerIoTools(server: McpServer, session: CadSession): void {
   const inputSchema = { content: z.string().optional(), path: z.string().optional(), encoding: z.enum(["utf8", "base64"]).optional() };
   const exportSchema = { entity_ids: z.array(z.string()).optional(), path: z.string().optional() };
+  const textExportSchema = { ...exportSchema, ...diskExportOptionsSchema };
 
   const imports: Array<[string, string, (args: InputArgs) => Promise<unknown[]>]> = [
     ["import_step", "Import STEP content.", async (a) => StepParser.parseStepContentAsync(await loadInput(a), session.geometryEngine)],
@@ -416,15 +418,28 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
     })],
   ];
   for (const [name, encoder] of exports) {
-    server.registerTool(name, { description: `Export entities to ${name.replace("export_", "").toUpperCase()} format.`, inputSchema: exportSchema }, async (args) => {
+    const fmt = name.replace("export_", "").toUpperCase();
+    server.registerTool(name, {
+      description: `Export entities to ${fmt} format. Optional \`path\` writes UTF-8 to disk. Returns UTF-8 and Base64 by default. Use \`encoding\` to select a single format or \`include_content: false\` to return metadata only.`,
+      inputSchema: textExportSchema,
+    }, async (args) => {
       try {
         const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
-        const text = await encoder(collectEntities(session, args.entity_ids)), buf = Buffer.from(text, "utf8");
+        const text = await encoder(collectEntities(session, args.entity_ids));
         if (safePath) {
           await mkdir(path.dirname(safePath), { recursive: true });
-          await writeFile(safePath, buf);
+          await writeFile(safePath, text, "utf8");
         }
-        return mcpJson({ success: true, data: { content: text, base64: buf.toString("base64"), byte_length: buf.byteLength, ...(safePath ? { path: safePath } : {}) } });
+        return mcpJson({
+          success: true,
+          data: buildTextExportPayload(text, {
+            textField: "content",
+            base64Field: "base64",
+            path: safePath,
+            encoding: args.encoding,
+            includeContent: args.include_content,
+          }),
+        });
       } catch (err) { return toolError(err); }
     });
   }
