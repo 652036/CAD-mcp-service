@@ -325,9 +325,34 @@ export function parsePdfUnderlayMetadata(pdfBuffer: Buffer, sourcePath?: string)
   return { entity, metadata: { filename, pdfVersion, byteLength, pageCount, mediaBox, widthMm, heightMm } };
 }
 
+function validateConverterPath(filePath: string, label: string): string {
+  if (!filePath || filePath.trim().length === 0) {
+    throw new Error(`Invalid ${label}: path must not be empty.`);
+  }
+  if (filePath.includes("\0")) {
+    throw new Error(`Invalid ${label}: path must not contain NUL bytes.`);
+  }
+  if (filePath.startsWith("-")) {
+    throw new Error(`Invalid ${label}: path must not start with '-'. Use './${filePath}' for filenames beginning with '-'.`);
+  }
+  const resolved = path.resolve(filePath);
+  if (resolved.startsWith("-")) {
+    throw new Error(`Invalid ${label}: resolved path must not start with '-'.`);
+  }
+  return resolved;
+}
+
 function runConverter(binary: string, inputPath: string, outputPath: string): Promise<void> {
+  let resolvedInput: string;
+  let resolvedOutput: string;
+  try {
+    resolvedInput = validateConverterPath(inputPath, "converter input path");
+    resolvedOutput = validateConverterPath(outputPath, "converter output path");
+  } catch (err) {
+    return Promise.reject(err);
+  }
   return new Promise((resolve, reject) => {
-    const p = spawn(binary, ["-o", outputPath, inputPath], { windowsHide: true });
+    const p = spawn(binary, ["-o", resolvedOutput, "--", resolvedInput], { windowsHide: true });
     let stdout = "", stderr = "";
     p.stdout.on("data", (c) => (stdout += c.toString()));
     p.stderr.on("data", (c) => (stderr += c.toString()));
@@ -467,9 +492,10 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
     inputSchema,
   }, async (args) => {
     let validatedDwgPath: string | undefined;
-    if (args.path) {
+    if (args.path !== undefined) {
       try {
-        validatedDwgPath = await resolveAllowedReadPath(args.path);
+        validateConverterPath(args.path, "DWG input path");
+        validatedDwgPath = validateConverterPath(await resolveAllowedReadPath(args.path), "DWG input path");
       } catch (err) {
         return toolError(err);
       }
