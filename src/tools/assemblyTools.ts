@@ -3,6 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { CadSession } from "../session/index.js";
 import { toolError } from "../utils/common.js";
+import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { getBoundingBox3D } from "../utils/solidMetrics.js";
 import { mcpJson } from "./mcpJson.js";
 
@@ -31,11 +32,11 @@ export function registerAssemblyTools(server: McpServer, session: CadSession): v
     name: string,
     description: string,
     inputSchema: T,
-    run: (args: { [K in keyof T]: z.infer<T[K]> }) => Record<string, unknown>,
+    run: (args: { [K in keyof T]: z.infer<T[K]> }) => Record<string, unknown> | Promise<Record<string, unknown>>,
   ) => {
     (server.registerTool as Function)(name, { description, inputSchema }, async (args: unknown) => {
       try {
-        return mcpJson(run(args as { [K in keyof T]: z.infer<T[K]> }) as Parameters<typeof mcpJson>[0]);
+        return mcpJson((await run(args as { [K in keyof T]: z.infer<T[K]> })) as Parameters<typeof mcpJson>[0]);
       } catch (err) {
         return toolError(err);
       }
@@ -73,9 +74,12 @@ export function registerAssemblyTools(server: McpServer, session: CadSession): v
     "add_component",
     "Add an existing scene entity or file component to an assembly.",
     { assembly_id: idStr, file_path_or_id: idStr, position: vec3, rotation: vec3.optional() },
-    (a) => {
-      if (!session.sceneGraph.getEntity(a.file_path_or_id) && !existsSync(a.file_path_or_id)) {
-        return { success: false, error: `Component reference not found in scene or filesystem: ${a.file_path_or_id}` };
+    async (a) => {
+      if (!session.sceneGraph.getEntity(a.file_path_or_id)) {
+        const safePath = await resolveAllowedReadPath(a.file_path_or_id, { allowMissing: true });
+        if (!existsSync(safePath)) {
+          return { success: false, error: `Component reference not found in scene or filesystem: ${a.file_path_or_id}` };
+        }
       }
       const component = assemblies.addComponent(a.assembly_id, a.file_path_or_id, a.position, a.rotation ?? [0, 0, 0]);
       return { success: true, data: { component } };

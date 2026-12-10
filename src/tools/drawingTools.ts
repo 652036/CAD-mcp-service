@@ -1,10 +1,12 @@
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { DrawingRecord, DrawingViewRecord, Entity, Entity2D } from "../core/types.js";
 import { projectEntityTo2d, type RendererOptions } from "../core/Renderer.js";
 import type { CadSession } from "../session/index.js";
 import { DEFAULT_LAYER, escapeXml, FONT_FAMILY, getLayerColorMap, pointSchema, toolError } from "../utils/common.js";
+import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { buildPdfFromSvg } from "../utils/pdfWriter.js";
 import { computeBBox, entitiesToSvg, type BBox } from "./preview/svgPreview.js";
 import { mcpJson } from "./mcpJson.js";
@@ -346,6 +348,7 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
   reg("generate_pdf", "Generate a valid PDF for a drawing with sheet-matched MediaBox, rendered geometry/annotations, and CJK support.",
     { drawing_id: idStr, paper_size: z.string(), scale: z.number().optional(), path: optStr },
     async (args) => {
+      const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
       const drawing = requireDrawing(args.drawing_id);
       const comp = renderDrawingCompositeSvg(session, drawing, args.scale);
       const sheetSize = args.paper_size || drawing.sheetSize || "A4";
@@ -355,12 +358,15 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
         ...(drawing.template ? [`Template: ${drawing.template}`] : []),
       ];
       const pdfBuffer = await buildPdfFromSvg({ title: drawing.name, svg: comp.svg, sheetSize, summaryLines });
-      if (args.path) await writeFile(args.path, pdfBuffer);
+      if (safePath) {
+        await mkdir(dirname(safePath), { recursive: true });
+        await writeFile(safePath, pdfBuffer);
+      }
       return {
         success: true,
         data: {
           pdf_base64: pdfBuffer.toString("base64"), byte_length: pdfBuffer.byteLength, paper_size: sheetSize,
-          path: args.path, rendered_views: comp.viewSummaries,
+          path: safePath, rendered_views: comp.viewSummaries,
           rendered_entity_count: comp.renderedEntityCount, annotation_count: comp.annotationCount,
         },
       };

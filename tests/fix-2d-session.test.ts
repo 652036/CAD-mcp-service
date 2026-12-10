@@ -6,10 +6,17 @@ import path from "node:path";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createCadMcpServer } from "../src/server/CadMcpServer.js";
 import { CadSession } from "../src/session/CadSession.js";
+import { registerProjectFileTools } from "../src/tools/projectFileTools.js";
 import { getCurveLengthValue } from "../src/tools/queryTools.js";
-import { parseProjectFileJson, serializeProjectFile } from "../src/project/codec.js";
+import {
+  cadProjectFileV1Schema,
+  createProjectFile,
+  parseProjectFileJson,
+  serializeProjectFile,
+} from "../src/project/codec.js";
 
 type ToolPayload = {
   success: boolean;
@@ -667,6 +674,8 @@ test("MED-10, MED-13, MED-14, MED-15, MED-18, MED-20, LOW-03/04/05: boundaries, 
   );
 
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-fix2d-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
   try {
     await withMcpClient(async (call) => {
       // MED-14 create_arc rejects zero span and normalizes > 2pi
@@ -787,6 +796,8 @@ test("MED-10, MED-13, MED-14, MED-15, MED-18, MED-20, LOW-03/04/05: boundaries, 
       assert.equal(existsSync(projPath), true);
     });
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -1088,6 +1099,138 @@ test("P2-3: Unsatisfiable constraints on fixed/locked geometry report true resid
     const afterConflict = (await call("get_entity_properties", { entity_id: freeLine })).data!.entity;
     assert.deepEqual(afterConflict.coords, afterH.coords, "failed conflicting constraint must restore geometry");
   });
+});
+
+test("save_project writes pretty-printed JSON identical to codec round-trip and reloads cleanly via load_project", async () => {
+  const session = new CadSession();
+  session.sceneGraph.setProjectName("DirectSaveProj");
+  session.sceneGraph.createLayer("WALLS", { color: "#00ff00" });
+  const lineId = session.sceneGraph.createLine([0, 0, 25, 10], { layer: "WALLS" });
+  const circleId = session.sceneGraph.createCircle([5, 5, 3], { layer: "0" });
+  session.rasterStore.attach({
+    name: "site.tif",
+    path: "/tmp/site.tif",
+    width: 64,
+    height: 64,
+    samplesPerPixel: 1,
+    bbox: { minX: 0, minY: 0, maxX: 64, maxY: 64 },
+  });
+
+  const server = new McpServer({ name: "save-project-equivalence-test", version: "1.0.0" });
+  registerProjectFileTools(server, session);
+  const client = new Client({ name: "save-project-equivalence-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "cad-save-eq-"));
+  const previousWorkspace = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
+  const filePath = path.join(tmpDir, "nested", "project.cad.json");
+
+  try {
+    const snapshotBeforeSave = session.exportSnapshot();
+    const saveRes = await client.callTool({ name: "save_project", arguments: { path: filePath } });
+    assert.equal(saveRes.isError ?? false, false);
+
+    const diskText = await readFile(filePath, "utf8");
+    const savedParsed = JSON.parse(diskText) as { savedAt: string };
+    assert.equal(diskText, JSON.stringify(savedParsed, null, 2));
+    const expectedObject = parseProjectFileJson(
+      serializeProjectFile(snapshotBeforeSave, new Date(savedParsed.savedAt)),
+    );
+    assert.deepEqual(savedParsed, expectedObject);
+    assert.deepEqual(parseProjectFileJson(diskText), expectedObject);
+
+    // Also verify createProjectFile produces the same structure as serializeProjectFile
+    const fixedDate = new Date("2026-01-01T00:00:00.000Z");
+    assert.equal(
+      JSON.stringify(createProjectFile(snapshotBeforeSave, fixedDate)),
+      serializeProjectFile(snapshotBeforeSave, fixedDate),
+    );
+
+    // Clear session and reload via load_project
+    const newRes = await client.callTool({ name: "new_project", arguments: { name: "Cleared" } });
+    assert.equal(newRes.isError ?? false, false);
+    assert.equal(session.sceneGraph.listEntities().length, 0);
+    assert.equal(session.rasterStore.list().length, 0);
+
+    const loadRes = await client.callTool({ name: "load_project", arguments: { path: filePath } });
+    assert.equal(loadRes.isError ?? false, false);
+    assert.equal(session.sceneGraph.getProjectMetadata().name, "DirectSaveProj");
+    assert.equal(session.sceneGraph.getLayers().get("WALLS")?.color, "#00ff00");
+    assert.equal(session.sceneGraph.getEntity(lineId)?.layer, "WALLS");
+    assert.equal(session.sceneGraph.getEntity(circleId)?.layer, "0");
+    assert.equal(session.rasterStore.list().length, 1);
+    assert.equal(session.rasterStore.list()[0].name, "site.tif");
+  } finally {
+    if (previousWorkspace === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = previousWorkspace;
+    await client.close();
+    await server.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("save_project validates the saved JSON and avoids double JSON.stringify", async () => {
+  const session = new CadSession();
+  session.sceneGraph.setProjectName("SinglePassSaveProj");
+  session.sceneGraph.createLine([0, 0, 10, 10]);
+  session.sceneGraph.createCircle([5, 5, 2]);
+
+  const server = new McpServer({ name: "save-project-perf-test", version: "1.0.0" });
+  registerProjectFileTools(server, session);
+  const client = new Client({ name: "save-project-perf-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "cad-save-single-pass-"));
+  const previousWorkspace = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
+  const filePath = path.join(tmpDir, "project.cad.json");
+
+  const origParse = cadProjectFileV1Schema.parse.bind(cadProjectFileV1Schema);
+  const origStringify = JSON.stringify;
+  let schemaParseCalls = 0;
+  let projectEnvelopeStringifyCalls = 0;
+
+  try {
+    (cadProjectFileV1Schema as { parse: typeof cadProjectFileV1Schema.parse }).parse = ((...args: Parameters<typeof cadProjectFileV1Schema.parse>) => {
+      schemaParseCalls++;
+      return origParse(...args);
+    }) as typeof cadProjectFileV1Schema.parse;
+
+    JSON.stringify = ((value: unknown, replacer?: unknown, space?: unknown) => {
+      if (
+        value !== null &&
+        typeof value === "object" &&
+        "format" in value &&
+        (value as Record<string, unknown>).format === "cad-mcp-project"
+      ) {
+        projectEnvelopeStringifyCalls++;
+      }
+      return origStringify(value, replacer as never, space as never);
+    }) as typeof JSON.stringify;
+
+    const saveRes = await client.callTool({ name: "save_project", arguments: { path: filePath } });
+    assert.equal(saveRes.isError ?? false, false);
+    assert.equal(schemaParseCalls, 1, "save_project must validate the serialized envelope once");
+    assert.equal(projectEnvelopeStringifyCalls, 1, "save_project must serialize the project envelope only once");
+
+    // Verify load_project still validates via cadProjectFileV1Schema.parse
+    const loadRes = await client.callTool({ name: "load_project", arguments: { path: filePath } });
+    assert.equal(loadRes.isError ?? false, false);
+    assert.equal(schemaParseCalls, 2, "load_project must still validate via cadProjectFileV1Schema.parse");
+  } finally {
+    (cadProjectFileV1Schema as { parse: typeof cadProjectFileV1Schema.parse }).parse = origParse;
+    JSON.stringify = origStringify;
+    if (previousWorkspace === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = previousWorkspace;
+    await client.close();
+    await server.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("array_rectangular and array_polar enforce dimension and created-entity caps", async () => {
