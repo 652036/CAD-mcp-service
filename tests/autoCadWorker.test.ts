@@ -143,6 +143,10 @@ test("buildAutoCadWorkerScript compiles Add-Type once outside loop, caches ProgI
   assert.ok(workerScript.includes("[Console]::Out.WriteLine($script:responseJson)"), "worker must write protocol frame to Console.Out");
   assert.ok(workerScript.includes("[Console]::Out.Flush()"), "worker must flush stdout immediately");
   assert.ok(oneShotScript.includes("  $apps = Get-AutoCadApps"), "one-shot script keeps compatibility marker");
+  for (const script of [workerScript, oneShotScript]) {
+    assert.ok(script.includes("function Assert-SafeAutoCadCommand($raw)"));
+    assert.ok(script.includes("Assert-SafeAutoCadCommand $txt"));
+  }
 });
 
 test("regression: 10 sequential calls reuse a single persistent worker process and preserve FIFO binding order", async () => {
@@ -206,7 +210,8 @@ test("failure recovery: timed-out worker rejects only active call with BRIDGE_TI
   const launcher = createMockWorkerLauncher({ mode: "timeout-first", failOnlyFirstWorker: true });
   const bridge = new AutoCadComBridge(undefined, {
     platform: "win32",
-    timeoutMs: 120,
+    // The first child deliberately never replies. The replacement needs time to start under CI load.
+    timeoutMs: 3_000,
     idleTimeoutMs: 0,
     spawnProcess: launcher.spawnProcess,
   });
@@ -281,6 +286,20 @@ test("lifecycle: dispose() closes worker cleanly and removes temp directory", as
   assert.equal(worker.isRunning, false);
   assert.equal(launcher.spawnedChildren[0]!.exitCode, 0);
   assert.equal(existsSync(launcher.spawnedDirs[0]!), false);
+});
+
+test("lifecycle: disposing during startup stops the request without launching a child", async () => {
+  const launcher = createMockWorkerLauncher({ mode: "normal" });
+  const worker = new PersistentPowerShellWorker({ platform: "win32", spawnProcess: launcher.spawnProcess });
+  const request = { action: "status", params: {}, target: null };
+
+  const rejected = assert.rejects(worker.send(request), /worker was disposed/);
+  await worker.dispose();
+  await rejected;
+
+  await assert.rejects(worker.send(request), /worker was disposed/);
+  assert.equal(launcher.spawnCount, 0);
+  assert.equal(worker.isRunning, false);
 });
 
 test("lifecycle: idle timer closes worker cleanly, removes temp directory, and lazily respawns on next call", async () => {

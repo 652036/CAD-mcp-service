@@ -1,11 +1,13 @@
-import { readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { fromArrayBuffer } from "geotiff";
+import { fromFile, type GeoTIFFImage } from "geotiff";
 import sharp from "sharp";
 import type { CadSession } from "../session/index.js";
 import { toolError } from "../utils/common.js";
+import { resolveSafeWritePath } from "../utils/pathConfinement.js";
+import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { mcpJson } from "./mcpJson.js";
 
 type GeoTiffSummary = {
@@ -17,10 +19,10 @@ type GeoTiffSummary = {
 };
 
 async function resolveRegularFilePath(filePath: string): Promise<string> {
-  const canonicalPath = await realpath(filePath).catch(() => null);
-  if (!canonicalPath) throw new Error(`File not found: ${filePath}`);
+  const canonicalPath = await resolveAllowedReadPath(filePath, { allowMissing: true });
   const stats = await stat(canonicalPath).catch(() => null);
-  if (!stats?.isFile()) throw new Error(`Raster path is not a regular file: ${filePath}`);
+  if (!stats) throw new Error(`File not found: ${filePath}`);
+  if (!stats.isFile()) throw new Error(`Raster path is not a regular file: ${filePath}`);
   return canonicalPath;
 }
 
@@ -45,39 +47,48 @@ function isNoDataValue(v: number, noData: number | null): boolean {
   return Math.abs(v - noData) <= Math.max(1e-6, Math.abs(noData) * 1e-6);
 }
 
-async function openGeoTiffImage(filePath: string) {
-  const buf = await readFile(filePath);
-  return (await fromArrayBuffer(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer)).getImage();
+async function withGeoTiffImage<T>(
+  filePath: string,
+  callback: (image: GeoTIFFImage) => Promise<T> | T,
+): Promise<T> {
+  const tiff = await fromFile(filePath);
+  try {
+    const image = await tiff.getImage();
+    return await callback(image);
+  } finally {
+    await tiff.close();
+  }
 }
 
 async function loadGeoTiffSummary(filePath: string): Promise<GeoTiffSummary> {
-  if (!(await stat(filePath).catch(() => null))) throw new Error(`File not found: ${filePath}`);
-  const image = await openGeoTiffImage(filePath);
-  const width = image.getWidth(), height = image.getHeight(), samplesPerPixel = image.getSamplesPerPixel();
-  const fd = image.fileDirectory as unknown as Record<string, unknown>;
-  const bitsPerSample = (fd.BitsPerSample as number[] | undefined)?.[0];
-  const sampleFormat = (fd.SampleFormat as number[] | undefined)?.[0];
+  const safePath = await resolveRegularFilePath(filePath);
+  return withGeoTiffImage(safePath, (image) => {
+    const width = image.getWidth(), height = image.getHeight(), samplesPerPixel = image.getSamplesPerPixel();
+    const fd = image.fileDirectory as unknown as Record<string, unknown>;
+    const bitsPerSample = (fd.BitsPerSample as number[] | undefined)?.[0];
+    const sampleFormat = (fd.SampleFormat as number[] | undefined)?.[0];
 
-  let origin: [number, number] | undefined, resolution: [number, number] | undefined;
-  let bbox: GeoTiffSummary["bbox"];
-  try {
-    const o = image.getOrigin(), r = image.getResolution();
-    origin = [o[0], o[1]]; resolution = [r[0], r[1]];
-    const maxX = origin[0] + resolution[0] * width, minY = origin[1] + resolution[1] * height;
-    bbox = { minX: Math.min(origin[0], maxX), minY: Math.min(origin[1], minY), maxX: Math.max(origin[0], maxX), maxY: Math.max(origin[1], minY) };
-  } catch {
-    bbox = { minX: 0, minY: 0, maxX: width, maxY: height };
-  }
+    let origin: [number, number] | undefined, resolution: [number, number] | undefined;
+    let bbox: GeoTiffSummary["bbox"];
+    try {
+      const o = image.getOrigin(), r = image.getResolution();
+      origin = [o[0], o[1]]; resolution = [r[0], r[1]];
+      const maxX = origin[0] + resolution[0] * width, minY = origin[1] + resolution[1] * height;
+      bbox = { minX: Math.min(origin[0], maxX), minY: Math.min(origin[1], minY), maxX: Math.max(origin[0], maxX), maxY: Math.max(origin[1], minY) };
+    } catch {
+      bbox = { minX: 0, minY: 0, maxX: width, maxY: height };
+    }
 
-  let crs: GeoTiffSummary["crs"] | undefined;
-  const gk = image.getGeoKeys?.() as Record<string, unknown> | undefined;
-  if (gk) {
-    const epsg = (gk.ProjectedCSTypeGeoKey ?? gk.GeographicTypeGeoKey) as number | undefined;
-    if (epsg) crs = { code: `EPSG:${epsg}`, epsg };
-    const description = (gk.PCSCitationGeoKey ?? gk.GTCitationGeoKey) as string | undefined;
-    if (description) crs = { ...(crs ?? {}), description };
-  }
-  return { path: filePath, width, height, samplesPerPixel, bitsPerSample, sampleFormat, noData: readGdalNoData(image), bbox, origin, resolution, crs };
+    let crs: GeoTiffSummary["crs"] | undefined;
+    const gk = image.getGeoKeys?.() as Record<string, unknown> | undefined;
+    if (gk) {
+      const epsg = (gk.ProjectedCSTypeGeoKey ?? gk.GeographicTypeGeoKey) as number | undefined;
+      if (epsg) crs = { code: `EPSG:${epsg}`, epsg };
+      const description = (gk.PCSCitationGeoKey ?? gk.GTCitationGeoKey) as string | undefined;
+      if (description) crs = { ...(crs ?? {}), description };
+    }
+    return { path: safePath, width, height, samplesPerPixel, bitsPerSample, sampleFormat, noData: readGdalNoData(image), bbox, origin, resolution, crs };
+  });
 }
 
 function makeBandStretch(band: ArrayLike<number>, noData: number | null) {
@@ -93,19 +104,22 @@ function makeBandStretch(band: ArrayLike<number>, noData: number | null) {
 }
 
 async function decodeGeoTiffToPng(filePath: string, options: { maxWidth?: number; maxHeight?: number } = {}) {
-  const image = await openGeoTiffImage(filePath);
-  const fullW = image.getWidth(), fullH = image.getHeight();
-  const scale = Math.min((options.maxWidth ?? 1024) / fullW, (options.maxHeight ?? 1024) / fullH, 1);
-  const outW = Math.max(1, Math.floor(fullW * scale)), outH = Math.max(1, Math.floor(fullH * scale));
-  const noData = readGdalNoData(image);
-  const raster = (await image.readRasters({
-    width: outW, height: outH, interleave: false, resampleMethod: noData !== null ? "nearest" : undefined,
-  })) as unknown as ArrayLike<number>[];
+  const { outW, outH, noData, samplesPerPixel, raster } = await withGeoTiffImage(filePath, async (image) => {
+    const fullW = image.getWidth(), fullH = image.getHeight();
+    const scale = Math.min((options.maxWidth ?? 1024) / fullW, (options.maxHeight ?? 1024) / fullH, 1);
+    const outW = Math.max(1, Math.floor(fullW * scale)), outH = Math.max(1, Math.floor(fullH * scale));
+    const noData = readGdalNoData(image);
+    const samplesPerPixel = image.getSamplesPerPixel();
+    const raster = (await image.readRasters({
+      width: outW, height: outH, interleave: false, resampleMethod: noData !== null ? "nearest" : undefined,
+    })) as unknown as ArrayLike<number>[];
+    return { outW, outH, noData, samplesPerPixel, raster };
+  });
 
   const pixelCount = outW * outH;
   const rgba = new Uint8Array(pixelCount * 4);
   let noDataPixelCount = 0;
-  const isRgb = Math.min(image.getSamplesPerPixel(), 3) >= 3;
+  const isRgb = Math.min(samplesPerPixel, 3) >= 3;
   const stretches = isRgb ? [0, 1, 2].map((c) => makeBandStretch(raster[c], noData)) : [makeBandStretch(raster[0], noData)];
 
   for (let i = 0; i < pixelCount; i += 1) {
@@ -198,26 +212,35 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
       output_path: z.string().optional(),
     },
     async (args) => {
-      let filePath = args.path;
-      if (!filePath && args.id) {
+      const safeOutputPath = args.output_path !== undefined
+        ? await resolveSafeWritePath(args.output_path)
+        : undefined;
+      let filePath: string | undefined;
+      if (args.path) {
+        filePath = await resolveRegularFilePath(args.path);
+      } else if (args.id) {
         const layer = session.rasterStore.get(args.id);
         if (!layer) throw new Error(`Raster layer not found: ${args.id}`);
-        filePath = session.rasterStore.getApprovedPath(args.id);
-        if (!filePath) {
+        const approvedPath = session.rasterStore.getApprovedPath(args.id);
+        if (!approvedPath) {
           throw new Error(
             `Raster layer path is not approved: ${args.id}. ` +
             "Reattach it with `attach_raster_layer` and an explicit `path` before rendering.",
           );
         }
+        filePath = await resolveRegularFilePath(approvedPath);
       }
       if (!filePath) throw new Error("Either `id` or `path` is required");
       const { pngBuffer, width, height, noData, noDataPixelCount } = await decodeGeoTiffToPng(filePath, {
         maxWidth: args.max_width, maxHeight: args.max_height,
       });
-      if (args.output_path) await writeFile(args.output_path, pngBuffer);
+      if (safeOutputPath) {
+        await mkdir(path.dirname(safeOutputPath), { recursive: true });
+        await writeFile(safeOutputPath, pngBuffer);
+      }
       return {
         mimeType: "image/png", png_base64: pngBuffer.toString("base64"), byte_length: pngBuffer.byteLength,
-        width, height, no_data: noData, nodata_pixel_count: noDataPixelCount, output_path: args.output_path,
+        width, height, no_data: noData, nodata_pixel_count: noDataPixelCount, output_path: safeOutputPath,
       };
     },
   );

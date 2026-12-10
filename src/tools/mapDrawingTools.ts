@@ -1,4 +1,5 @@
 import { mkdir, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -7,6 +8,7 @@ import type { CadSession } from "../session/index.js";
 import { readDrawingTemplate } from "../resources/templates.js";
 import { assertLayerUnlocked, escapeXml, pointSchema, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
+import { resolveSafeWriteDir, resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { buildPdfFromSvg } from "../utils/pdfWriter.js";
 import { computeBBox } from "./preview/svgPreview.js";
 import { mcpJson } from "./mcpJson.js";
@@ -119,10 +121,9 @@ function renderDrawingSummarySvg(session: CadSession, drawingId: string): string
   const vb = /viewBox="([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)\s+([+-]?[\d.eE+-]+)"/.exec(svg);
   const [ox, oy, w, h] = vb ? [Number(vb[1]), Number(vb[2]), Number(vb[3]), Number(vb[4])] : [0, 0, 100, 100];
   const fontSize = Math.max(1, Math.min(w, h) * 0.03);
-  return svg.replace(
-    "</svg>",
-    `<text x="${ox + Math.max(1, w * 0.015)}" y="${oy + fontSize * 1.3}" font-size="${fontSize}" fill="#444">${escapeXml(summary)}</text></svg>`,
-  );
+  const summaryText = `<text x="${ox + Math.max(1, w * 0.015)}" y="${oy + fontSize * 1.3}" font-size="${fontSize}" fill="#444">${escapeXml(summary)}</text>`;
+  const closeIdx = svg.lastIndexOf("</svg>");
+  return closeIdx === -1 ? svg : svg.slice(0, closeIdx) + summaryText + svg.slice(closeIdx);
 }
 
 const formatGridTick = (v: number): string =>
@@ -287,16 +288,39 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
     name, `Generate ${ext.toUpperCase()} files for one or more drawings and write them into an output directory.`,
     { drawing_ids: z.array(z.string()).min(1), output_dir: idStr },
     async (args) => {
+      const safeOutputDir = await resolveSafeWriteDir(args.output_dir);
       const drawings = args.drawing_ids.map((id) => assertDrawingExists(session, id));
-      await mkdir(args.output_dir, { recursive: true });
-      const files: string[] = [];
+      await mkdir(safeOutputDir, { recursive: true });
       const usedNames = new Set<string>();
-      for (let i = 0; i < drawings.length; i++) {
-        const filePath = path.join(args.output_dir, buildUniqueDrawingFilename(drawings[i].name, drawings[i].id, i, ext, usedNames));
-        const payload = await renderFile(drawings[i]);
-        await (typeof payload === "string" ? writeFile(filePath, payload, "utf8") : writeFile(filePath, payload));
-        files.push(filePath);
-      }
+      const jobs = await Promise.all(drawings.map((drawing, i) => {
+        const rawFilePath = path.join(safeOutputDir, buildUniqueDrawingFilename(drawing.name, drawing.id, i, ext, usedNames));
+        return resolveSafeWritePath(rawFilePath).then((filePath) => ({ drawing, filePath }));
+      }));
+      const files = jobs.map((job) => job.filePath);
+      const workerCount = Math.min(jobs.length, Math.max(1, Math.min(os.availableParallelism(), 4)));
+      let nextIndex = 0;
+      let hasError = false;
+      let firstError: unknown;
+      const worker = async () => {
+        while (!hasError) {
+          const index = nextIndex++;
+          if (index >= jobs.length) return;
+          const job = jobs[index];
+          try {
+            const payload = await renderFile(job.drawing);
+            if (hasError) return;
+            await (typeof payload === "string" ? writeFile(job.filePath, payload, "utf8") : writeFile(job.filePath, payload));
+          } catch (err) {
+            if (!hasError) {
+              hasError = true;
+              firstError = err;
+            }
+            return;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      if (hasError) throw firstError;
       return { success: true, data: { files, count: files.length } };
     },
   );

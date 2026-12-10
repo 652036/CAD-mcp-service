@@ -12,6 +12,7 @@ const MAX_STDERR_BYTES = 64 * 1024;
 const DISPOSE_GRACE_MS = 2_000;
 const BRIDGE_TIMEOUT_ERROR = "BRIDGE_TIMEOUT: AutoCAD did not respond within 45 seconds. A submitted command may still be running; inspect its result before retrying.";
 const WINDOWS_REQUIRED_ERROR = "WINDOWS_REQUIRED: AutoCAD COM requires Windows.";
+const WORKER_DISPOSED_MESSAGE = "AutoCAD worker was disposed.";
 
 export type AutoCadStatus = {
   connected: boolean; visible: boolean; caption?: string; version?: string; windowHandle: string; processId: number;
@@ -72,6 +73,8 @@ export class PersistentPowerShellWorker {
   private stderrChunks: Buffer[] = [];
   private stderrBytes = 0;
   private pending: PendingCall | null = null;
+  private starting: Promise<ChildProcess> | null = null;
+  private disposed = false;
   private idleTimer: NodeJS.Timeout | null = null;
   private exitHook: (() => void) | null = null;
   private readonly pendingCleanups = new Set<Promise<void>>();
@@ -163,6 +166,7 @@ export class PersistentPowerShellWorker {
     let child: ChildProcess;
     try {
       await writeFile(scriptFile, "\uFEFF" + this.scriptBuilder(), "utf8");
+      if (this.disposed) throw new Error(WORKER_DISPOSED_MESSAGE);
       child = this.spawnProcess(scriptFile);
       if (!child.stdin || !child.stdout) {
         try { child.kill(); } catch { /* ignore */ }
@@ -316,16 +320,25 @@ export class PersistentPowerShellWorker {
       const active = this.pending;
       this.pending = null;
       clearTimeout(active.timer);
-      active.reject(new Error("POWERSHELL_FAILED: AutoCAD worker was disposed."));
+      active.reject(new Error(`POWERSHELL_FAILED: ${WORKER_DISPOSED_MESSAGE}`));
     }
     await this.terminateDetached(child, dir, true);
   }
 
   async send(request: object): Promise<string> {
     if (this.platform !== "win32") throw new Error(WINDOWS_REQUIRED_ERROR);
-    this.clearIdleTimer();
-    const child = await this.ensureWorker();
+    if (this.disposed) throw new Error(`POWERSHELL_FAILED: ${WORKER_DISPOSED_MESSAGE}`);
+    if (this.starting || this.pending) throw new Error("POWERSHELL_FAILED: AutoCAD worker is already processing a request.");
     const payload = Buffer.from(JSON.stringify(request), "utf8").toString("base64") + "\n";
+    this.clearIdleTimer();
+    this.starting = this.ensureWorker();
+    let child: ChildProcess;
+    try {
+      child = await this.starting;
+    } finally {
+      this.starting = null;
+    }
+    if (this.disposed) throw new Error(`POWERSHELL_FAILED: ${WORKER_DISPOSED_MESSAGE}`);
 
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -350,6 +363,8 @@ export class PersistentPowerShellWorker {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
+    if (this.starting) await this.starting.catch(() => undefined);
     await this.stopWorker(true);
     if (this.pendingCleanups.size > 0) {
       await Promise.allSettled([...this.pendingCleanups]);

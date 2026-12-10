@@ -176,6 +176,17 @@ function collectUnlocked2D(sceneGraph: SceneGraph, ids: readonly string[], dedup
 
 export const MODIFY_2D_TOOL_NAMES = ["mirror_2d", "array_rectangular", "array_polar", "offset"] as const;
 
+export const ARRAY_2D_LIMITS = Object.freeze({
+  maxDimension: 1_000,
+  maxPolarCount: 1_000,
+  maxCreatedEntities: 10_000,
+});
+
+function exceedsArrayEntityCap(copiesPerEntity: number, candidateCount: number): boolean {
+  if (copiesPerEntity <= 0 || candidateCount <= 0) return false;
+  return copiesPerEntity > Math.floor(ARRAY_2D_LIMITS.maxCreatedEntities / candidateCount);
+}
+
 export function registerModify2dTools(server: McpServer, session: CadSession): void {
   const { sceneGraph } = session;
   const run = (fn: () => ToolPayload) => {
@@ -212,7 +223,9 @@ export function registerModify2dTools(server: McpServer, session: CadSession): v
     {
       description: "Create rectangular array copies using row and column spacing in the current units.",
       inputSchema: {
-        entity_ids: z.array(z.string()).min(1), rows: z.number().int().positive(), cols: z.number().int().positive(),
+        entity_ids: z.array(z.string()).min(1),
+        rows: z.number().int().positive().max(ARRAY_2D_LIMITS.maxDimension),
+        cols: z.number().int().positive().max(ARRAY_2D_LIMITS.maxDimension),
         dx: z.number(), dy: z.number(), unit: lengthUnitSchema,
       },
     },
@@ -220,6 +233,13 @@ export function registerModify2dTools(server: McpServer, session: CadSession): v
       const u = normalizeLengthUnit(unit);
       const [dxMm, dyMm] = [toMillimetres(dx, u), toMillimetres(dy, u)];
       const { candidates, missing } = collectUnlocked2D(sceneGraph, entity_ids, true);
+      const copiesPerEntity = rows * cols - 1;
+      if (exceedsArrayEntityCap(copiesPerEntity, candidates.length)) {
+        return {
+          success: false,
+          error: `Rectangular array exceeds the maximum of ${ARRAY_2D_LIMITS.maxCreatedEntities} created entities (${copiesPerEntity} copies x ${candidates.length} source entities)`,
+        };
+      }
       const toCreate: NewEntity2D[] = [];
       for (let r = 0; r < rows; r++) {
         for (let col = 0; col < cols; col++) {
@@ -237,7 +257,8 @@ export function registerModify2dTools(server: McpServer, session: CadSession): v
       description: "Create polar array copies around a center. Angle is in radians and includes the source entity.",
       inputSchema: {
         entity_ids: z.array(z.string()).min(1), center: pointSchema,
-        count: z.number().int().positive(), angle: z.number().optional(), unit: lengthUnitSchema,
+        count: z.number().int().positive().max(ARRAY_2D_LIMITS.maxPolarCount),
+        angle: z.number().optional(), unit: lengthUnitSchema,
       },
     },
     async ({ entity_ids, center, count, angle, unit }) => run(() => {
@@ -249,6 +270,13 @@ export function registerModify2dTools(server: McpServer, session: CadSession): v
       const fullCircle = Math.abs(Math.abs(totalAngle) - Math.PI * 2) < 1e-9;
       const step = count <= 1 ? 0 : fullCircle ? totalAngle / count : totalAngle / (count - 1);
       const { candidates, missing } = collectUnlocked2D(sceneGraph, entity_ids, true);
+      const copiesPerEntity = count - 1;
+      if (exceedsArrayEntityCap(copiesPerEntity, candidates.length)) {
+        return {
+          success: false,
+          error: `Polar array exceeds the maximum of ${ARRAY_2D_LIMITS.maxCreatedEntities} created entities (${copiesPerEntity} copies x ${candidates.length} source entities)`,
+        };
+      }
       const toCreate: NewEntity2D[] = [];
       for (let i = 1; i < count; i++) {
         for (const e of candidates) toCreate.push(rotateEntity2D(e, ctr, step * i));
