@@ -46,6 +46,11 @@ function normalizeCrsKey(input: string): string {
   return t.toUpperCase().startsWith("EPSG:") ? `EPSG:${t.slice(5).trim()}` : t;
 }
 
+function isCrsDefinitionKey(code: string): boolean {
+  if (code.startsWith("EPSG:")) return /^EPSG:[1-9][0-9]{0,8}$/.test(code);
+  return /^[a-z][a-z0-9_-]{0,31}:[a-z0-9][a-z0-9_.-]{0,63}$/i.test(code);
+}
+
 export const GIS_TOOL_NAMES = [
   "set_project_crs", "get_project_crs", "set_map_extent", "set_drawing_scale",
   "transform_coords", "reproject_point", "reproject_points", "register_crs_definition", "list_known_crs",
@@ -124,10 +129,13 @@ export function registerGisTools(server: McpServer, session: CadSession): void {
 
   reg(
     "register_crs_definition",
-    "Register an EPSG-style CRS definition with proj4 so future reprojection tools can use it. `code` should be like 'EPSG:4548' and `definition` is a proj4 string.",
+    "Register a CRS definition with proj4 for later reprojection. `code` can be an EPSG number or a qualified identifier such as 'EPSG:4548' or 'CUSTOM:LOCAL_GRID'. `definition` is a proj4 string.",
     { code: z.string().min(1), definition: z.string().min(1) },
     (args) => {
       const code = normalizeCrsKey(args.code);
+      if (!isCrsDefinitionKey(code)) {
+        throw new Error("CRS code must be a positive EPSG number or a qualified identifier such as CUSTOM:LOCAL_GRID.");
+      }
       proj4.defs(code, args.definition);
       return { code, definition: args.definition };
     },

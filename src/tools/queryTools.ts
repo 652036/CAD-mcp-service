@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Entity, Entity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { DEFAULT_LAYER, toolError } from "../utils/common.js";
+import { DEFAULT_LAYER, hasUnsafePropertyKeyDeep, isUnsafePropertyKey, sanitizeJsonValue, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { arcSweepAngle, distance, ellipsePerimeter, pointsFromCoords, splineArcLength } from "../utils/math2d.js";
 import { validateTableLayout } from "../utils/tableLimits.js";
@@ -12,8 +12,12 @@ import { computeBBox } from "./preview/svgPreview.js";
 const idStr = z.string().min(1);
 const isClosedEntity = (e: Entity2D): boolean =>
   e.type === "polygon" ? e.properties?.closed !== false : e.type === "polyline" && e.closed === true;
-const getEntityProp = (e: Entity, prop: string): unknown =>
-  prop in e ? e[prop as keyof Entity] : e.properties?.[prop];
+const getEntityProp = (e: Entity, prop: string): unknown => {
+  if (isUnsafePropertyKey(prop)) return undefined;
+  if (Object.prototype.hasOwnProperty.call(e, prop)) return e[prop as keyof Entity];
+  if (e.properties && Object.prototype.hasOwnProperty.call(e.properties, prop)) return e.properties[prop];
+  return undefined;
+};
 const valuesMatch = (a: unknown, b: unknown): boolean =>
   typeof a === "object" && a !== null && typeof b === "object" && b !== null
     ? JSON.stringify(a) === JSON.stringify(b)
@@ -70,7 +74,19 @@ function validateEntityCoords(entity: Entity, c: number[]): string | null {
 }
 
 export function patchEntityProperties(entity: Entity, patch: Record<string, unknown>): Entity {
-  return { ...entity, properties: { ...(entity.properties ?? {}), ...patch } };
+  if (hasUnsafePropertyKeyDeep(patch)) {
+    throw new Error("Cannot set unsafe property key in entity properties");
+  }
+  const nextProps: Record<string, unknown> = {};
+  if (entity.properties) {
+    for (const [k, v] of Object.entries(entity.properties)) {
+      if (!isUnsafePropertyKey(k)) nextProps[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(patch)) {
+    nextProps[k] = sanitizeJsonValue(v);
+  }
+  return { ...entity, properties: nextProps };
 }
 
 export const QUERY_TOOL_NAMES = [
@@ -181,6 +197,9 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
         if (property === "id" || property === "type") {
           return mcpJson({ success: false, error: `Cannot modify reserved field: ${property}` });
         }
+        if (isUnsafePropertyKey(property)) {
+          return mcpJson({ success: false, error: `Cannot modify unsafe property key: ${property}` });
+        }
         const entity = sceneGraph.getEntity(entity_id);
         if (!entity) return mcpJson({ success: false, error: `Entity not found: ${entity_id}` });
 
@@ -205,8 +224,14 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
             if (value === null || typeof value !== "object" || Array.isArray(value)) {
               return mcpJson({ success: false, error: "properties must be an object" });
             }
-            next = { ...entity, properties: value as Record<string, unknown> };
+            if (hasUnsafePropertyKeyDeep(value)) {
+              return mcpJson({ success: false, error: "properties contains unsafe property key" });
+            }
+            next = { ...entity, properties: sanitizeJsonValue(value as Record<string, unknown>) };
           } else {
+            if (hasUnsafePropertyKeyDeep(value)) {
+              return mcpJson({ success: false, error: `Property "${property}" value contains unsafe property key` });
+            }
             next = patchEntityProperties(entity, { [property]: value });
           }
           if (next.type === "table") validateTableLayout(next.properties);

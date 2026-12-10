@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { SceneGraph } from "../core/SceneGraph.js";
 import type { Entity, Entity2D, NewEntity, NewEntity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { assertLayerUnlocked, DEFAULT_LAYER, pointSchema, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, DEFAULT_LAYER, isUnsafePropertyKey, pointSchema, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { mcpJson, type ToolPayload } from "./mcpJson.js";
 import { rotateEntity2D, translateEntity2D } from "./modify2dTools.js";
@@ -105,10 +105,15 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
 
       const resolvedAttributes: Record<string, string> = {};
       for (const attr of block.attributes ?? []) {
-        resolvedAttributes[attr.tag] = attributes?.[attr.tag] ?? attr.defaultValue;
+        if (isUnsafePropertyKey(attr.tag)) continue;
+        const override = attributes && Object.prototype.hasOwnProperty.call(attributes, attr.tag) ? attributes[attr.tag] : undefined;
+        resolvedAttributes[attr.tag] = override ?? attr.defaultValue;
       }
       for (const [k, v] of Object.entries(attributes ?? {})) {
-        if (!(k in resolvedAttributes)) resolvedAttributes[k] = v;
+        if (isUnsafePropertyKey(k)) {
+          return { success: false, error: `Unsafe attribute key is not allowed: ${k}` };
+        }
+        if (!Object.prototype.hasOwnProperty.call(resolvedAttributes, k)) resolvedAttributes[k] = v;
       }
 
       const layers = sceneGraph.getLayers();
