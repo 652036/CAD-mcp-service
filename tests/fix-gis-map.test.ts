@@ -441,6 +441,8 @@ test("HIGH-26 & MED-23: CSV empty cells, multiline quoted fields, and atomic dup
 test("HIGH-27 & LOW-09: Shapefile UTF-8 Chinese roundtrip, .cpg, real CRS .prj, lines filename, elevation & source='shapefile'", async () => {
   const { session, call } = createToolHarness();
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-fix-shp-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
 
   try {
     await call("set_project_crs", { code: "EPSG:4527", name: "CGCS2000 Zone 39", units: "m" });
@@ -521,6 +523,8 @@ test("HIGH-27 & LOW-09: Shapefile UTF-8 Chinese roundtrip, .cpg, real CRS .prj, 
     assert.equal(legacyPt.properties?.elevation, 88.5);
     assert.equal(legacyPt.properties?.source, "shapefile");
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -687,6 +691,8 @@ test("HIGH-29, MED-22, LOW-08 & LOW-09: section crossing baseline, unit:'m' volu
 test("HIGH-30 (Raster): render_raster_layer_png excludes GDAL_NODATA from stretch and renders NoData as transparent", async () => {
   const { call } = createToolHarness();
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-dem-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
   try {
     const values: number[] = [];
     // 8 NoData pixels (-9999) + 56 valid elevation pixels spanning 100..200
@@ -733,12 +739,16 @@ test("HIGH-30 (Raster): render_raster_layer_png excludes GDAL_NODATA from stretc
     assert.equal(minValid, 0, `Expected full stretch min=0, got ${minValid}`);
     assert.equal(maxValid, 255, `Expected full stretch max=255, got ${maxValid}`);
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test("restored raster paths require explicit reattachment before render by id", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-raster-approval-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
   try {
     const tiffPath = path.join(dir, "restored.tif");
     await writeFile(
@@ -773,6 +783,8 @@ test("restored raster paths require explicit reattachment before render by id", 
     const rendered = await call("render_raster_layer_png", { id: persistedLayer.id });
     assert.equal(rendered.success, true);
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -780,6 +792,8 @@ test("restored raster paths require explicit reattachment before render by id", 
 test("HIGH-30, CRIT-12, CRIT-14, CRIT-17, MED-23, MED-24: map drawing layouts, templates, atomic annotations, coordinate grid, Chinese SVG & PDF batch export", async () => {
   const { session, call } = createToolHarness();
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-map-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
 
   try {
     await call("set_map_extent", { minX: 1000, minY: 500, maxX: 1100, maxY: 600 });
@@ -944,6 +958,8 @@ test("HIGH-30, CRIT-12, CRIT-14, CRIT-17, MED-23, MED-24: map drawing layouts, t
       );
     }
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -951,6 +967,8 @@ test("HIGH-30, CRIT-12, CRIT-14, CRIT-17, MED-23, MED-24: map drawing layouts, t
 test("batch_generate_svg and batch_generate_pdf preserve order, deduplicate filenames, and produce valid outputs", async () => {
   const { session, call } = createToolHarness();
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-batch-order-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
 
   try {
     session.sceneGraph.createLine([0, 0, 100, 100]);
@@ -1028,6 +1046,8 @@ test("batch_generate_svg and batch_generate_pdf preserve order, deduplicate file
       );
     }
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -1035,6 +1055,8 @@ test("batch_generate_svg and batch_generate_pdf preserve order, deduplicate file
 test("batch_generate_pdf runs with bounded concurrency and stops claiming jobs on failure", async () => {
   const { session, call } = createToolHarness();
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-batch-conc-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
   const missingDir = path.join(dir, "should-not-be-created");
   const failDir = path.join(dir, "fail-out");
   const pdfDir = path.join(dir, "pdf-out");
@@ -1116,6 +1138,8 @@ test("batch_generate_pdf runs with bounded concurrency and stops claiming jobs o
       `Expected workers to stop claiming jobs after failure, got ${failRenderCalls}/${drawingIds.length}`,
     );
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -1123,6 +1147,8 @@ test("batch_generate_pdf runs with bounded concurrency and stops claiming jobs o
 test("P1-2: export_shapefile applies project georeference local_to_world transform matching transform_coords", async () => {
   const { session, call } = createToolHarness();
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-p1-2-shp-"));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
 
   try {
     await call("set_project_crs", {
@@ -1224,6 +1250,8 @@ test("P1-2: export_shapefile applies project georeference local_to_world transfo
     assert.ok(Math.abs(Math.min(...rys) - 20002) < 1e-9);
     assert.ok(Math.abs(Math.max(...rys) - 20003) < 1e-9);
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await rm(dir, { recursive: true, force: true });
   }
 });

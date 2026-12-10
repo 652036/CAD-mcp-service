@@ -1,7 +1,9 @@
 declare module "shapefile" {
+  type BinarySource = import("node:stream").Readable;
+
   export function read(
-    shp: string,
-    dbf?: string,
+    shp: string | ArrayBuffer | Uint8Array | BinarySource,
+    dbf?: string | ArrayBuffer | Uint8Array | BinarySource | null,
     options?: { encoding?: string; highWaterMark?: number },
   ): Promise<unknown>;
 }
