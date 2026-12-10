@@ -79,6 +79,8 @@ Add this server entry to a client that accepts the `mcpServers` format. Replace 
 }
 ```
 
+Set `CAD_MCP_WORKSPACE_ROOT` in the server environment to choose the root for relative file reads and writes; the default is the server working directory. To read from other directories, list them in `CAD_MCP_ALLOWED_DIRS` (separated by `;` on Windows and `:` elsewhere) and use an absolute file path. Those directories do not grant write access.
+
 The repository's verification scripts separately read a local configuration file in the project root. If it does not exist, copy the template:
 
 ```powershell
