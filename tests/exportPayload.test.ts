@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -62,7 +62,9 @@ test("all nine text export tools default to single encoding and omit inline payl
   await server.connect(serverTransport);
   await client.connect(clientTransport);
 
-  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "cad-export-payload-"));
+  const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-export-payload-")));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
   try {
     async function call(name: string, args: Record<string, unknown>) {
       const response = await client.callTool({ name, arguments: args });
@@ -171,6 +173,8 @@ test("all nine text export tools default to single encoding and omit inline payl
     assert.equal(Buffer.from(genBoth.svg_base64 as string, "base64").toString("utf8"), svgText);
     assert.equal(genBoth.byte_length, svgByteLen);
   } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
     await client.close();
     await server.close();
     await rm(tmpDir, { recursive: true, force: true });

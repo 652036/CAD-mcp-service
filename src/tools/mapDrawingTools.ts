@@ -7,6 +7,7 @@ import type { CadSession } from "../session/index.js";
 import { readDrawingTemplate } from "../resources/templates.js";
 import { assertLayerUnlocked, escapeXml, pointSchema, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
+import { resolveSafeWriteDir, resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { buildPdfFromSvg } from "../utils/pdfWriter.js";
 import { computeBBox } from "./preview/svgPreview.js";
 import { mcpJson } from "./mcpJson.js";
@@ -287,12 +288,14 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
     name, `Generate ${ext.toUpperCase()} files for one or more drawings and write them into an output directory.`,
     { drawing_ids: z.array(z.string()).min(1), output_dir: idStr },
     async (args) => {
+      const safeOutputDir = await resolveSafeWriteDir(args.output_dir);
       const drawings = args.drawing_ids.map((id) => assertDrawingExists(session, id));
-      await mkdir(args.output_dir, { recursive: true });
+      await mkdir(safeOutputDir, { recursive: true });
       const files: string[] = [];
       const usedNames = new Set<string>();
       for (let i = 0; i < drawings.length; i++) {
-        const filePath = path.join(args.output_dir, buildUniqueDrawingFilename(drawings[i].name, drawings[i].id, i, ext, usedNames));
+        const rawFilePath = path.join(safeOutputDir, buildUniqueDrawingFilename(drawings[i].name, drawings[i].id, i, ext, usedNames));
+        const filePath = await resolveSafeWritePath(rawFilePath);
         const payload = await renderFile(drawings[i]);
         await (typeof payload === "string" ? writeFile(filePath, payload, "utf8") : writeFile(filePath, payload));
         files.push(filePath);

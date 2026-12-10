@@ -10,6 +10,8 @@ import type { CadSession } from "../session/index.js";
 import { DEFAULT_LAYER, ensureLayerForCreate, lengthUnitSchema, pointSchema, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { coordsFromPoints } from "../utils/math2d.js";
+import { resolveSafeWritePath } from "../utils/pathConfinement.js";
+import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { ADVANCED_2D_TOOL_NAMES, registerAdvanced2dTools } from "./advanced2dTools.js";
 import { ANALYSIS_TOOL_NAMES, registerAnalysisTools } from "./analysisTools.js";
 import { ANNOTATION_TOOL_NAMES, registerAnnotationTools } from "./annotationTools.js";
@@ -300,10 +302,11 @@ export function registerTools(server: McpServer, session: CadSession): void {
     "import_dxf",
     {
       description: "Import DXF entities from UTF-8 text, base64, or a local DXF file `path` into the 2D scene. Coordinates are treated as mm, arcs use radians internally, and layer colors from TABLES/LAYER are preserved.",
-      inputSchema: { content: z.string().min(1).optional(), path: z.string().trim().min(1).optional(), encoding: z.enum(["utf8", "base64"]).optional() },
+      inputSchema: { content: z.string().min(1).optional(), path: z.string().min(1).optional(), encoding: z.enum(["utf8", "base64"]).optional() },
     },
     ({ content, path, encoding }) => run(async () => {
-      let text = content ?? (path ? await readFile(path, "utf8") : undefined);
+      const safePath = !content && path ? await resolveAllowedReadPath(path) : undefined;
+      let text = content ?? (safePath ? await readFile(safePath, "utf8") : undefined);
       if (!text) return mcpJson({ success: false, error: "Either content or path must be provided" });
       if (encoding === "base64") text = Buffer.from(text, "base64").toString("utf8");
       const result = importDxfToSceneData(text);
@@ -333,21 +336,22 @@ export function registerTools(server: McpServer, session: CadSession): void {
       description: "Export AutoCAD 2010 DXF (mm). A nonempty entity_ids limits the selection; optional `path` writes the DXF directly to disk and returns metadata only unless `include_content` is true; hidden layers are excluded unless `include_hidden` is true. Inline responses default to `encoding: \"utf8\"` (omitting `dxf_base64`); pass `encoding: \"base64\"` or `\"both\"` to opt in. Returns the number actually written and reasons for skipped entities.",
       inputSchema: {
         entity_ids: z.array(z.string()).optional(),
-        path: z.string().trim().min(1).optional(),
+        path: z.string().min(1).optional(),
         include_hidden: z.boolean().optional(),
         ...diskExportOptionsSchema,
       },
     },
     ({ entity_ids, path, include_hidden, encoding, include_content }) => run(async () => {
+      const safePath = path ? await resolveSafeWritePath(path) : undefined;
       const includeHidden = include_hidden === true;
       const all = sceneGraph.listEntities();
       const entities = includeHidden ? all : filterVisibleEntities(sceneGraph, all);
       const layers = sceneGraph.listLayers().map(({ name, color, visible }) => ({ name, color, visible }));
       const { dxf, ...meta } = exportDxfSelection(entities, entity_ids, { layers, includeHidden });
-      if (path) {
-        const dir = dirname(path);
+      if (safePath) {
+        const dir = dirname(safePath);
         if (dir && dir !== ".") await mkdir(dir, { recursive: true });
-        await writeFile(path, dxf, "utf8");
+        await writeFile(safePath, dxf, "utf8");
       }
       return mcpJson({
         success: true,
@@ -357,7 +361,7 @@ export function registerTools(server: McpServer, session: CadSession): void {
           ...buildTextExportPayload(dxf, {
             textField: "dxf",
             base64Field: "dxf_base64",
-            path,
+            path: safePath,
             encoding,
             includeContent: include_content,
           }),

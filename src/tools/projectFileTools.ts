@@ -1,11 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { parseProjectFileJson, readProjectFile, serializeProjectFile, writeProjectFile } from "../project/index.js";
+import { createProjectFile, readProjectFile, writeProjectFile } from "../project/index.js";
 import type { CadSession } from "../session/index.js";
 import { toolError } from "../utils/common.js";
 import { mcpJson, type ToolPayload } from "./mcpJson.js";
 
-const pathSchema = { path: z.string().trim().min(1) };
+const pathSchema = { path: z.string().min(1) };
 
 export function registerProjectFileTools(server: McpServer, session: CadSession): void {
   const run = async (fn: () => Promise<ToolPayload> | ToolPayload) => {
@@ -37,7 +37,7 @@ export function registerProjectFileTools(server: McpServer, session: CadSession)
     "save_project",
     { description: "Save the current scene to a project JSON file on disk (cad-mcp-project v1).", inputSchema: pathSchema },
     ({ path }) => run(async () => {
-      await writeProjectFile(path, parseProjectFileJson(serializeProjectFile(session.exportSnapshot())));
+      await writeProjectFile(path, createProjectFile(session.exportSnapshot()));
       return { success: true };
     }),
   );

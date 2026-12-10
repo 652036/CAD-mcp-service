@@ -1,9 +1,10 @@
-import { readFile } from "node:fs/promises";
+import { open, stat, type FileHandle } from "node:fs/promises";
 import proj4 from "proj4";
 import * as shapefile from "shapefile";
 import shpwrite from "shp-write";
 import type { Entity2D, ProjectCrs } from "../core/types.js";
 import { buildStoreZip } from "../utils/common.js";
+import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { exportEntitiesToGeoJsonWithReport, parseGeoJsonObjectToEntities } from "./GeoJsonParser.js";
 
 type Proj4DefLike = {
@@ -203,18 +204,46 @@ export function buildEsriWktForCrs(crs?: ProjectCrs): string {
   throw new Error(`Cannot losslessly construct ESRI WKT for CRS "${norm}" with projection "${projName ?? "unknown"}". Provide crs.wkt explicitly via set_project_crs.`);
 }
 
-async function detectShapefileEncoding(shpPath: string, dbfPath?: string): Promise<string> {
-  const base = dbfPath ? dbfPath.replace(/\.dbf$/i, "") : shpPath.replace(/\.shp$/i, "");
-  for (const cand of [`${base}.cpg`, `${base}.CPG`]) {
+function isMissingFile(err: unknown): boolean {
+  return typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT";
+}
+
+async function resolveOptionalSidecar(candidate: string): Promise<string | undefined> {
+  try {
+    return await resolveAllowedReadPath(candidate);
+  } catch (err) {
+    if (!isMissingFile(err)) throw err;
+    return undefined;
+  }
+}
+
+async function openRegularReadFile(safePath: string): Promise<FileHandle> {
+  if (!(await stat(safePath)).isFile()) {
+    throw new Error("Expected a regular Shapefile input file.");
+  }
+  return open(safePath, "r");
+}
+
+async function detectShapefileEncoding(logicalBase: string): Promise<string> {
+  for (const candidate of [`${logicalBase}.cpg`, `${logicalBase}.CPG`]) {
+    const safePath = await resolveOptionalSidecar(candidate);
+    if (!safePath) continue;
+    const file = await openRegularReadFile(safePath);
+    let raw: string;
     try {
-      const raw = (await readFile(cand, "utf8")).trim();
-      if (!raw) continue;
-      const c = raw.toLowerCase().replace(/^cp/, "windows-");
-      if (/^(utf-?8|65001)$/.test(c)) return "utf-8";
-      if (/^(gbk|gb2312|windows-936|936)$/.test(c)) return "gbk";
-      if (c === "gb18030") return "gb18030";
-      try { new TextDecoder(raw); return raw; } catch { return "utf-8"; }
-    } catch { /* no .cpg */ }
+      const bytes = Buffer.alloc(1025);
+      const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+      if (bytesRead > 1024) throw new Error("Shapefile encoding sidecar is too large.");
+      raw = bytes.toString("utf8", 0, bytesRead).trim();
+    } finally {
+      await file.close();
+    }
+    if (!raw) continue;
+    const c = raw.toLowerCase().replace(/^cp/, "windows-");
+    if (/^(utf-?8|65001)$/.test(c)) return "utf-8";
+    if (/^(gbk|gb2312|windows-936|936)$/.test(c)) return "gbk";
+    if (c === "gb18030") return "gb18030";
+    try { new TextDecoder(raw); return raw; } catch { return "utf-8"; }
   }
   return "utf-8";
 }
@@ -222,10 +251,43 @@ async function detectShapefileEncoding(shpPath: string, dbfPath?: string): Promi
 export async function parseShapefileToEntities(paths: {
   shpPath: string; dbfPath?: string; encoding?: string;
 }): Promise<ReturnType<typeof parseGeoJsonObjectToEntities>> {
-  const encoding = paths.encoding ?? (await detectShapefileEncoding(paths.shpPath, paths.dbfPath));
-  const collection = (await shapefile.read(paths.shpPath, paths.dbfPath, { encoding })) as unknown as {
+  const shpCandidate = /\.shp$/i.test(paths.shpPath) ? paths.shpPath : `${paths.shpPath}.shp`;
+  const explicitDbf = paths.dbfPath
+    ? (/\.dbf$/i.test(paths.dbfPath) ? paths.dbfPath : `${paths.dbfPath}.dbf`)
+    : undefined;
+  if (shpCandidate !== paths.shpPath) {
+    await resolveAllowedReadPath(paths.shpPath, { allowMissing: true });
+  }
+  if (paths.dbfPath && explicitDbf !== paths.dbfPath) {
+    await resolveAllowedReadPath(paths.dbfPath, { allowMissing: true });
+  }
+  const shpBase = shpCandidate.replace(/\.shp$/i, "");
+  const safeShp = await resolveAllowedReadPath(shpCandidate);
+  const safeDbf = explicitDbf
+    ? await resolveAllowedReadPath(explicitDbf)
+    : await resolveOptionalSidecar(`${shpBase}.dbf`);
+  const encodingBase = explicitDbf ? explicitDbf.replace(/\.dbf$/i, "") : shpBase;
+  const encoding = paths.encoding ?? (await detectShapefileEncoding(encodingBase));
+  const shp = await openRegularReadFile(safeShp);
+  let dbf: FileHandle | undefined;
+  let shpStream: ReturnType<FileHandle["createReadStream"]> | undefined;
+  let dbfStream: ReturnType<FileHandle["createReadStream"]> | undefined;
+  let collection: {
     type: string; features?: Array<{ properties?: Record<string, unknown> | null }>;
   };
+  try {
+    dbf = safeDbf ? await openRegularReadFile(safeDbf) : undefined;
+    // Streams keep file bytes bounded and prevent the library from appending
+    // suffixes or looking up an unvalidated DBF sidecar on its own.
+    const options = { autoClose: false, highWaterMark: 64 * 1024 };
+    shpStream = shp.createReadStream(options);
+    dbfStream = dbf?.createReadStream(options);
+    collection = (await shapefile.read(shpStream, dbfStream ?? null, { encoding })) as typeof collection;
+  } finally {
+    shpStream?.destroy();
+    dbfStream?.destroy();
+    await Promise.all([shp.close(), dbf?.close()]);
+  }
   for (const f of collection.features ?? []) {
     const props = f.properties;
     if (!props || typeof props !== "object") continue;
