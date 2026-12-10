@@ -13,6 +13,7 @@ import { is2dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { normalizeLengthUnit, toMillimetres, type LengthUnit } from "./units.js";
+import { buildTextExportPayload, diskExportOptionsSchema } from "./exportPayload.js";
 import { mcpJson } from "./mcpJson.js";
 
 async function loadInput(args: { content?: string; path?: string; encoding?: "utf8" | "base64" }): Promise<string> {
@@ -142,13 +143,12 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
 
   reg(
     "export_geojson",
-    "Export 2D entities to a GeoJSON FeatureCollection while preserving layer and properties metadata.",
-    { entity_ids: z.array(z.string()).optional(), path: z.string().optional() },
+    "Export 2D entities to a GeoJSON FeatureCollection while preserving layer and properties metadata. Optional `path` writes UTF-8 to disk. Returns UTF-8 and Base64 by default. Use `encoding` to select a single format or `include_content: false` to return metadata only.",
+    { entity_ids: z.array(z.string()).optional(), path: z.string().optional(), ...diskExportOptionsSchema },
     async (args) => {
       const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
       const report = exportEntitiesToGeoJsonWithReport(select2dEntities(session, args.entity_ids));
       const content = JSON.stringify(report.featureCollection, null, 2);
-      const base64 = Buffer.from(content, "utf8").toString("base64");
       if (safePath) {
         await mkdir(dirname(safePath), { recursive: true });
         await writeFile(safePath, content, "utf8");
@@ -156,7 +156,13 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
       return {
         entity_ids: report.exportedIds,
         data: {
-          content, base64, ...(safePath ? { path: safePath } : {}),
+          ...buildTextExportPayload(content, {
+            textField: "content",
+            base64Field: "base64",
+            path: safePath,
+            encoding: args.encoding,
+            includeContent: args.include_content,
+          }),
           exported_count: report.exportedIds.length, skipped_ids: report.skippedIds, skipped_count: report.skippedIds.length,
         },
       };

@@ -4,12 +4,19 @@ import { dirname } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { DrawingRecord, DrawingViewRecord, Entity, Entity2D } from "../core/types.js";
-import { projectEntityTo2d, type RendererOptions } from "../core/Renderer.js";
+import {
+  MAX_PREVIEW_DIMENSION,
+  MAX_PREVIEW_PIXELS,
+  projectEntityTo2d,
+  validatePreviewDimensions,
+  type RendererOptions,
+} from "../core/Renderer.js";
 import type { CadSession } from "../session/index.js";
 import { DEFAULT_LAYER, escapeXml, FONT_FAMILY, getLayerColorMap, pointSchema, toolError } from "../utils/common.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { buildPdfFromSvg } from "../utils/pdfWriter.js";
 import { computeBBox, entitiesToSvg, type BBox } from "./preview/svgPreview.js";
+import { buildTextExportPayload, inlineExportOptionsSchema } from "./exportPayload.js";
 import { mcpJson } from "./mcpJson.js";
 
 const VALID_AUX_DIRS = new Set(["top", "bottom", "front", "back", "right", "left", "isometric", "iso", "elevation", "side"]);
@@ -241,6 +248,7 @@ function computeEntitiesDigest(
 
 function computeViewProjectionSnapshot(
   session: CadSession, sourceId: string, viewType: string, scale: number, position: [number, number],
+  compact: boolean,
   visibleScene?: readonly Entity[],
 ): Record<string, unknown> {
   const stdVal = session.parametricEngine.getParameter("view_standard")?.value;
@@ -251,11 +259,17 @@ function computeViewProjectionSnapshot(
   return {
     missingSource: sourceId !== "scene" && !entity,
     sourceEntityCount: sourceEntities.length,
-    sourceDigest: computeEntitiesDigest(sourceEntities),
     projectedEntityCount: projected.length,
     projectedBounds: computeBBox(projected),
-    projectedDigest: computeEntitiesDigest(projected),
     updatedAt: new Date().toISOString(),
+    ...(compact ? {
+      sourceDigest: computeEntitiesDigest(sourceEntities),
+      projectedDigest: computeEntitiesDigest(projected),
+    } : {
+      sourceEntityIds: sourceEntities.map((entity) => entity.id),
+      sourceCoordsSignature: sourceEntities.map(({ id, type, coords }) => ({ id, type, coords: [...coords] })),
+      projectedPreview: projected.map(({ id, type, coords }) => ({ id, type, coords })),
+    }),
   };
 }
 
@@ -323,6 +337,7 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
     drawing_id: idStr, solid_id: optStr, parent_view_id: optStr, view_type: optStr,
     scale: z.number().positive().optional(), position: pointSchema.optional(),
     cut_line: z.array(pointSchema).optional(), center: pointSchema.optional(), direction: optStr,
+    compact_snapshot: z.boolean().optional(),
   };
   const viewSpecs: Array<[string, (a: Record<string, unknown>) => Record<string, unknown>]> = [
     ["add_view", (a) => ({ viewType: a.view_type ?? "front" })],
@@ -331,7 +346,7 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
     ["add_auxiliary_view", (a) => ({ direction: a.direction, viewKind: "auxiliary" })],
   ];
   for (const [name, buildOptions] of viewSpecs) {
-    reg(name, `Add a ${name} to a drawing with projected 2D geometry snapshot.`, viewSchema, (args) => {
+    reg(name, "Add a view with a projected 2D geometry snapshot. Set `compact_snapshot` to store digests in place of per-entity geometry.", viewSchema, (args) => {
       const drawing = requireDrawing(args.drawing_id);
       let sourceId = "scene";
       if (args.solid_id) {
@@ -345,27 +360,48 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
       const [viewType, scale, pos] = [args.view_type ?? name, args.scale ?? 1, [args.position?.x ?? 0, args.position?.y ?? 0] as [number, number]];
       const view = session.drawingManager.addView(args.drawing_id, sourceId, viewType, scale, pos, {
         ...buildOptions(args as Record<string, unknown>), parentViewId: args.parent_view_id,
-        ...computeViewProjectionSnapshot(session, sourceId, viewType, scale, pos),
+        ...computeViewProjectionSnapshot(session, sourceId, viewType, scale, pos, args.compact_snapshot ?? false),
       });
       return { success: true, data: { view } };
     });
   }
 
-  reg("update_drawing_views", "Synchronize drawing views with current scene geometry and recompute 2D projections.", { drawing_id: idStr }, (args) => {
+  reg("update_drawing_views", "Recompute drawing views from the current scene. Set `compact_snapshot` to store digests in place of per-entity geometry.", {
+    drawing_id: idStr, compact_snapshot: z.boolean().optional(),
+  }, (args) => {
     const existing = requireDrawing(args.drawing_id);
     const visibleScene = getVisibleEntities(session);
     const prevRev = typeof existing.layoutOptions?.viewRevision === "number" ? existing.layoutOptions.viewRevision : 0;
+    const compact = args.compact_snapshot ?? false;
     const drawing = session.drawingManager.refreshDrawingViews(
-      args.drawing_id, (v) => computeViewProjectionSnapshot(session, v.sourceId, v.viewType, v.scale, v.position, visibleScene),
-      { viewRevision: prevRev + 1, lastSyncedAt: new Date().toISOString(), sceneEntityCount: visibleScene.length, sceneDigest: computeEntitiesDigest(visibleScene) },
+      args.drawing_id,
+      (v) => computeViewProjectionSnapshot(session, v.sourceId, v.viewType, v.scale, v.position, compact, visibleScene),
+      {
+        viewRevision: prevRev + 1,
+        lastSyncedAt: new Date().toISOString(),
+        sceneEntityCount: visibleScene.length,
+        ...(compact ? { sceneDigest: computeEntitiesDigest(visibleScene) } : { sceneEntityIds: visibleScene.map((e) => e.id) }),
+      },
+      compact
+        ? { view: ["sourceEntityIds", "sourceCoordsSignature", "projectedPreview"], layout: ["sceneEntityIds"] }
+        : { view: ["sourceDigest", "projectedDigest"], layout: ["sceneDigest"] },
     );
     return { success: true, data: { drawing } };
   });
 
   reg("render_preview", "Render current visible scene or selected entities to a base64 PNG/SVG payload using the requested view projection and active visual style.",
-    { entity_ids: z.array(z.string()).optional(), view: optStr, width: z.number().int().positive().optional(), height: z.number().int().positive().optional() },
+    {
+      entity_ids: z.array(z.string()).optional(),
+      view: optStr,
+      width: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional(),
+      height: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional(),
+    },
     async (args) => {
       const [view, width, height] = [args.view ?? "isometric", args.width ?? 512, args.height ?? 512];
+      validatePreviewDimensions(width, height);
+      if (width > Math.floor(MAX_PREVIEW_PIXELS / height)) {
+        throw new Error(`Invalid preview dimensions: ${width}x${height} exceeds maximum pixel count ${MAX_PREVIEW_PIXELS}`);
+      }
       const opts = getSessionRenderOptions(session, { view });
       const preview = await session.renderer.renderImagePreview(getVisibleEntities(session, args.entity_ids), width, height, opts);
       return { success: true, data: { ...preview, view, visual_style: opts.visualStyle, view_standard: opts.viewStandard, width, height } };
@@ -398,14 +434,25 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
       };
     });
 
-  reg("generate_svg", "Generate SVG for visible selected entities or the full visible scene, with optional viewport clipping.",
-    { entity_ids: z.array(z.string()).optional(), viewport: optStr },
+  reg("generate_svg", "Generate SVG for visible selected entities or the full visible scene, with optional viewport clipping. Returns UTF-8 and Base64 by default. Use `encoding` to select a single format.",
+    { entity_ids: z.array(z.string()).optional(), viewport: optStr, ...inlineExportOptionsSchema },
     (args) => {
       const vpSpec = resolveViewportSpec(session, args.viewport);
       const entities = getVisibleEntities(session, args.entity_ids).filter(
         (e) => !(args.viewport && e.type === "viewport" && (e.id === args.viewport || e.properties?.name === args.viewport)),
       );
       const svg = session.renderer.renderSvg(entities, getSessionRenderOptions(session, { viewportBounds: vpSpec.bounds, view: vpSpec.viewType }));
-      return { success: true, data: { svg, svg_base64: Buffer.from(svg, "utf8").toString("base64"), viewport: args.viewport, viewport_bounds: vpSpec.bounds } };
+      return {
+        success: true,
+        data: {
+          ...buildTextExportPayload(svg, {
+            textField: "svg",
+            base64Field: "svg_base64",
+            encoding: args.encoding,
+          }),
+          viewport: args.viewport,
+          viewport_bounds: vpSpec.bounds,
+        },
+      };
     });
 }

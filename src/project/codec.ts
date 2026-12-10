@@ -80,21 +80,11 @@ const assemblyStateSchema = z.object({
   })),
 });
 
-const stripLegacyViewOptions = (options?: Record<string, unknown>): Record<string, unknown> | undefined => {
-  if (!options) return undefined;
-  if (!("sourceCoordsSignature" in options) && !("projectedPreview" in options)) return options;
-  const { sourceCoordsSignature: _s, projectedPreview: _p, ...rest } = options;
-  return rest;
-};
-
 const drawingStateSchema = z.object({
   drawings: z.array(z.object({
     id: str, name: str, template: optStr, sheetSize: optStr,
     layoutOptions: rec.optional(), exportOptions: rec.optional(),
-    views: z.array(z.object({
-      id: str, sourceId: str, viewType: str, scale: num, position: vec2,
-      options: rec.optional().transform(stripLegacyViewOptions),
-    })),
+    views: z.array(z.object({ id: str, sourceId: str, viewType: str, scale: num, position: vec2, options: rec.optional() })),
     annotations: strArr,
   })),
 });

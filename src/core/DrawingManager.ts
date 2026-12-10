@@ -88,7 +88,7 @@ export class DrawingManager {
       sourceId,
       viewType,
       scale,
-      position,
+      position: [...position],
       options: options ? fastClone(options) : undefined,
     };
     drawing.views.push(view);
@@ -107,12 +107,17 @@ export class DrawingManager {
     drawingId: string,
     computePatch: (view: DrawingViewRecord) => Record<string, unknown>,
     layoutPatch?: Record<string, unknown>,
+    obsoleteOptions?: { view: readonly string[]; layout: readonly string[] },
   ): DrawingRecord {
     const drawing = fastClone(this.requireDrawing(drawingId));
     for (const view of drawing.views) {
       view.options = { ...(view.options ?? {}), ...fastClone(computePatch(fastClone(view))) };
+      for (const key of obsoleteOptions?.view ?? []) delete view.options[key];
     }
     if (layoutPatch) drawing.layoutOptions = { ...(drawing.layoutOptions ?? {}), ...fastClone(layoutPatch) };
+    if (drawing.layoutOptions) {
+      for (const key of obsoleteOptions?.layout ?? []) delete drawing.layoutOptions[key];
+    }
     this.ensureOwnDrawings();
     this.drawings.set(drawingId, drawing);
     return fastClone(drawing);

@@ -1174,3 +1174,124 @@ test("P1-7: import_step, export_step, import_iges, export_iges use async OCCT re
     await ctx.close();
   }
 });
+
+test("SEC: import_dwg validates paths and delimits dwg2dxf positional input with --", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-dwg-sec-"));
+  const binDir = path.join(dir, "bin");
+  const argsLogPath = path.join(dir, "dwg2dxf-args.jsonl");
+  const canaryFile = path.join(dir, "canary.dxf");
+  const origPath = process.env.PATH;
+  const origCwd = process.cwd();
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
+  const ctx = await createConnectedClient();
+
+  try {
+    await writeFile(path.join(dir, "sample.dwg"), "stub-dwg", "utf8");
+    await writeFile(path.join(dir, "-dash-file.dwg"), "stub-dwg", "utf8");
+
+    // Create stub dwg2dxf that mimics getopt_long (-o <out> or -o<out>, stopping at --)
+    const { mkdir, realpath } = await import("node:fs/promises");
+    await mkdir(binDir, { recursive: true });
+    const minimalDxf = [
+      "0", "SECTION", "2", "ENTITIES",
+      "0", "LINE", "8", "0",
+      "10", "0", "20", "0", "11", "10", "21", "0",
+      "0", "ENDSEC", "0", "EOF",
+    ].join("\r\n") + "\r\n";
+
+    const stubScript = [
+      `const fs = require("node:fs");`,
+      `const argv = process.argv.slice(2);`,
+      `fs.appendFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(argv) + "\\n");`,
+      `let outPath = null;`,
+      `let parsingOpts = true;`,
+      `for (let i = 0; i < argv.length; i++) {`,
+      `  const a = argv[i];`,
+      `  if (parsingOpts && a === "--") { parsingOpts = false; continue; }`,
+      `  if (parsingOpts && a === "-o" && i + 1 < argv.length) { outPath = argv[++i]; continue; }`,
+      `  if (parsingOpts && a.startsWith("-o") && a.length > 2) { outPath = a.slice(2); continue; }`,
+      `}`,
+      `if (!outPath) { process.stderr.write("missing -o"); process.exit(2); }`,
+      `fs.writeFileSync(outPath, ${JSON.stringify(minimalDxf)}, "utf8");`,
+    ].join("\n");
+
+    if (process.platform !== "win32") {
+      const stubBin = path.join(binDir, "dwg2dxf");
+      await writeFile(stubBin, `#!${process.execPath}\n${stubScript}\n`, { mode: 0o755 });
+      process.env.PATH = `${binDir}${path.delimiter}${origPath ?? ""}`;
+    }
+
+    // 1. Leading-hyphen option injection payloads must be rejected without invoking dwg2dxf
+    for (const badPath of [`-o${canaryFile}`, "--help", "-", "", "   ", `bad\0path.dwg`]) {
+      const res = await ctx.callTool("import_dwg", { path: badPath });
+      assert.equal(res.success, false, `Expected import_dwg to reject path ${JSON.stringify(badPath)}`);
+      assert.match(res.error, /invalid dwg input path/i);
+    }
+    assert.equal(existsSync(canaryFile), false, "Canary output file must not be created");
+    assert.equal(existsSync(argsLogPath), false, "Stub dwg2dxf must not be invoked for rejected paths");
+
+    // Windows cannot spawn a batch stub directly. Exercise the native tools if installed.
+    if (process.platform === "win32") {
+      const converters = await detectDwgTools();
+      if (!converters.dwg2dxf || !converters.dxf2dwg) return;
+
+      const line = await ctx.callTool("create_line", { x1: 0, y1: 0, x2: 10, y2: 0 });
+      assert.equal(line.success, true, line.error);
+      const drawing = path.join(dir, "Sample drawing.dwg");
+      const exported = await ctx.callTool("export_dwg", { path: drawing, entity_ids: line.entity_ids });
+      assert.equal(exported.success, true, exported.error);
+
+      const importedFile = await ctx.callTool("import_dwg", { path: drawing });
+      assert.equal(importedFile.success, true, importedFile.error);
+      assert.equal(importedFile.entity_ids.length, 1);
+      const importedBytes = await ctx.callTool("import_dwg", {
+        content: (await readFile(drawing)).toString("base64"), encoding: "base64",
+      });
+      assert.equal(importedBytes.success, true, importedBytes.error);
+      assert.equal(importedBytes.entity_ids.length, 1);
+      return;
+    }
+
+    // 2. Valid relative path and ./-prefixed filename resolve to absolute paths and are delimited by --
+    process.chdir(dir);
+    const relRes = await ctx.callTool("import_dwg", { path: "sample.dwg" });
+    assert.equal(relRes.success, true, `Expected relative DWG import to succeed: ${relRes.error}`);
+    assert.equal(relRes.entity_ids.length, 1);
+
+    const dashRes = await ctx.callTool("import_dwg", { path: "./-dash-file.dwg" });
+    assert.equal(dashRes.success, true, `Expected ./-prefixed DWG import to succeed: ${dashRes.error}`);
+    assert.equal(dashRes.entity_ids.length, 1);
+
+    // 3. Base64 content import continues to work and passes --
+    const b64Res = await ctx.callTool("import_dwg", {
+      content: Buffer.from("stub-dwg", "utf8").toString("base64"),
+      encoding: "base64",
+    });
+    assert.equal(b64Res.success, true, `Expected base64 DWG import to succeed: ${b64Res.error}`);
+    assert.equal(b64Res.entity_ids.length, 1);
+
+    const calls = (await readFile(argsLogPath, "utf8"))
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line) as string[]);
+    assert.equal(calls.length, 3, "Expected exactly 3 valid dwg2dxf invocations");
+
+    for (const argv of calls) {
+      assert.equal(argv.length, 4, `Expected ['-o', out, '--', in], got ${JSON.stringify(argv)}`);
+      assert.equal(argv[0], "-o");
+      assert.equal(path.isAbsolute(argv[1]), true, `Expected absolute output path, got ${argv[1]}`);
+      assert.equal(argv[2], "--");
+      assert.equal(path.isAbsolute(argv[3]), true, `Expected absolute input path, got ${argv[3]}`);
+    }
+    assert.equal(calls[0][3], await realpath(path.join(dir, "sample.dwg")));
+    assert.equal(calls[1][3], await realpath(path.join(dir, "-dash-file.dwg")));
+  } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
+    process.chdir(origCwd);
+    process.env.PATH = origPath;
+    await ctx.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

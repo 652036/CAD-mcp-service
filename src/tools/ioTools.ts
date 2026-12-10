@@ -15,6 +15,7 @@ import { DEFAULT_LAYER, ensureLayerForCreate, getLayerColorMap, toolError, unesc
 import { is3dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
+import { buildTextExportPayload, diskExportOptionsSchema } from "./exportPayload.js";
 import { mcpJson } from "./mcpJson.js";
 
 type Matrix2D = [number, number, number, number, number, number];
@@ -324,9 +325,34 @@ export function parsePdfUnderlayMetadata(pdfBuffer: Buffer, sourcePath?: string)
   return { entity, metadata: { filename, pdfVersion, byteLength, pageCount, mediaBox, widthMm, heightMm } };
 }
 
+function validateConverterPath(filePath: string, label: string): string {
+  if (!filePath || filePath.trim().length === 0) {
+    throw new Error(`Invalid ${label}: path must not be empty.`);
+  }
+  if (filePath.includes("\0")) {
+    throw new Error(`Invalid ${label}: path must not contain NUL bytes.`);
+  }
+  if (filePath.startsWith("-")) {
+    throw new Error(`Invalid ${label}: path must not start with '-'. Use './${filePath}' for filenames beginning with '-'.`);
+  }
+  const resolved = path.resolve(filePath);
+  if (resolved.startsWith("-")) {
+    throw new Error(`Invalid ${label}: resolved path must not start with '-'.`);
+  }
+  return resolved;
+}
+
 function runConverter(binary: string, inputPath: string, outputPath: string): Promise<void> {
+  let resolvedInput: string;
+  let resolvedOutput: string;
+  try {
+    resolvedInput = validateConverterPath(inputPath, "converter input path");
+    resolvedOutput = validateConverterPath(outputPath, "converter output path");
+  } catch (err) {
+    return Promise.reject(err);
+  }
   return new Promise((resolve, reject) => {
-    const p = spawn(binary, ["-o", outputPath, inputPath], { windowsHide: true });
+    const p = spawn(binary, ["-o", resolvedOutput, "--", resolvedInput], { windowsHide: true });
     let stdout = "", stderr = "";
     p.stdout.on("data", (c) => (stdout += c.toString()));
     p.stderr.on("data", (c) => (stderr += c.toString()));
@@ -371,6 +397,7 @@ const getDwgInstallHint = () => process.platform === "win32"
 export function registerIoTools(server: McpServer, session: CadSession): void {
   const inputSchema = { content: z.string().optional(), path: z.string().optional(), encoding: z.enum(["utf8", "base64"]).optional() };
   const exportSchema = { entity_ids: z.array(z.string()).optional(), path: z.string().optional() };
+  const textExportSchema = { ...exportSchema, ...diskExportOptionsSchema };
 
   const imports: Array<[string, string, (args: InputArgs) => Promise<unknown[]>]> = [
     ["import_step", "Import STEP content.", async (a) => StepParser.parseStepContentAsync(await loadInput(a), session.geometryEngine)],
@@ -416,15 +443,28 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
     })],
   ];
   for (const [name, encoder] of exports) {
-    server.registerTool(name, { description: `Export entities to ${name.replace("export_", "").toUpperCase()} format.`, inputSchema: exportSchema }, async (args) => {
+    const fmt = name.replace("export_", "").toUpperCase();
+    server.registerTool(name, {
+      description: `Export entities to ${fmt} format. Optional \`path\` writes UTF-8 to disk. Returns UTF-8 and Base64 by default. Use \`encoding\` to select a single format or \`include_content: false\` to return metadata only.`,
+      inputSchema: textExportSchema,
+    }, async (args) => {
       try {
         const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
-        const text = await encoder(collectEntities(session, args.entity_ids)), buf = Buffer.from(text, "utf8");
+        const text = await encoder(collectEntities(session, args.entity_ids));
         if (safePath) {
           await mkdir(path.dirname(safePath), { recursive: true });
-          await writeFile(safePath, buf);
+          await writeFile(safePath, text, "utf8");
         }
-        return mcpJson({ success: true, data: { content: text, base64: buf.toString("base64"), byte_length: buf.byteLength, ...(safePath ? { path: safePath } : {}) } });
+        return mcpJson({
+          success: true,
+          data: buildTextExportPayload(text, {
+            textField: "content",
+            base64Field: "base64",
+            path: safePath,
+            encoding: args.encoding,
+            includeContent: args.include_content,
+          }),
+        });
       } catch (err) { return toolError(err); }
     });
   }
@@ -452,9 +492,10 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
     inputSchema,
   }, async (args) => {
     let validatedDwgPath: string | undefined;
-    if (args.path) {
+    if (args.path !== undefined) {
       try {
-        validatedDwgPath = await resolveAllowedReadPath(args.path);
+        validateConverterPath(args.path, "DWG input path");
+        validatedDwgPath = validateConverterPath(await resolveAllowedReadPath(args.path), "DWG input path");
       } catch (err) {
         return toolError(err);
       }

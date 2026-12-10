@@ -20,6 +20,7 @@ import { AUTOCAD_TOOL_NAMES, registerAutoCadTools } from "./autocadTools.js";
 import { BOOLEAN_TOOL_NAMES, registerBooleanTools } from "./booleanTools.js";
 import { CONSTRAINT_TOOL_NAMES, registerConstraintTools } from "./constraintTools.js";
 import { DRAWING_TOOL_NAMES, registerDrawingTools } from "./drawingTools.js";
+import { buildTextExportPayload, diskExportOptionsSchema } from "./exportPayload.js";
 import { FIELD_SURVEY_TOOL_NAMES, registerFieldSurveyTools } from "./fieldSurveyTools.js";
 import { GEOMETRY_3D_TOOL_NAMES, registerGeometry3dTools } from "./geometry3dTools.js";
 import { GIS_IO_TOOL_NAMES, registerGisIoTools } from "./gisIoTools.js";
@@ -332,26 +333,39 @@ export function registerTools(server: McpServer, session: CadSession): void {
   server.registerTool(
     "export_dxf",
     {
-      description: "Export AutoCAD 2010 DXF (mm). A nonempty entity_ids limits the selection; optional `path` writes the DXF directly to disk; hidden layers are excluded unless `include_hidden` is true. Returns the number actually written and reasons for skipped entities.",
-      inputSchema: { entity_ids: z.array(z.string()).optional(), path: z.string().min(1).optional(), include_hidden: z.boolean().optional() },
+      description: "Export AutoCAD 2010 DXF (mm). A nonempty entity_ids limits the selection; optional `path` writes the DXF directly to disk; hidden layers are excluded unless `include_hidden` is true. Returns UTF-8 and Base64 by default, along with the number actually written and reasons for skipped entities. Use `encoding` to select a single format or `include_content: false` to return metadata only.",
+      inputSchema: {
+        entity_ids: z.array(z.string()).optional(),
+        path: z.string().min(1).optional(),
+        include_hidden: z.boolean().optional(),
+        ...diskExportOptionsSchema,
+      },
     },
-    ({ entity_ids, path, include_hidden }) => run(async () => {
+    ({ entity_ids, path, include_hidden, encoding, include_content }) => run(async () => {
       const safePath = path ? await resolveSafeWritePath(path) : undefined;
       const includeHidden = include_hidden === true;
       const all = sceneGraph.listEntities();
       const entities = includeHidden ? all : filterVisibleEntities(sceneGraph, all);
       const layers = sceneGraph.listLayers().map(({ name, color, visible }) => ({ name, color, visible }));
-      const result = exportDxfSelection(entities, entity_ids, { layers, includeHidden });
+      const { dxf, ...meta } = exportDxfSelection(entities, entity_ids, { layers, includeHidden });
       if (safePath) {
         const dir = dirname(safePath);
         if (dir && dir !== ".") await mkdir(dir, { recursive: true });
-        await writeFile(safePath, result.dxf, "utf8");
+        await writeFile(safePath, dxf, "utf8");
       }
-      const bytes = Buffer.from(result.dxf, "utf8");
       return mcpJson({
         success: true,
-        warnings: result.skipped_entities.length ? ["Some entities were not exported; see data.skipped_entities."] : undefined,
-        data: { ...result, dxf_base64: bytes.toString("base64"), byte_length: bytes.length, ...(safePath ? { path: safePath } : {}) },
+        warnings: meta.skipped_entities.length ? ["Some entities were not exported; see data.skipped_entities."] : undefined,
+        data: {
+          ...meta,
+          ...buildTextExportPayload(dxf, {
+            textField: "dxf",
+            base64Field: "dxf_base64",
+            path: safePath,
+            encoding,
+            includeContent: include_content,
+          }),
+        },
       });
     }),
   );
