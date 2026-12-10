@@ -147,10 +147,13 @@ export function buildStoreZip(
 }
 
 export function toolError(err: unknown): ReturnType<typeof mcpJson> {
-  return mcpJson({
-    success: false,
-    error: err instanceof Error ? err.message : String(err),
-  });
+  return {
+    ...mcpJson({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    }),
+    isError: true,
+  };
 }
 
 export function ensureLayerForCreate(
