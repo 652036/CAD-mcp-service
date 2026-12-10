@@ -61,23 +61,30 @@ test("shapefile helpers export zip bytes and import point entities", async () =>
   assert.ok(zip.byteLength > 100);
 
   const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-shp-"));
-  const shape = await writeShapefile(
-    [{ name: "SP-1", kind: "sampling_point" }],
-    "POINT",
-    [[120.5, 30.2]],
-  );
-  const shpPath = path.join(dir, "points.shp");
-  const shxPath = path.join(dir, "points.shx");
-  const dbfPath = path.join(dir, "points.dbf");
-  await writeFile(shpPath, Buffer.from(shape.shp.buffer));
-  await writeFile(shxPath, Buffer.from(shape.shx.buffer));
-  await writeFile(dbfPath, Buffer.from(shape.dbf.buffer));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
+  try {
+    const shape = await writeShapefile(
+      [{ name: "SP-1", kind: "sampling_point" }],
+      "POINT",
+      [[120.5, 30.2]],
+    );
+    const shpPath = path.join(dir, "points.shp");
+    const shxPath = path.join(dir, "points.shx");
+    const dbfPath = path.join(dir, "points.dbf");
+    await writeFile(shpPath, Buffer.from(shape.shp.buffer));
+    await writeFile(shxPath, Buffer.from(shape.shx.buffer));
+    await writeFile(dbfPath, Buffer.from(shape.dbf.buffer));
 
-  const imported = await parseShapefileToEntities({ shpPath, dbfPath });
-  assert.equal(imported.length, 1);
-  assert.equal(imported[0]?.type, "point");
-  assert.equal(imported[0]?.properties?.name, "SP-1");
+    const imported = await parseShapefileToEntities({ shpPath, dbfPath });
+    assert.equal(imported.length, 1);
+    assert.equal(imported[0]?.type, "point");
+    assert.equal(imported[0]?.properties?.name, "SP-1");
 
-  const rawDbf = await readFile(dbfPath);
-  assert.ok(rawDbf.byteLength > 0);
+    const rawDbf = await readFile(dbfPath);
+    assert.ok(rawDbf.byteLength > 0);
+  } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
+  }
 });

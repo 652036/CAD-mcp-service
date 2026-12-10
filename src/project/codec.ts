@@ -119,15 +119,21 @@ export function parseProjectFileJson(text: string): CadProjectFileV1 {
   return { ...parsed, snapshot: parsed.snapshot as SceneSnapshotV1 | CadSessionSnapshotWithRastersV1 };
 }
 
-export function serializeProjectFile(
+export function createProjectFile(
   snapshot: SceneSnapshotV1 | CadSessionSnapshotWithRastersV1,
   savedAt?: Date,
-): string {
-  const file: CadProjectFileV1 = {
+): CadProjectFileV1 {
+  return {
     format: "cad-mcp-project",
     formatVersion: 1,
     savedAt: (savedAt ?? new Date()).toISOString(),
     snapshot,
   };
-  return JSON.stringify(file);
+}
+
+export function serializeProjectFile(
+  snapshot: SceneSnapshotV1 | CadSessionSnapshotWithRastersV1,
+  savedAt?: Date,
+): string {
+  return JSON.stringify(createProjectFile(snapshot, savedAt));
 }
