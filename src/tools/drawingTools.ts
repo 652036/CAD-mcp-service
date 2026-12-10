@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -213,22 +214,47 @@ export function renderDrawingCompositeSvg(
   };
 }
 
+function computeEntitiesDigest(
+  entities: readonly { id: string; type: string; coords?: readonly number[] }[],
+): string {
+  const hash = createHash("sha256");
+  hash.update(String(entities.length));
+  hash.update("\n");
+  for (let i = 0; i < entities.length; i++) {
+    const e = entities[i];
+    hash.update(e.id);
+    hash.update("\0");
+    hash.update(e.type);
+    hash.update("\0");
+    const coords = e.coords;
+    if (coords) {
+      hash.update(String(coords.length));
+      for (let j = 0; j < coords.length; j++) {
+        hash.update(",");
+        hash.update(String(coords[j]));
+      }
+    }
+    hash.update("\n");
+  }
+  return hash.digest("hex");
+}
+
 function computeViewProjectionSnapshot(
   session: CadSession, sourceId: string, viewType: string, scale: number, position: [number, number],
+  visibleScene?: readonly Entity[],
 ): Record<string, unknown> {
   const stdVal = session.parametricEngine.getParameter("view_standard")?.value;
   const viewStandard = typeof stdVal === "string" ? stdVal : undefined;
   const entity = sourceId === "scene" ? undefined : session.sceneGraph.getEntity(sourceId);
-  const sourceEntities = sourceId === "scene" ? getVisibleEntities(session) : entity ? [entity] : [];
+  const sourceEntities = sourceId === "scene" ? (visibleScene ?? getVisibleEntities(session)) : entity ? [entity] : [];
   const projected = transformProjected2d(sourceEntities.flatMap((e) => projectEntityTo2d(e, viewType, viewStandard)), scale, position);
   return {
     missingSource: sourceId !== "scene" && !entity,
     sourceEntityCount: sourceEntities.length,
-    sourceEntityIds: sourceEntities.map((e) => e.id),
-    sourceCoordsSignature: sourceEntities.map((e) => ({ id: e.id, type: e.type, coords: [...e.coords] })),
+    sourceDigest: computeEntitiesDigest(sourceEntities),
     projectedEntityCount: projected.length,
     projectedBounds: computeBBox(projected),
-    projectedPreview: projected.map((p) => ({ id: p.id, type: p.type, coords: p.coords })),
+    projectedDigest: computeEntitiesDigest(projected),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -330,8 +356,8 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
     const visibleScene = getVisibleEntities(session);
     const prevRev = typeof existing.layoutOptions?.viewRevision === "number" ? existing.layoutOptions.viewRevision : 0;
     const drawing = session.drawingManager.refreshDrawingViews(
-      args.drawing_id, (v) => computeViewProjectionSnapshot(session, v.sourceId, v.viewType, v.scale, v.position),
-      { viewRevision: prevRev + 1, lastSyncedAt: new Date().toISOString(), sceneEntityCount: visibleScene.length, sceneEntityIds: visibleScene.map((e) => e.id) },
+      args.drawing_id, (v) => computeViewProjectionSnapshot(session, v.sourceId, v.viewType, v.scale, v.position, visibleScene),
+      { viewRevision: prevRev + 1, lastSyncedAt: new Date().toISOString(), sceneEntityCount: visibleScene.length, sceneDigest: computeEntitiesDigest(visibleScene) },
     );
     return { success: true, data: { drawing } };
   });

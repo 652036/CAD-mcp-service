@@ -2,8 +2,20 @@ import { randomUUID } from "node:crypto";
 import type { DrawingRecord, DrawingState, DrawingViewRecord } from "./types.js";
 import { fastClone } from "../utils/common.js";
 
+export type DrawingInternalSnapshot = {
+  drawings: Map<string, DrawingRecord>;
+};
+
 export class DrawingManager {
-  private readonly drawings = new Map<string, DrawingRecord>();
+  private drawings = new Map<string, DrawingRecord>();
+  private drawingsShared = false;
+
+  private ensureOwnDrawings(): void {
+    if (this.drawingsShared) {
+      this.drawings = new Map(this.drawings);
+      this.drawingsShared = false;
+    }
+  }
 
   private requireDrawing(id: string): DrawingRecord {
     const d = this.drawings.get(id);
@@ -11,12 +23,33 @@ export class DrawingManager {
     return d;
   }
 
+  private requireMutableDrawing(id: string): DrawingRecord {
+    const existing = this.requireDrawing(id);
+    this.ensureOwnDrawings();
+    const copy = fastClone(existing);
+    this.drawings.set(id, copy);
+    return copy;
+  }
+
+  /** O(1) copy-on-write snapshot for internal undo/redo/transactions. */
+  captureInternalSnapshot(): DrawingInternalSnapshot {
+    this.drawingsShared = true;
+    return { drawings: this.drawings };
+  }
+
+  /** O(1) restore from a copy-on-write internal snapshot. */
+  restoreInternalSnapshot(snap: DrawingInternalSnapshot): void {
+    this.drawings = snap.drawings;
+    this.drawingsShared = true;
+  }
+
   exportState(): DrawingState {
     return { drawings: this.drawings.size === 0 ? [] : Array.from(this.drawings.values(), fastClone) };
   }
 
   restoreState(state: DrawingState): void {
-    this.drawings.clear();
+    this.drawings = new Map();
+    this.drawingsShared = false;
     for (const d of state.drawings) this.drawings.set(d.id, fastClone(d));
   }
 
@@ -30,6 +63,7 @@ export class DrawingManager {
       layoutOptions: {},
       exportOptions: {},
     };
+    this.ensureOwnDrawings();
     this.drawings.set(drawing.id, drawing);
     return fastClone(drawing);
   }
@@ -48,7 +82,7 @@ export class DrawingManager {
     position: [number, number],
     options?: Record<string, unknown>,
   ): DrawingViewRecord {
-    const drawing = this.requireDrawing(drawingId);
+    const drawing = this.requireMutableDrawing(drawingId);
     const view: DrawingViewRecord = {
       id: randomUUID(),
       sourceId,
@@ -62,8 +96,9 @@ export class DrawingManager {
   }
 
   updateViewOptions(drawingId: string, viewId: string, patch: Record<string, unknown>): DrawingViewRecord {
-    const view = this.requireDrawing(drawingId).views.find((v) => v.id === viewId);
-    if (!view) throw new Error(`View not found: ${viewId}`);
+    const existing = this.requireDrawing(drawingId);
+    if (!existing.views.some((v) => v.id === viewId)) throw new Error(`View not found: ${viewId}`);
+    const view = this.requireMutableDrawing(drawingId).views.find((v) => v.id === viewId)!;
     view.options = { ...(view.options ?? {}), ...fastClone(patch) };
     return fastClone(view);
   }
@@ -73,40 +108,42 @@ export class DrawingManager {
     computePatch: (view: DrawingViewRecord) => Record<string, unknown>,
     layoutPatch?: Record<string, unknown>,
   ): DrawingRecord {
-    const drawing = this.requireDrawing(drawingId);
+    const drawing = fastClone(this.requireDrawing(drawingId));
     for (const view of drawing.views) {
       view.options = { ...(view.options ?? {}), ...fastClone(computePatch(fastClone(view))) };
     }
     if (layoutPatch) drawing.layoutOptions = { ...(drawing.layoutOptions ?? {}), ...fastClone(layoutPatch) };
+    this.ensureOwnDrawings();
+    this.drawings.set(drawingId, drawing);
     return fastClone(drawing);
   }
 
   setSheetSize(drawingId: string, sheetSize: string): DrawingRecord {
-    const d = this.requireDrawing(drawingId);
+    const d = this.requireMutableDrawing(drawingId);
     d.sheetSize = sheetSize;
     return fastClone(d);
   }
 
   setTemplate(drawingId: string, template: string): DrawingRecord {
-    const d = this.requireDrawing(drawingId);
+    const d = this.requireMutableDrawing(drawingId);
     d.template = template;
     return fastClone(d);
   }
 
   setLayoutOptions(drawingId: string, patch: Record<string, unknown>): DrawingRecord {
-    const d = this.requireDrawing(drawingId);
+    const d = this.requireMutableDrawing(drawingId);
     d.layoutOptions = { ...(d.layoutOptions ?? {}), ...fastClone(patch) };
     return fastClone(d);
   }
 
   setExportOptions(drawingId: string, patch: Record<string, unknown>): DrawingRecord {
-    const d = this.requireDrawing(drawingId);
+    const d = this.requireMutableDrawing(drawingId);
     d.exportOptions = { ...(d.exportOptions ?? {}), ...fastClone(patch) };
     return fastClone(d);
   }
 
   addAnnotation(drawingId: string, entityId: string): DrawingRecord {
-    const d = this.requireDrawing(drawingId);
+    const d = this.requireMutableDrawing(drawingId);
     d.annotations.push(entityId);
     return fastClone(d);
   }
