@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -220,23 +221,55 @@ export function renderDrawingCompositeSvg(
   };
 }
 
+function computeEntitiesDigest(
+  entities: readonly { id: string; type: string; coords?: readonly number[] }[],
+): string {
+  const hash = createHash("sha256");
+  hash.update(String(entities.length));
+  hash.update("\n");
+  for (let i = 0; i < entities.length; i++) {
+    const e = entities[i];
+    hash.update(e.id);
+    hash.update("\0");
+    hash.update(e.type);
+    hash.update("\0");
+    const coords = e.coords;
+    if (coords) {
+      hash.update(String(coords.length));
+      for (let j = 0; j < coords.length; j++) {
+        hash.update(",");
+        hash.update(String(coords[j]));
+      }
+    }
+    hash.update("\n");
+  }
+  return hash.digest("hex");
+}
+
 function computeViewProjectionSnapshot(
   session: CadSession, sourceId: string, viewType: string, scale: number, position: [number, number],
+  compact: boolean,
+  visibleScene?: readonly Entity[],
 ): Record<string, unknown> {
   const stdVal = session.parametricEngine.getParameter("view_standard")?.value;
   const viewStandard = typeof stdVal === "string" ? stdVal : undefined;
   const entity = sourceId === "scene" ? undefined : session.sceneGraph.getEntity(sourceId);
-  const sourceEntities = sourceId === "scene" ? getVisibleEntities(session) : entity ? [entity] : [];
+  const sourceEntities = sourceId === "scene" ? (visibleScene ?? getVisibleEntities(session)) : entity ? [entity] : [];
   const projected = transformProjected2d(sourceEntities.flatMap((e) => projectEntityTo2d(e, viewType, viewStandard)), scale, position);
   return {
     missingSource: sourceId !== "scene" && !entity,
     sourceEntityCount: sourceEntities.length,
-    sourceEntityIds: sourceEntities.map((e) => e.id),
-    sourceCoordsSignature: sourceEntities.map((e) => ({ id: e.id, type: e.type, coords: [...e.coords] })),
     projectedEntityCount: projected.length,
     projectedBounds: computeBBox(projected),
-    projectedPreview: projected.map((p) => ({ id: p.id, type: p.type, coords: p.coords })),
     updatedAt: new Date().toISOString(),
+    ...(compact ? {
+      sourceDigest: computeEntitiesDigest(sourceEntities),
+      projectedDigest: computeEntitiesDigest(projected),
+    } : {
+      sourceEntityIds: sourceEntities.map((entity) => entity.id),
+      sourceCoordsSignature: sourceEntities.map(({ id, type, coords }) => ({ id, type, coords: [...coords] })),
+      projectedPreview: projected.map(({ id, type, coords }) => ({ id, type, coords })),
+    }),
   };
 }
 
@@ -304,6 +337,7 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
     drawing_id: idStr, solid_id: optStr, parent_view_id: optStr, view_type: optStr,
     scale: z.number().positive().optional(), position: pointSchema.optional(),
     cut_line: z.array(pointSchema).optional(), center: pointSchema.optional(), direction: optStr,
+    compact_snapshot: z.boolean().optional(),
   };
   const viewSpecs: Array<[string, (a: Record<string, unknown>) => Record<string, unknown>]> = [
     ["add_view", (a) => ({ viewType: a.view_type ?? "front" })],
@@ -312,7 +346,7 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
     ["add_auxiliary_view", (a) => ({ direction: a.direction, viewKind: "auxiliary" })],
   ];
   for (const [name, buildOptions] of viewSpecs) {
-    reg(name, `Add a ${name} to a drawing with projected 2D geometry snapshot.`, viewSchema, (args) => {
+    reg(name, "Add a view with a projected 2D geometry snapshot. Set `compact_snapshot` to store digests in place of per-entity geometry.", viewSchema, (args) => {
       const drawing = requireDrawing(args.drawing_id);
       let sourceId = "scene";
       if (args.solid_id) {
@@ -326,19 +360,31 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
       const [viewType, scale, pos] = [args.view_type ?? name, args.scale ?? 1, [args.position?.x ?? 0, args.position?.y ?? 0] as [number, number]];
       const view = session.drawingManager.addView(args.drawing_id, sourceId, viewType, scale, pos, {
         ...buildOptions(args as Record<string, unknown>), parentViewId: args.parent_view_id,
-        ...computeViewProjectionSnapshot(session, sourceId, viewType, scale, pos),
+        ...computeViewProjectionSnapshot(session, sourceId, viewType, scale, pos, args.compact_snapshot ?? false),
       });
       return { success: true, data: { view } };
     });
   }
 
-  reg("update_drawing_views", "Synchronize drawing views with current scene geometry and recompute 2D projections.", { drawing_id: idStr }, (args) => {
+  reg("update_drawing_views", "Recompute drawing views from the current scene. Set `compact_snapshot` to store digests in place of per-entity geometry.", {
+    drawing_id: idStr, compact_snapshot: z.boolean().optional(),
+  }, (args) => {
     const existing = requireDrawing(args.drawing_id);
     const visibleScene = getVisibleEntities(session);
     const prevRev = typeof existing.layoutOptions?.viewRevision === "number" ? existing.layoutOptions.viewRevision : 0;
+    const compact = args.compact_snapshot ?? false;
     const drawing = session.drawingManager.refreshDrawingViews(
-      args.drawing_id, (v) => computeViewProjectionSnapshot(session, v.sourceId, v.viewType, v.scale, v.position),
-      { viewRevision: prevRev + 1, lastSyncedAt: new Date().toISOString(), sceneEntityCount: visibleScene.length, sceneEntityIds: visibleScene.map((e) => e.id) },
+      args.drawing_id,
+      (v) => computeViewProjectionSnapshot(session, v.sourceId, v.viewType, v.scale, v.position, compact, visibleScene),
+      {
+        viewRevision: prevRev + 1,
+        lastSyncedAt: new Date().toISOString(),
+        sceneEntityCount: visibleScene.length,
+        ...(compact ? { sceneDigest: computeEntitiesDigest(visibleScene) } : { sceneEntityIds: visibleScene.map((e) => e.id) }),
+      },
+      compact
+        ? { view: ["sourceEntityIds", "sourceCoordsSignature", "projectedPreview"], layout: ["sceneEntityIds"] }
+        : { view: ["sourceDigest", "projectedDigest"], layout: ["sceneDigest"] },
     );
     return { success: true, data: { drawing } };
   });

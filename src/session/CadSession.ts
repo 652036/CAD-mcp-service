@@ -8,6 +8,7 @@ import {
   Renderer,
   SceneGraph,
 } from "../core/index.js";
+import type { DrawingInternalSnapshot } from "../core/DrawingManager.js";
 import type { SceneInternalSnapshot } from "../core/SceneGraph.js";
 import { RasterStore, type RasterLayerMetadata } from "../core/RasterStore.js";
 import type {
@@ -28,7 +29,7 @@ type InternalSessionSnapshot = {
   parametrics: ParametricState;
   organization: OrganizationState;
   assemblies: AssemblyState;
-  drawings: DrawingState;
+  drawings: DrawingInternalSnapshot;
   rasters: RasterLayerMetadata[];
 };
 
@@ -66,7 +67,7 @@ export class CadSession {
       parametrics: this.parametricEngine.exportState(),
       organization: this.organizationManager.exportState(),
       assemblies: this.assemblyManager.exportState(),
-      drawings: this.drawingManager.exportState(),
+      drawings: this.drawingManager.captureInternalSnapshot(),
       rasters: this.rasterStore.exportSnapshot(),
     };
   }
@@ -77,7 +78,7 @@ export class CadSession {
     this.parametricEngine.restoreState(snap.parametrics);
     this.organizationManager.restoreState(snap.organization);
     this.assemblyManager.restoreState(snap.assemblies);
-    this.drawingManager.restoreState(snap.drawings);
+    this.drawingManager.restoreInternalSnapshot(snap.drawings);
     this.rasterStore.restoreSnapshot(snap.rasters, { preserveApprovedPaths: true });
   }
 
