@@ -10,7 +10,7 @@ import { assertLayerUnlocked, escapeXml, pointSchema, toolError } from "../utils
 import { is2dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWriteDir, resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { buildPdfFromSvg } from "../utils/pdfWriter.js";
-import { computeBBox } from "./preview/svgPreview.js";
+import { computeBBox, type BBox } from "./preview/svgPreview.js";
 import { mcpJson } from "./mcpJson.js";
 
 const idStr = z.string().min(1);
@@ -84,39 +84,70 @@ function extractViewExtent(drawing: DrawingRecord): ProjectExtent | undefined {
 const bboxesIntersect = (a: ProjectExtent, b: ProjectExtent): boolean =>
   a.maxX >= b.minX && a.minX <= b.maxX && a.maxY >= b.minY && a.minY <= b.maxY;
 
-function selectEntitiesForDrawing(session: CadSession, drawing: DrawingRecord): Entity[] {
+interface BatchSelectionContext {
+  visibleEntities: Entity[];
+  annotationsByDrawing: Map<string, Set<string>>;
+  allAnnotations: Set<string>;
+  entityBBoxes: Map<string, BBox | null>;
+}
+
+function buildBatchSelectionContext(
+  session: CadSession,
+  allDrawings: readonly DrawingRecord[],
+): BatchSelectionContext {
   const layers = session.sceneGraph.getLayers();
-  const thisAnn = new Set(drawing.annotations);
-  const otherAnn = new Set(
-    session.drawingManager.listDrawings()
-      .filter((d) => d.id !== drawing.id)
-      .flatMap((d) => d.annotations)
-      .filter((id) => !thisAnn.has(id)),
+  const visibleEntities = session.sceneGraph.listEntities().filter(
+    (entity) => !(entity.layer && layers.get(entity.layer)?.visible === false),
   );
+  const annotationsByDrawing = new Map<string, Set<string>>();
+  const allAnnotations = new Set<string>();
+  for (const d of allDrawings) {
+    const annSet = new Set(d.annotations);
+    annotationsByDrawing.set(d.id, annSet);
+    for (const id of d.annotations) allAnnotations.add(id);
+  }
+  return { visibleEntities, annotationsByDrawing, allAnnotations, entityBBoxes: new Map() };
+}
+
+function selectEntitiesForDrawing(
+  drawing: DrawingRecord,
+  batchContext: BatchSelectionContext,
+): Entity[] {
   const hasSceneView = drawing.views.length === 0 || drawing.views.some((v) => v.sourceId === "scene");
   const explicitSources = hasSceneView ? null : new Set(drawing.views.map((v) => v.sourceId));
   const viewExtent = extractViewExtent(drawing);
+  const drawingAnnotations = batchContext.annotationsByDrawing.get(drawing.id);
 
-  return session.sceneGraph.listEntities().filter((entity) => {
-    if (entity.layer && layers.get(entity.layer)?.visible === false) return false;
-    if (thisAnn.has(entity.id)) return true;
-    if (otherAnn.has(entity.id)) return false;
+  return batchContext.visibleEntities.filter((entity) => {
+    if (drawingAnnotations?.has(entity.id)) return true;
+    if (batchContext.allAnnotations.has(entity.id)) return false;
     if (explicitSources) return explicitSources.has(entity.id);
     if (viewExtent && is2dEntity(entity)) {
-      const box = computeBBox([entity]);
+      let box = batchContext.entityBBoxes.get(entity.id);
+      if (box === undefined) {
+        box = computeBBox([entity]);
+        batchContext.entityBBoxes.set(entity.id, box);
+      }
       if (box && !bboxesIntersect(box, viewExtent)) return false;
     }
     return true;
   });
 }
 
-function renderDrawingContentSvg(session: CadSession, drawingId: string): { drawing: DrawingRecord; svg: string } {
-  const drawing = assertDrawingExists(session, drawingId);
-  return { drawing, svg: session.renderer.renderSvg(selectEntitiesForDrawing(session, drawing)) };
+function renderDrawingContentSvg(
+  session: CadSession,
+  drawing: DrawingRecord,
+  batchContext: BatchSelectionContext,
+): string {
+  return session.renderer.renderSvg(selectEntitiesForDrawing(drawing, batchContext));
 }
 
-function renderDrawingSummarySvg(session: CadSession, drawingId: string): string {
-  const { drawing, svg } = renderDrawingContentSvg(session, drawingId);
+function renderDrawingSummarySvg(
+  session: CadSession,
+  drawing: DrawingRecord,
+  batchContext: BatchSelectionContext,
+): string {
+  const svg = renderDrawingContentSvg(session, drawing, batchContext);
   const summary = [
     `Drawing: ${drawing.name}`, `Template: ${drawing.template ?? "none"}`,
     `Sheet: ${drawing.sheetSize ?? "unspecified"}`, `Views: ${drawing.views.length}`,
@@ -150,7 +181,7 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
   };
 
   const attachAnnotations = (drawingId: string, ids: string[], data?: Record<string, unknown>) => {
-    ids.forEach((id) => session.drawingManager.addAnnotation(drawingId, id));
+    session.drawingManager.addAnnotations(drawingId, ids);
     return { success: true, entity_ids: ids, ...(data ? { data } : {}) };
   };
 
@@ -287,7 +318,7 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
 
   const regBatch = (
     name: "batch_generate_svg" | "batch_generate_pdf", ext: "svg" | "pdf",
-    renderFile: (drawing: DrawingRecord) => Promise<string | Buffer>,
+    renderFile: (drawing: DrawingRecord, batchContext: BatchSelectionContext) => Promise<string | Buffer>,
   ) => reg(
     name, `Generate ${ext.toUpperCase()} files for one or more drawings and write them into an output directory.`,
     { drawing_ids: z.array(z.string()).min(1).max(MAX_BATCH_DRAWINGS), output_dir: idStr },
@@ -296,7 +327,14 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
         throw new Error(`Batch export exceeds maximum drawing limit (${args.drawing_ids.length} > ${MAX_BATCH_DRAWINGS}); split into smaller batches.`);
       }
       const safeOutputDir = await resolveSafeWriteDir(args.output_dir);
-      const drawings = args.drawing_ids.map((id) => assertDrawingExists(session, id));
+      const allDrawings = session.drawingManager.listDrawings();
+      const drawingsById = new Map(allDrawings.map((d) => [d.id, d]));
+      const drawings = args.drawing_ids.map((id) => {
+        const drawing = drawingsById.get(id);
+        if (!drawing) throw new Error(`Drawing not found: ${id}`);
+        return drawing;
+      });
+      const batchContext = buildBatchSelectionContext(session, allDrawings);
       await mkdir(safeOutputDir, { recursive: true });
       const usedNames = new Set<string>();
       const jobs = await Promise.all(drawings.map((drawing, i) => {
@@ -314,7 +352,7 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
           if (index >= jobs.length) return;
           const job = jobs[index];
           try {
-            const payload = await renderFile(job.drawing);
+            const payload = await renderFile(job.drawing, batchContext);
             if (hasError) return;
             await (typeof payload === "string" ? writeFile(job.filePath, payload, "utf8") : writeFile(job.filePath, payload));
           } catch (err) {
@@ -332,10 +370,10 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
     },
   );
 
-  regBatch("batch_generate_svg", "svg", async (drawing) => renderDrawingSummarySvg(session, drawing.id));
-  regBatch("batch_generate_pdf", "pdf", async (drawing) => buildPdfFromSvg({
+  regBatch("batch_generate_svg", "svg", async (drawing, batchContext) => renderDrawingSummarySvg(session, drawing, batchContext));
+  regBatch("batch_generate_pdf", "pdf", async (drawing, batchContext) => buildPdfFromSvg({
     title: drawing.name,
-    svg: renderDrawingContentSvg(session, drawing.id).svg,
+    svg: renderDrawingContentSvg(session, drawing, batchContext),
     sheetSize: drawing.sheetSize,
     summaryLines: [
       `Template: ${drawing.template ?? "none"}`, `Sheet: ${drawing.sheetSize ?? "unspecified"}`,

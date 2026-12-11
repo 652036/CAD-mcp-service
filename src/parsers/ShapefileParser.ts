@@ -381,8 +381,17 @@ function writeShpShx(rows: Array<Record<string, unknown>>, geomType: "POINT" | "
   );
 }
 
-export async function exportEntitiesToShapefileZip(entities: readonly Entity2D[], options: ShapefileExportOptions = {}): Promise<Uint8Array> {
-  const { featureCollection } = exportEntitiesToGeoJsonWithReport(entities);
+export interface ShapefileZipExportReport {
+  zip: Buffer;
+  exportedIds: string[];
+  skippedIds: string[];
+}
+
+export async function exportEntitiesToShapefileZipWithReport(
+  entities: readonly Entity2D[],
+  options: ShapefileExportOptions = {},
+): Promise<ShapefileZipExportReport> {
+  const { featureCollection, exportedIds, skippedIds } = exportEntitiesToGeoJsonWithReport(entities);
   const folder = (options.folder ?? "cad-mcp-shapefile").replace(/\/+$/, "");
   const prjBytes = Buffer.from(buildEsriWktForCrs(options.crs), "utf8");
   const cpgBytes = Buffer.from("UTF-8", "utf8");
@@ -400,5 +409,9 @@ export async function exportEntitiesToShapefileZip(entities: readonly Entity2D[]
     const pfx = folder ? `${folder}/${name}` : name;
     zipEntries.push({ name: `${pfx}.shp`, data: shp }, { name: `${pfx}.shx`, data: shx }, { name: `${pfx}.dbf`, data: buildUtf8Dbf(rows) }, { name: `${pfx}.prj`, data: prjBytes }, { name: `${pfx}.cpg`, data: cpgBytes });
   }
-  return new Uint8Array(buildStoreZip(zipEntries));
+  return { zip: buildStoreZip(zipEntries), exportedIds, skippedIds };
+}
+
+export async function exportEntitiesToShapefileZip(entities: readonly Entity2D[], options: ShapefileExportOptions = {}): Promise<Uint8Array> {
+  return new Uint8Array((await exportEntitiesToShapefileZipWithReport(entities, options)).zip);
 }

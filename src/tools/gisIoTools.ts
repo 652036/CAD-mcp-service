@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { Entity2D, GeoReferenceMetadata, NewEntity2D } from "../core/types.js";
 import { parseCsvPointsWithStats } from "../parsers/CsvParser.js";
 import { exportEntitiesToGeoJsonWithReport, parseGeoJsonToEntities } from "../parsers/GeoJsonParser.js";
-import { exportEntitiesToShapefileZip, parseShapefileToEntities } from "../parsers/ShapefileParser.js";
+import { exportEntitiesToShapefileZipWithReport, parseShapefileToEntities } from "../parsers/ShapefileParser.js";
 import type { CadSession } from "../session/index.js";
 import { assertLayerUnlocked, ensureLayerForCreate, lengthUnitSchema, toolError } from "../utils/common.js";
 import { transformBetweenLocalAndWorld } from "../utils/crs.js";
@@ -179,17 +179,16 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
       const georef = session.sceneGraph.getGeoReference();
       const nonDefault = (georef.drawingScale ?? 1) !== 1 || (georef.origin?.x ?? 0) !== 0 || (georef.origin?.y ?? 0) !== 0;
       const exportEntities = nonDefault ? entities.map((e) => transformEntityLocalToWorld(e, georef)) : entities;
-      const report = exportEntitiesToGeoJsonWithReport(exportEntities);
-      const zipped = await exportEntitiesToShapefileZip(exportEntities, { crs: georef.crs });
+      const { zip, exportedIds, skippedIds } = await exportEntitiesToShapefileZipWithReport(exportEntities, { crs: georef.crs });
       if (safePath) {
         await mkdir(dirname(safePath), { recursive: true });
-        await writeFile(safePath, Buffer.from(zipped));
+        await writeFile(safePath, zip);
       }
       return {
-        entity_ids: report.exportedIds,
+        entity_ids: exportedIds,
         data: {
-          path: safePath, zip_base64: Buffer.from(zipped).toString("base64"), bytes: zipped.byteLength,
-          skipped_ids: report.skippedIds, skipped_count: report.skippedIds.length,
+          path: safePath, zip_base64: zip.toString("base64"), bytes: zip.byteLength,
+          skipped_ids: skippedIds, skipped_count: skippedIds.length,
         },
       };
     },

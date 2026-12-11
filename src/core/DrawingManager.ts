@@ -161,4 +161,16 @@ export class DrawingManager {
     d.annotations.push(entityId);
     return fastClone(d);
   }
+
+  addAnnotations(drawingId: string, entityIds: readonly string[]): DrawingRecord {
+    const d = this.requireMutableDrawing(drawingId);
+    if (entityIds.length > 0) {
+      if (entityIds.length <= 10_000) {
+        d.annotations.push(...entityIds);
+      } else {
+        for (let i = 0; i < entityIds.length; i++) d.annotations.push(entityIds[i]);
+      }
+    }
+    return fastClone(d);
+  }
 }
