@@ -233,6 +233,13 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
       const nonDefault = (georef.drawingScale ?? 1) !== 1 || (georef.origin?.x ?? 0) !== 0 || (georef.origin?.y ?? 0) !== 0;
       const exportEntities = nonDefault ? entities.map((e) => transformEntityLocalToWorld(e, georef)) : entities;
       const { zip, exportedIds, skippedIds } = await exportEntitiesToShapefileZipWithReport(exportEntities, { crs: georef.crs });
+      const payload = buildBinaryExportPayload(zip, {
+        base64Field: "zip_base64",
+        byteLengthField: "bytes",
+        pathField: "path",
+        path: safePath,
+        includeContent: args.include_content,
+      });
       if (safePath) {
         await mkdir(dirname(safePath), { recursive: true });
         await writeFile(safePath, zip);
@@ -240,13 +247,7 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
       return {
         entity_ids: exportedIds,
         data: {
-          ...buildBinaryExportPayload(zip, {
-            base64Field: "zip_base64",
-            byteLengthField: "bytes",
-            pathField: "path",
-            path: safePath,
-            includeContent: args.include_content,
-          }),
+          ...payload,
           skipped_ids: skippedIds, skipped_count: skippedIds.length,
         },
       };

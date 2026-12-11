@@ -492,6 +492,13 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
         ...(drawing.template ? [`Template: ${drawing.template}`] : []),
       ];
       const pdfBuffer = await buildPdfFromSvg({ title: drawing.name, svg: comp.svg, sheetSize, summaryLines });
+      const payload = buildBinaryExportPayload(pdfBuffer, {
+        base64Field: "pdf_base64",
+        byteLengthField: "byte_length",
+        pathField: "path",
+        path: safePath,
+        includeContent: args.include_content,
+      });
       if (safePath) {
         await mkdir(dirname(safePath), { recursive: true });
         await writeFile(safePath, pdfBuffer);
@@ -499,13 +506,7 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
       return {
         success: true,
         data: {
-          ...buildBinaryExportPayload(pdfBuffer, {
-            base64Field: "pdf_base64",
-            byteLengthField: "byte_length",
-            pathField: "path",
-            path: safePath,
-            includeContent: args.include_content,
-          }),
+          ...payload,
           paper_size: sheetSize,
           rendered_views: comp.viewSummaries,
           rendered_entity_count: comp.renderedEntityCount,

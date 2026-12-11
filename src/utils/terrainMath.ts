@@ -71,8 +71,23 @@ function nonAdjacentSegmentsTouchOrCross(a: Point2D, b: Point2D, c: Point2D, d: 
   );
 }
 
-/** O(N log N + K) Sweep-and-Prune self-intersection test (also catches figure-8 shared vertices). */
-export function isSelfIntersectingPolygon(points: readonly Point2D[]): boolean {
+type PolygonAreaBudget = {
+  selfIntersectingVertices: number;
+  selfIntersectingIntersections: number;
+  scanlineSlabs: number;
+  intersectionChecks: number;
+};
+
+function createPolygonAreaBudget(): PolygonAreaBudget {
+  return {
+    selfIntersectingVertices: 0,
+    selfIntersectingIntersections: 0,
+    scanlineSlabs: 0,
+    intersectionChecks: 0,
+  };
+}
+
+function checkSelfIntersectingPolygon(points: readonly Point2D[], budget?: PolygonAreaBudget): boolean {
   const n = points.length;
   if (n < 4) return false;
   // Build X-sorted edge intervals for Sweep-and-Prune
@@ -88,7 +103,7 @@ export function isSelfIntersectingPolygon(points: readonly Point2D[]): boolean {
     if (a.y <= b.y) { minY[i] = a.y; maxY[i] = b.y; } else { minY[i] = b.y; maxY[i] = a.y; }
   }
   order.sort((i, j) => minX[i] - minX[j]);
-  let checkedPairs = 0;
+  let checkedPairs = budget ? budget.intersectionChecks : 0;
   for (let p = 0; p < n; p++) {
     const i = order[p];
     const iMaxX = maxX[i] + EPS;
@@ -99,17 +114,25 @@ export function isSelfIntersectingPolygon(points: readonly Point2D[]): boolean {
       if (minX[j] > iMaxX) break; // SAP early exit!
       checkedPairs += 1;
       if (checkedPairs > POLYGON_AREA_LIMITS.maxIntersectionChecks) {
+        if (budget) budget.intersectionChecks = checkedPairs;
         throw new Error(`Polygon intersection check exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxIntersectionChecks} candidate pairs).`);
       }
       if (maxY[j] < iMinY || minY[j] > iMaxY) continue;
       const diff = Math.abs(i - j);
       if (diff <= 1 || diff === n - 1) continue; // skip adjacent edges
       if (nonAdjacentSegmentsTouchOrCross(a, b, points[j], points[(j + 1) % n])) {
+        if (budget) budget.intersectionChecks = checkedPairs;
         return true;
       }
     }
   }
+  if (budget) budget.intersectionChecks = checkedPairs;
   return false;
+}
+
+/** O(N log N + K) Sweep-and-Prune self-intersection test (also catches figure-8 shared vertices). */
+export function isSelfIntersectingPolygon(points: readonly Point2D[]): boolean {
+  return checkSelfIntersectingPolygon(points);
 }
 
 export function isSelfIntersectingEntity(entity: Entity): boolean {
@@ -120,12 +143,16 @@ export function isSelfIntersectingEntity(entity: Entity): boolean {
 }
 
 /** Exact unsigned geometric area via vertical slab decomposition (even-odd fill rule). */
-function scanlinePolygonArea(points: readonly Point2D[]): number {
+function scanlinePolygonArea(
+  points: readonly Point2D[],
+  budget: PolygonAreaBudget = createPolygonAreaBudget(),
+): number {
   const n = points.length;
   if (n < 3) return 0;
-  if (n > POLYGON_AREA_LIMITS.maxSelfIntersectingVertices) {
+  budget.selfIntersectingVertices += n;
+  if (budget.selfIntersectingVertices > POLYGON_AREA_LIMITS.maxSelfIntersectingVertices) {
     throw new Error(
-      `Self-intersecting polygon vertex count (${n}) exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxSelfIntersectingVertices}).`,
+      `Self-intersecting polygon vertex count (${budget.selfIntersectingVertices}) exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxSelfIntersectingVertices}).`,
     );
   }
   const order = new Int32Array(n);
@@ -154,7 +181,8 @@ function scanlinePolygonArea(points: readonly Point2D[]): number {
 
   // X-sorted Sweep-and-Prune for pairwise segment intersections
   order.sort((i, j) => minX[i] - minX[j]);
-  let intersectionCount = 0;
+  let intersectionCount = budget.selfIntersectingIntersections;
+  let checkedPairs = budget.intersectionChecks;
   for (let p = 0; p < n; p++) {
     const i = order[p];
     const iMaxX = maxX[i] + EPS;
@@ -163,6 +191,11 @@ function scanlinePolygonArea(points: readonly Point2D[]): number {
     for (let q = p + 1; q < n; q++) {
       const j = order[q];
       if (minX[j] > iMaxX) break; // SAP early exit
+      checkedPairs += 1;
+      if (checkedPairs > POLYGON_AREA_LIMITS.maxIntersectionChecks) {
+        budget.intersectionChecks = checkedPairs;
+        throw new Error(`Polygon intersection check exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxIntersectionChecks} candidate pairs).`);
+      }
       if (maxY[j] < iMinY || minY[j] > iMaxY) continue;
       const diff = Math.abs(i - j);
       if (diff <= 1 || diff === n - 1) continue;
@@ -170,6 +203,7 @@ function scanlinePolygonArea(points: readonly Point2D[]): number {
       if (hit) {
         intersectionCount++;
         if (intersectionCount > POLYGON_AREA_LIMITS.maxSelfIntersectingIntersections) {
+          budget.selfIntersectingIntersections = intersectionCount;
           throw new Error(
             `Self-intersecting polygon intersection count exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxSelfIntersectingIntersections}).`,
           );
@@ -178,6 +212,8 @@ function scanlinePolygonArea(points: readonly Point2D[]): number {
       }
     }
   }
+  budget.intersectionChecks = checkedPairs;
+  budget.selfIntersectingIntersections = intersectionCount;
 
   xs.sort((a, b) => a - b);
   const uniqueXs: number[] = [];
@@ -185,9 +221,11 @@ function scanlinePolygonArea(points: readonly Point2D[]): number {
     const x = xs[i];
     if (uniqueXs.length === 0 || x - uniqueXs[uniqueXs.length - 1] > EPS) uniqueXs.push(x);
   }
-  if (uniqueXs.length - 1 > POLYGON_AREA_LIMITS.maxScanlineSlabs) {
+  const slabCount = Math.max(0, uniqueXs.length - 1);
+  budget.scanlineSlabs += slabCount;
+  if (budget.scanlineSlabs > POLYGON_AREA_LIMITS.maxScanlineSlabs) {
     throw new Error(
-      `Self-intersecting polygon slab count (${uniqueXs.length - 1}) exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxScanlineSlabs}).`,
+      `Self-intersecting polygon slab count (${budget.scanlineSlabs}) exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxScanlineSlabs}).`,
     );
   }
 
@@ -243,10 +281,14 @@ function scanlinePolygonArea(points: readonly Point2D[]): number {
   return area;
 }
 
-function planarArea(points: readonly Point2D[], selfIntersecting?: boolean): number {
+function planarArea(
+  points: readonly Point2D[],
+  selfIntersecting?: boolean,
+  budget: PolygonAreaBudget = createPolygonAreaBudget(),
+): number {
   if (points.length < 3) return 0;
-  const isSelf = selfIntersecting ?? isSelfIntersectingPolygon(points);
-  return isSelf ? scanlinePolygonArea(points) : shoelaceArea(points);
+  const isSelf = selfIntersecting ?? checkSelfIntersectingPolygon(points, budget);
+  return isSelf ? scanlinePolygonArea(points, budget) : shoelaceArea(points);
 }
 
 function getPolygonHoleRings(entity: Entity): Point2D[][] {
@@ -261,18 +303,28 @@ function getPolygonHoleRings(entity: Entity): Point2D[][] {
   return rings;
 }
 
+export function measureEntityPlanarArea(
+  entity: Entity,
+  options?: { selfIntersecting?: boolean },
+): { area: number; selfIntersecting: boolean } {
+  if (entity.type === "circle") return { area: Math.PI * entity.coords[2] ** 2, selfIntersecting: false };
+  if (entity.type === "rectangle") return { area: Math.abs(entity.coords[2] * entity.coords[3]), selfIntersecting: false };
+  if (entity.type !== "polygon" && !(entity.type === "polyline" && entity.closed)) {
+    return { area: 0, selfIntersecting: false };
+  }
+  const budget = createPolygonAreaBudget();
+  const points = pointsFromCoords(entity.coords);
+  const selfIntersecting = options?.selfIntersecting ?? checkSelfIntersectingPolygon(points, budget);
+  const outer = planarArea(points, selfIntersecting, budget);
+  let holes = 0;
+  for (const ring of getPolygonHoleRings(entity)) {
+    holes += planarArea(ring, undefined, budget);
+  }
+  return { area: Math.max(0, outer - holes), selfIntersecting };
+}
+
 export function getEntityPlanarArea(entity: Entity, options?: { selfIntersecting?: boolean }): number {
-  if (entity.type === "circle") return Math.PI * entity.coords[2] ** 2;
-  if (entity.type === "rectangle") return Math.abs(entity.coords[2] * entity.coords[3]);
-  if (entity.type === "polygon") {
-    const outer = planarArea(pointsFromCoords(entity.coords), options?.selfIntersecting);
-    const holes = getPolygonHoleRings(entity).reduce((s, r) => s + planarArea(r), 0);
-    return Math.max(0, outer - holes);
-  }
-  if (entity.type === "polyline" && entity.closed) {
-    return planarArea(pointsFromCoords(entity.coords), options?.selfIntersecting);
-  }
-  return 0;
+  return measureEntityPlanarArea(entity, options).area;
 }
 
 export function getEntityLineworkPoints(entity: Entity2D): Point2D[] {

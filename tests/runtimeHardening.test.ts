@@ -7,6 +7,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { MAX_PREVIEW_SVG_BYTES, Renderer } from "../src/core/Renderer.js";
 import { createCadMcpServer } from "../src/server/CadMcpServer.js";
 import { runConverter } from "../src/tools/ioTools.js";
 import { readFileBounded, readTextFileBounded } from "../src/utils/boundedRead.js";
@@ -161,7 +162,7 @@ test("readFileBounded and import tools reject oversized files", async () => {
   }
 });
 
-test("runConverter enforces timeout and caps stdout/stderr output", async () => {
+test("runConverter enforces timeout and caps stdout/stderr output", { skip: process.platform === "win32" }, async () => {
   const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-converter-test-")));
   try {
     const inFile = path.join(tmpDir, "in.dwg");
@@ -262,6 +263,65 @@ test("binary export tools and render_preview_svg default to metadata-only on dis
       }));
       assert.equal(compRes.isError, undefined);
       assert.equal(compRes.payload.success, true);
+    });
+  } finally {
+    if (prevRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevRoot;
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runConverter waits for a timed-out converter to exit after forced termination", { skip: process.platform === "win32" }, async () => {
+  const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-cleanup-test-")));
+  try {
+    const input = path.join(tmpDir, "in.dwg");
+    const output = path.join(tmpDir, "out.dxf");
+    await writeFile(input, "dummy");
+    const script = path.join(tmpDir, "slow-cleanup.mjs");
+    await writeFile(script, [
+      "#!" + process.execPath,
+      "import { appendFileSync, writeFileSync } from 'node:fs';",
+      "const output = process.argv[3];",
+      "process.once('SIGTERM', () => { appendFileSync(output, '\\nterminating'); });",
+      "writeFileSync(output, String(process.pid));",
+      "setTimeout(() => {}, 10000);",
+    ].join("\n") + "\n", { mode: 0o755 });
+
+    await assert.rejects(() => runConverter(script, input, output, { timeoutMs: 750, killGraceMs: 150 }), /timed out/);
+    const [pid, state] = (await readFile(output, "utf8")).split("\n");
+    assert.equal(state, "terminating", "the converter should see the graceful shutdown request before escalation");
+    assert.throws(() => process.kill(Number(pid), 0), { code: "ESRCH" }, "converter must already be gone when the call rejects");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("oversized inline SVG export does not overwrite the destination and can be retried disk-only", async (t) => {
+  const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-svg-response-test-")));
+  const prevRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
+  try {
+    const destination = path.join(tmpDir, "preview.svg");
+    await writeFile(destination, "<svg/>");
+    const largeSvg = '<svg xmlns="http://www.w3.org/2000/svg">' + " ".repeat(MAX_PREVIEW_SVG_BYTES) + "</svg>";
+    t.mock.method(Renderer.prototype, "renderSvg", () => largeSvg);
+    await withConnectedClient(async (client) => {
+      const failure = parseToolResult(await client.callTool({
+        name: "render_preview_svg",
+        arguments: { path: destination, include_content: true },
+      }));
+      assert.equal(failure.isError, true);
+      assert.match(failure.payload.error, /exceeds inline limit/);
+      assert.equal(await readFile(destination, "utf8"), "<svg/>");
+
+      const result = parseToolResult(await client.callTool({
+        name: "render_preview_svg",
+        arguments: { path: destination },
+      }));
+      assert.equal(result.payload.success, true);
+      assert.equal(result.payload.data.byte_length, Buffer.byteLength(largeSvg));
+      assert.equal(result.payload.data.svg, undefined);
+      assert.equal(await readFile(destination, "utf8"), largeSvg);
     });
   } finally {
     if (prevRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;

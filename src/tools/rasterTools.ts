@@ -258,19 +258,20 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
       }
       if (!filePath) throw new Error("Either `id` or `path` is required");
       const { pngBuffer, width, height, noData, noDataPixelCount } = await decodeGeoTiffToPng(filePath, maxWidth, maxHeight);
+      const payload = buildBinaryExportPayload(pngBuffer, {
+        base64Field: "png_base64",
+        byteLengthField: "byte_length",
+        pathField: "output_path",
+        path: safeOutputPath,
+        includeContent: args.include_content,
+      });
       if (safeOutputPath) {
         await mkdir(path.dirname(safeOutputPath), { recursive: true });
         await writeFile(safeOutputPath, pngBuffer);
       }
       return {
         mimeType: "image/png",
-        ...buildBinaryExportPayload(pngBuffer, {
-          base64Field: "png_base64",
-          byteLengthField: "byte_length",
-          pathField: "output_path",
-          path: safeOutputPath,
-          includeContent: args.include_content,
-        }),
+        ...payload,
         width, height, no_data: noData, nodata_pixel_count: noDataPixelCount,
       };
     },

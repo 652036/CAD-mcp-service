@@ -405,16 +405,16 @@ export function registerTools(server: McpServer, session: CadSession): void {
       if (entity_ids?.length) { const set = new Set(entity_ids); list = list.filter((e) => set.has(e.id)); }
       const svg = session.renderer.renderSvg(list);
       const byteLength = Buffer.byteLength(svg, "utf8");
+      const shouldInclude = include_content ?? !safePath;
+      if (shouldInclude && byteLength > MAX_PREVIEW_SVG_BYTES) {
+        throw new Error(
+          `SVG preview size (${byteLength} bytes) exceeds inline limit of ${MAX_PREVIEW_SVG_BYTES} bytes. Pass \`path\` and omit the include_content option for a disk-only export, or filter \`entity_ids\`.`,
+        );
+      }
       if (safePath) {
         const dir = dirname(safePath);
         if (dir && dir !== ".") await mkdir(dir, { recursive: true });
         await writeFile(safePath, svg, "utf8");
-      }
-      const shouldInclude = include_content ?? !safePath;
-      if (shouldInclude && byteLength > MAX_PREVIEW_SVG_BYTES) {
-        throw new Error(
-          `SVG preview size (${byteLength} bytes) exceeds inline limit of ${MAX_PREVIEW_SVG_BYTES} bytes. Pass \`path\` to write to disk or filter \`entity_ids\`.`,
-        );
       }
       return mcpJson({
         success: true,

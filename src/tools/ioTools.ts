@@ -431,14 +431,25 @@ export function runConverter(
       else resolve();
     };
 
+    const finishTimedOut = () => {
+      if (settled) return;
+      // A converter can leave inherited pipes open after it exits.
+      p.stdout.destroy();
+      p.stderr.destroy();
+      finish(new Error(`${path.basename(binary)} timed out after ${timeoutMs} ms`));
+    };
+
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
-      try { p.kill("SIGTERM"); } catch { /* process may already have exited */ }
+      if (p.exitCode !== null || p.signalCode !== null) {
+        finishTimedOut();
+        return;
+      }
       killTimer = setTimeout(() => {
-        try { p.kill("SIGKILL"); } catch { /* ignore */ }
+        try { p.kill("SIGKILL"); } catch { /* process may already have exited */ }
       }, killGraceMs);
       killTimer.unref?.();
-      finish(new Error(`${path.basename(binary)} timed out after ${timeoutMs} ms`));
+      try { p.kill("SIGTERM"); } catch { /* process may already have exited */ }
     }, timeoutMs);
     timeoutTimer.unref?.();
 
@@ -455,12 +466,17 @@ export function runConverter(
       if (trunc) stderrTruncated = true;
     });
     p.on("error", (err: NodeJS.ErrnoException) => {
+      // A failed signal must not cancel escalation.
+      if (timedOut) return;
       if (err.code === "ENOENT" || err.code === "ENOTDIR" || err.code === "EACCES") evictCachedDwgBinary(binary);
       finish(err);
     });
+    p.on("exit", () => {
+      if (timedOut) finishTimedOut();
+    });
     p.on("close", (code, signal) => {
       if (timedOut) {
-        cleanupTimers();
+        finishTimedOut();
         return;
       }
       if (code === 0) {
@@ -691,20 +707,21 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
     try {
       let safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
       const buf = await StlParser.export3mfBufferAsync(collectEntities(session, args.entity_ids).filter(is3dEntity));
+      if (safePath) safePath = await resolveSafeWritePath(safePath);
+      const payload = buildBinaryExportPayload(buf, {
+        base64Field: "base64",
+        byteLengthField: "byte_length",
+        pathField: "path",
+        path: safePath,
+        includeContent: args.include_content,
+      });
       if (safePath) {
-        safePath = await resolveSafeWritePath(safePath);
         await mkdir(path.dirname(safePath), { recursive: true });
         await writeFile(safePath, buf);
       }
       return mcpJson({
         success: true,
-        data: buildBinaryExportPayload(buf, {
-          base64Field: "base64",
-          byteLengthField: "byte_length",
-          pathField: "path",
-          path: safePath,
-          includeContent: args.include_content,
-        }),
+        data: payload,
       });
     } catch (err) { return toolError(err); }
   });
@@ -762,6 +779,13 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
       await writeFile(dxfPath, dxf, "utf8");
       await runConverter(bin, dxfPath, dwgPath);
       const dwgBytes = await readFileBounded(dwgPath, { label: "Converted DWG file" });
+      const payload = buildBinaryExportPayload(dwgBytes, {
+        base64Field: "dwg_base64",
+        byteLengthField: "byte_length",
+        pathField: "path",
+        path: safePath,
+        includeContent: args.include_content,
+      });
       if (safePath) {
         await mkdir(path.dirname(safePath), { recursive: true });
         await writeFile(safePath, dwgBytes);
@@ -769,13 +793,7 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
       return mcpJson({
         success: true, warnings: skipped_entities.length ? ["Some entities were not exported; see data.skipped_entities."] : undefined,
         data: {
-          ...buildBinaryExportPayload(dwgBytes, {
-            base64Field: "dwg_base64",
-            byteLengthField: "byte_length",
-            pathField: "path",
-            path: safePath,
-            includeContent: args.include_content,
-          }),
+          ...payload,
           entity_count,
           skipped_entities,
         },
