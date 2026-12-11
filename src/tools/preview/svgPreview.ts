@@ -104,26 +104,55 @@ function resolveFill(e: Entity2D, visualStyle: string | undefined, strokeColor: 
   return style === "hidden" ? "#ffffff" : "none";
 }
 
-function validateTableRenderBudgets(entities: readonly Entity2D[], options?: SvgRenderOptions): void {
-  let logicalCells = 0, renderedPrimitives = 0, estimatedSvgBytes = 0;
+export interface TableRenderBudgetUsage {
+  logicalCells: number;
+  renderedPrimitives: number;
+  estimatedSvgBytes: number;
+}
+
+export interface TableRenderBudgetLimits {
+  maxLogicalCells: number;
+  maxRenderedPrimitives: number;
+  maxSvgBytes: number;
+}
+
+export function validateTableRenderBudgets(
+  entities: readonly Entity2D[],
+  options?: SvgRenderOptions,
+  usage: TableRenderBudgetUsage = { logicalCells: 0, renderedPrimitives: 0, estimatedSvgBytes: 0 },
+  limits: TableRenderBudgetLimits = TABLE_RENDER_LIMITS,
+): TableRenderBudgetUsage {
   for (const entity of entities) {
     if (entity.type !== "table") continue;
     const layout = validateTableLayout(entity.properties);
     const strokeColor = resolveStrokeColor(entity, options);
     assertTableSvgOutputBudget(layout, [strokeColor]);
-    logicalCells += layout.rows * layout.cols;
-    renderedPrimitives += layout.renderedPrimitives;
-    estimatedSvgBytes += estimateTableSvgOutputBytes(layout, [strokeColor]);
-    if (logicalCells > TABLE_RENDER_LIMITS.maxLogicalCells) {
-      throw new Error(`Invalid table preview: logical cell count must not exceed ${TABLE_RENDER_LIMITS.maxLogicalCells}`);
+    usage.logicalCells += layout.rows * layout.cols;
+    usage.renderedPrimitives += layout.renderedPrimitives;
+    usage.estimatedSvgBytes += estimateTableSvgOutputBytes(layout, [strokeColor]);
+    if (usage.logicalCells > limits.maxLogicalCells) {
+      throw new Error(`Invalid table preview: logical cell count must not exceed ${limits.maxLogicalCells}`);
     }
-    if (renderedPrimitives > TABLE_RENDER_LIMITS.maxRenderedPrimitives) {
-      throw new Error(`Invalid table preview: rendered primitive count must not exceed ${TABLE_RENDER_LIMITS.maxRenderedPrimitives}`);
+    if (usage.renderedPrimitives > limits.maxRenderedPrimitives) {
+      throw new Error(`Invalid table preview: rendered primitive count must not exceed ${limits.maxRenderedPrimitives}`);
     }
-    if (estimatedSvgBytes > TABLE_RENDER_LIMITS.maxSvgBytes) {
-      throw new Error(`Invalid table preview: estimated SVG output must not exceed ${TABLE_RENDER_LIMITS.maxSvgBytes} bytes`);
+    if (usage.estimatedSvgBytes > limits.maxSvgBytes) {
+      throw new Error(`Invalid table preview: estimated SVG output must not exceed ${limits.maxSvgBytes} bytes`);
     }
   }
+  return usage;
+}
+
+export function validateAggregateTableRenderBudgets(
+  entityGroups: Iterable<readonly Entity2D[]>,
+  options?: SvgRenderOptions,
+  limits: TableRenderBudgetLimits = TABLE_RENDER_LIMITS,
+): TableRenderBudgetUsage {
+  const usage: TableRenderBudgetUsage = { logicalCells: 0, renderedPrimitives: 0, estimatedSvgBytes: 0 };
+  for (const entities of entityGroups) {
+    validateTableRenderBudgets(entities, options, usage, limits);
+  }
+  return usage;
 }
 
 function getTableLayout(e: Entity2D, defaultFs: number): {
