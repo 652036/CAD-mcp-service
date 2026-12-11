@@ -1215,13 +1215,13 @@ test("save_project validates the saved JSON and avoids double JSON.stringify", a
 
     const saveRes = await client.callTool({ name: "save_project", arguments: { path: filePath } });
     assert.equal(saveRes.isError ?? false, false);
-    assert.equal(schemaParseCalls, 1, "save_project must validate the serialized envelope once");
+    assert.equal(schemaParseCalls, 0, "save_project must validate in memory without re-parsing via cadProjectFileV1Schema.parse");
     assert.equal(projectEnvelopeStringifyCalls, 1, "save_project must serialize the project envelope only once");
 
     // Verify load_project still validates via cadProjectFileV1Schema.parse
     const loadRes = await client.callTool({ name: "load_project", arguments: { path: filePath } });
     assert.equal(loadRes.isError ?? false, false);
-    assert.equal(schemaParseCalls, 2, "load_project must still validate via cadProjectFileV1Schema.parse");
+    assert.equal(schemaParseCalls, 1, "load_project must still validate via cadProjectFileV1Schema.parse");
   } finally {
     (cadProjectFileV1Schema as { parse: typeof cadProjectFileV1Schema.parse }).parse = origParse;
     JSON.stringify = origStringify;
