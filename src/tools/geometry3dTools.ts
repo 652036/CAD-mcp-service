@@ -2,14 +2,21 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Entity3D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { lengthUnitSchema, toolError } from "../utils/common.js";
+import { createLengthUnitSchema, toolError } from "../utils/common.js";
 import { normalizeLengthUnit, toMillimetres } from "./units.js";
 import { mcpJson } from "./mcpJson.js";
 
-const posNum = z.number().positive();
-const optNum = z.number().optional();
-const centerOpts = { cx: optNum, cy: optNum, cz: optNum };
-const commonOpts = { layer: z.string().optional(), unit: lengthUnitSchema };
+const posNum = (desc: string) => z.number().positive().describe(desc);
+const optNum = (desc: string) => z.number().optional().describe(desc);
+const centerOpts = () => ({
+  cx: optNum("Center X coordinate (default 0)."),
+  cy: optNum("Center Y coordinate (default 0)."),
+  cz: optNum("Center Z coordinate (default 0)."),
+});
+const commonOpts = () => ({
+  layer: z.string().optional().describe('Target layer name (default "0").'),
+  unit: createLengthUnitSchema("Length unit for coordinates and dimensions (default mm)."),
+});
 
 export const GEOMETRY_3D_TOOL_NAMES = [
   "create_box",
@@ -60,28 +67,53 @@ export function registerGeometry3dTools(server: McpServer, session: CadSession):
   regSolid(
     "create_box",
     "Create a box solid at origin with width, height, and depth.",
-    { width: posNum, height: posNum, depth: posNum, x: optNum, y: optNum, z: optNum, ...commonOpts },
+    {
+      width: posNum("Box width along X."),
+      height: posNum("Box height along Y."),
+      depth: posNum("Box depth along Z."),
+      x: optNum("Origin X coordinate (default 0)."),
+      y: optNum("Origin Y coordinate (default 0)."),
+      z: optNum("Origin Z coordinate (default 0)."),
+      ...commonOpts(),
+    },
     (a) => createPrimitive("box", [a.x ?? 0, a.y ?? 0, a.z ?? 0, a.width, a.height, a.depth], a.unit, a.layer),
   );
 
   regSolid(
     "create_sphere",
     "Create a sphere solid.",
-    { radius: posNum, ...centerOpts, segments: z.number().int().positive().optional(), ...commonOpts },
+    {
+      radius: posNum("Sphere radius."),
+      ...centerOpts(),
+      segments: z.number().int().positive().optional().describe("Tessellation segment count (default 24)."),
+      ...commonOpts(),
+    },
     (a) => createPrimitive("sphere", [a.cx ?? 0, a.cy ?? 0, a.cz ?? 0, a.radius], a.unit, a.layer, { segments: a.segments ?? 24 }),
   );
 
   regSolid(
     "create_cylinder",
     "Create a vertical cylinder solid.",
-    { radius: posNum, height: posNum, ...centerOpts, segments: z.number().int().positive().optional(), ...commonOpts },
+    {
+      radius: posNum("Cylinder radius."),
+      height: posNum("Cylinder height along Z."),
+      ...centerOpts(),
+      segments: z.number().int().positive().optional().describe("Tessellation segment count (default 24)."),
+      ...commonOpts(),
+    },
     (a) => createPrimitive("cylinder", [a.cx ?? 0, a.cy ?? 0, a.cz ?? 0, a.radius, a.height], a.unit, a.layer, { segments: a.segments ?? 24 }),
   );
 
   regSolid(
     "create_cone",
     "Create a frustum or cone solid.",
-    { bottomRadius: z.number().nonnegative(), topRadius: z.number().nonnegative(), height: posNum, ...centerOpts, ...commonOpts },
+    {
+      bottomRadius: z.number().nonnegative().describe("Bottom radius (0 for an inverted cone)."),
+      topRadius: z.number().nonnegative().describe("Top radius (0 for a pointed cone)."),
+      height: posNum("Cone or frustum height along Z."),
+      ...centerOpts(),
+      ...commonOpts(),
+    },
     async (a) => {
       if (a.bottomRadius === 0 && a.topRadius === 0) {
         throw new Error("At least one cone radius must be positive");
@@ -93,7 +125,12 @@ export function registerGeometry3dTools(server: McpServer, session: CadSession):
   regSolid(
     "create_torus",
     "Create a torus solid (requires minorRadius < majorRadius).",
-    { majorRadius: posNum, minorRadius: posNum, ...centerOpts, ...commonOpts },
+    {
+      majorRadius: posNum("Major radius from center to tube centerline."),
+      minorRadius: posNum("Tube minor radius (must be < majorRadius)."),
+      ...centerOpts(),
+      ...commonOpts(),
+    },
     async (a) => {
       if (a.minorRadius >= a.majorRadius) {
         throw new Error(
@@ -107,7 +144,11 @@ export function registerGeometry3dTools(server: McpServer, session: CadSession):
   regSolid(
     "create_prism",
     "Create an extruded 3D prism solid from a 2D profile entity and height.",
-    { profile_id: z.string().min(1), height: posNum, ...commonOpts },
+    {
+      profile_id: z.string().min(1).describe("Entity ID of the closed 2D profile to extrude."),
+      height: posNum("Extrusion height along Z."),
+      ...commonOpts(),
+    },
     (a) => geometry.createPrismAsync(a.profile_id, toMillimetres(a.height, normalizeLengthUnit(a.unit)), a.layer),
   );
 
@@ -115,10 +156,10 @@ export function registerGeometry3dTools(server: McpServer, session: CadSession):
     "create_revolution",
     "Create a 3D revolved solid from a 2D profile around a 2D axis line.",
     {
-      profile_id: z.string().min(1),
-      axis: z.object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() }),
-      angle: posNum.optional(),
-      ...commonOpts,
+      profile_id: z.string().min(1).describe("Entity ID of the 2D profile to revolve."),
+      axis: z.object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() }).describe("2D revolution axis segment ({x1, y1, x2, y2})."),
+      angle: z.number().positive().optional().describe("Revolution angle in radians (default 2π)."),
+      ...commonOpts(),
     },
     (a) => {
       const u = normalizeLengthUnit(a.unit);

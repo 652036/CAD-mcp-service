@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { SceneGraph } from "../core/SceneGraph.js";
 import type { Entity2D, LineEntity } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { assertLayerUnlocked, DEFAULT_LAYER, ensureLayerForCreate, lengthUnitSchema, pointSchema, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, createLengthUnitSchema, createPointSchema, DEFAULT_LAYER, ensureLayerForCreate, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import {
   add, angleOnArc, arcSweepAngle, circleCircleIntersections, coordsFromPoints, distance, dot,
@@ -14,7 +14,7 @@ import { mcpJson, type ToolPayload } from "./mcpJson.js";
 import { normalizeLengthUnit, toMillimetres } from "./units.js";
 
 const EPS = 1e-6;
-const idStr = z.string().min(1);
+const reqId = (desc: string) => z.string().min(1).describe(desc);
 
 type BoundaryPrimitives = {
   segments: Line2D[];
@@ -160,8 +160,13 @@ export function registerAdvanced2dTools(server: McpServer, session: CadSession):
     {
       description: 'Create a 2D ellipse with centre (cx, cy), radii (rx, ry), and rotation angle in **radians** (counterclockwise from +X). Lengths use `unit` (default mm); defaults to layer "0" and creates missing layers.',
       inputSchema: {
-        cx: z.number(), cy: z.number(), rx: z.number().positive(), ry: z.number().positive(),
-        rotation: z.number().default(0), layer: z.string().optional(), unit: lengthUnitSchema,
+        cx: z.number().describe("Ellipse center X coordinate."),
+        cy: z.number().describe("Ellipse center Y coordinate."),
+        rx: z.number().positive().describe("Semi-major or X-axis radius."),
+        ry: z.number().positive().describe("Semi-minor or Y-axis radius."),
+        rotation: z.number().default(0).describe("Rotation angle in radians counterclockwise from +X (default 0)."),
+        layer: z.string().optional().describe('Target layer name (default "0").'),
+        unit: createLengthUnitSchema("Length unit for center and radii (default mm)."),
       },
     },
     async ({ cx, cy, rx, ry, rotation, layer, unit }) => run(() => {
@@ -180,8 +185,10 @@ export function registerAdvanced2dTools(server: McpServer, session: CadSession):
     {
       description: 'Create a control-point B-spline entity. `degree` must be strictly less than `controlPoints.length` (defaults to min(3, controlPoints.length - 1)). Defaults to layer "0" and creates missing layers.',
       inputSchema: {
-        controlPoints: z.array(pointSchema).min(2), degree: z.number().int().positive().optional(),
-        layer: z.string().optional(), unit: lengthUnitSchema,
+        controlPoints: z.array(createPointSchema("2D spline control point ({x, y}).")).min(2).describe("Ordered array of at least 2 control points ({x, y})."),
+        degree: z.number().int().positive().optional().describe("B-spline polynomial degree (must be < controlPoints.length)."),
+        layer: z.string().optional().describe('Target layer name (default "0").'),
+        unit: createLengthUnitSchema("Length unit for control point coordinates (default mm)."),
       },
     },
     async ({ controlPoints, degree, layer, unit }) => run(() => {
@@ -204,7 +211,11 @@ export function registerAdvanced2dTools(server: McpServer, session: CadSession):
     "trim",
     {
       description: "Trim a 2D entity (line, arc, circle, polyline, or rectangle) to the nearest real geometric intersection with the specified cutting entities.",
-      inputSchema: { entity_id: idStr, cutting_entities: z.array(idStr).optional(), pick_point: pointSchema.optional() },
+      inputSchema: {
+        entity_id: reqId("Entity ID of the 2D entity to trim."),
+        cutting_entities: z.array(z.string().min(1)).optional().describe("Entity IDs of one or more cutting boundary entities."),
+        pick_point: createPointSchema("Optional 2D pick point ({x, y}) indicating which side of the entity to trim.").optional(),
+      },
     },
     async ({ entity_id, cutting_entities, pick_point }) => run(() => {
       const { entity, refs: cutters, ids: cutterIds } = resolveTargetAndRefs(
@@ -275,7 +286,11 @@ export function registerAdvanced2dTools(server: McpServer, session: CadSession):
     "extend",
     {
       description: "Extend a 2D entity (line, arc, or open polyline) to the nearest real geometric intersection with the specified boundary entities.",
-      inputSchema: { entity_id: idStr, boundary_entities: z.array(idStr).optional(), pick_point: pointSchema.optional() },
+      inputSchema: {
+        entity_id: reqId("Entity ID of the 2D entity to extend."),
+        boundary_entities: z.array(z.string().min(1)).optional().describe("Entity IDs of one or more boundary entities to extend toward."),
+        pick_point: createPointSchema("Optional 2D pick point ({x, y}) indicating which end of the entity to extend.").optional(),
+      },
     },
     async ({ entity_id, boundary_entities, pick_point }) => run(() => {
       const { entity, refs: boundaries, ids: boundaryIds } = resolveTargetAndRefs(
@@ -326,7 +341,12 @@ export function registerAdvanced2dTools(server: McpServer, session: CadSession):
     "fillet_2d",
     {
       description: "Create a tangent arc fillet between two non-parallel lines and trim both source lines to the tangent points.",
-      inputSchema: { line_id_a: idStr, line_id_b: idStr, radius: z.number().positive(), unit: lengthUnitSchema },
+      inputSchema: {
+        line_id_a: reqId("Entity ID of the first line."),
+        line_id_b: reqId("Entity ID of the second line."),
+        radius: z.number().positive().describe("Fillet arc radius."),
+        unit: createLengthUnitSchema("Length unit for radius (default mm)."),
+      },
     },
     async ({ line_id_a, line_id_b, radius: rawRadius, unit }) => run(() => {
       const { a, b, intersection, trimA, trimB } = prepareCornerLines(sceneGraph, line_id_a, line_id_b, "fillet");
@@ -359,7 +379,13 @@ export function registerAdvanced2dTools(server: McpServer, session: CadSession):
     "chamfer_2d",
     {
       description: "Create a chamfer line between two non-parallel lines along their real directions and trim both source lines to the chamfer endpoints.",
-      inputSchema: { line_id_a: idStr, line_id_b: idStr, dist1: z.number().positive(), dist2: z.number().positive(), unit: lengthUnitSchema },
+      inputSchema: {
+        line_id_a: reqId("Entity ID of the first line."),
+        line_id_b: reqId("Entity ID of the second line."),
+        dist1: z.number().positive().describe("Chamfer setback distance along line_id_a."),
+        dist2: z.number().positive().describe("Chamfer setback distance along line_id_b."),
+        unit: createLengthUnitSchema("Length unit for chamfer distances (default mm)."),
+      },
     },
     async ({ line_id_a, line_id_b, dist1: rawD1, dist2: rawD2, unit }) => run(() => {
       const { a, b, intersection, trimA, trimB } = prepareCornerLines(sceneGraph, line_id_a, line_id_b, "chamfer");

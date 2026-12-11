@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -7,17 +7,18 @@ import { parseCsvPointsWithStats } from "../parsers/CsvParser.js";
 import { exportEntitiesToGeoJsonWithReport, parseGeoJsonToEntities } from "../parsers/GeoJsonParser.js";
 import { exportEntitiesToShapefileZipWithReport, parseShapefileToEntities } from "../parsers/ShapefileParser.js";
 import type { CadSession } from "../session/index.js";
-import { assertLayerUnlocked, ensureLayerForCreate, fastClone, lengthUnitSchema, toolError } from "../utils/common.js";
+import { readTextFileBounded } from "../utils/boundedRead.js";
+import { assertLayerUnlocked, createLengthUnitSchema, ensureLayerForCreate, fastClone, toolError } from "../utils/common.js";
 import { transformBetweenLocalAndWorld } from "../utils/crs.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { normalizeLengthUnit, toMillimetres, type LengthUnit } from "./units.js";
-import { buildTextExportPayload, diskExportOptionsSchema } from "./exportPayload.js";
+import { buildBinaryExportPayload, buildTextExportPayload, createBinaryExportOptionsSchema, createDiskExportOptionsSchema } from "./exportPayload.js";
 import { mcpJson } from "./mcpJson.js";
 
 async function loadInput(args: { content?: string; path?: string; encoding?: "utf8" | "base64" }): Promise<string> {
-  if (args.path) return readFile(await resolveAllowedReadPath(args.path), "utf8");
+  if (args.path) return readTextFileBounded(await resolveAllowedReadPath(args.path), { label: "GIS input file" });
   if (!args.content) throw new Error("Either path or content is required");
   return args.encoding === "base64" ? Buffer.from(args.content, "base64").toString("utf8") : args.content;
 }
@@ -115,7 +116,11 @@ export const GIS_IO_TOOL_NAMES = [
 ] as const;
 
 export function registerGisIoTools(server: McpServer, session: CadSession): void {
-  const inputSchema = { content: z.string().optional(), path: z.string().optional(), encoding: z.enum(["utf8", "base64"]).optional() };
+  const createInputSchema = (formatLabel: string) => ({
+    content: z.string().optional().describe(`Inline ${formatLabel} text content (UTF-8 or Base64 depending on encoding).`),
+    path: z.string().optional().describe(`Local file path to read ${formatLabel} data from (alternative to content).`),
+    encoding: z.enum(["utf8", "base64"]).optional().describe('Encoding of inline content: "utf8" (default) or "base64".'),
+  });
 
   const reg = <T extends z.ZodRawShape>(
     name: string,
@@ -132,8 +137,14 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
     "import_csv_points",
     "Import CSV rows into point entities for sampling points or monitoring wells while preserving tabular attributes.",
     {
-      ...inputSchema, x_column: z.string().optional(), y_column: z.string().optional(), z_column: z.string().optional(),
-      id_column: z.string().optional(), kind: z.string().optional(), layer: z.string().optional(), unit: lengthUnitSchema,
+      ...createInputSchema("CSV"),
+      x_column: z.string().optional().describe("CSV column name containing X / easting coordinates."),
+      y_column: z.string().optional().describe("CSV column name containing Y / northing coordinates."),
+      z_column: z.string().optional().describe("Optional CSV column name containing Z / elevation values."),
+      id_column: z.string().optional().describe("Optional CSV column name for point identifiers."),
+      kind: z.string().optional().describe('Optional domain kind tag assigned to imported points (defaults to "sampling_point").'),
+      layer: z.string().optional().describe("Target layer name for imported point entities."),
+      unit: createLengthUnitSchema("Coordinate unit of the CSV values (mm, cm, m, in, inch, ft; defaults to mm)."),
     },
     async (args) => {
       const { entities, skipped } = parseCsvPointsWithStats(await loadInput(args), {
@@ -148,7 +159,11 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
   reg(
     "import_geojson",
     "Import GeoJSON FeatureCollection data into point, line, polyline, and polygon entities.",
-    { ...inputSchema, layer: z.string().optional(), unit: lengthUnitSchema },
+    {
+      ...createInputSchema("GeoJSON"),
+      layer: z.string().optional().describe("Target layer name for imported GeoJSON entities."),
+      unit: createLengthUnitSchema("Coordinate unit of the GeoJSON geometries (mm, cm, m, in, inch, ft; defaults to mm)."),
+    },
     async (args) => {
       const ids = scaleAndCommit(session, parseGeoJsonToEntities(await loadInput(args)), args.unit, args.layer);
       return { entity_ids: ids, data: { imported: ids.length } };
@@ -158,7 +173,12 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
   reg(
     "import_shapefile",
     "Import ESRI Shapefile geometry and DBF attributes into point, line, polyline, and polygon entities.",
-    { shp_path: z.string().min(1), dbf_path: z.string().optional(), layer: z.string().optional(), unit: lengthUnitSchema },
+    {
+      shp_path: z.string().min(1).describe("Local file path to the .shp shapefile geometry file."),
+      dbf_path: z.string().optional().describe("Optional local path to the companion .dbf attribute table file."),
+      layer: z.string().optional().describe("Target layer name for imported shapefile entities."),
+      unit: createLengthUnitSchema("Coordinate unit of the shapefile geometries (mm, cm, m, in, inch, ft; defaults to mm)."),
+    },
     async (args) => {
       const parsed = await parseShapefileToEntities({ shpPath: args.shp_path, dbfPath: args.dbf_path });
       const ids = scaleAndCommit(session, parsed, args.unit, args.layer);
@@ -168,8 +188,12 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
 
   reg(
     "export_geojson",
-    "Export 2D entities to a GeoJSON FeatureCollection while preserving layer and properties metadata. Optional `path` writes UTF-8 to disk. Returns UTF-8 and Base64 by default. Use `encoding` to select a single format or `include_content: false` to return metadata only.",
-    { entity_ids: z.array(z.string()).optional(), path: z.string().optional(), ...diskExportOptionsSchema },
+    "Export 2D entities to a GeoJSON FeatureCollection while preserving layer and properties metadata. Optional `path` writes UTF-8 to disk and returns metadata only by default. Inline calls return UTF-8 by default; use `encoding` or `include_content` to override.",
+    {
+      entity_ids: z.array(z.string()).optional().describe("Optional subset of entity IDs to export (defaults to all 2D entities)."),
+      path: z.string().optional().describe("Optional destination file path to write the GeoJSON file to disk."),
+      ...createDiskExportOptionsSchema(),
+    },
     async (args) => {
       const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
       const report = exportEntitiesToGeoJsonWithReport(select2dEntities(session, args.entity_ids));
@@ -196,8 +220,12 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
 
   reg(
     "export_shapefile",
-    "Export 2D entities as a zipped ESRI Shapefile package and optionally write it to disk.",
-    { entity_ids: z.array(z.string()).optional(), path: z.string().optional() },
+    "Export 2D entities as a zipped ESRI Shapefile package and optionally write it to disk. Returns metadata only by default when `path` is provided (pass `include_content: true` to also return `zip_base64`).",
+    {
+      entity_ids: z.array(z.string()).optional().describe("Optional subset of entity IDs to export (defaults to all 2D entities)."),
+      path: z.string().optional().describe("Optional destination file path to write the zipped shapefile archive to disk."),
+      ...createBinaryExportOptionsSchema("path"),
+    },
     async (args) => {
       const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
       const entities = select2dEntities(session, args.entity_ids);
@@ -205,6 +233,13 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
       const nonDefault = (georef.drawingScale ?? 1) !== 1 || (georef.origin?.x ?? 0) !== 0 || (georef.origin?.y ?? 0) !== 0;
       const exportEntities = nonDefault ? entities.map((e) => transformEntityLocalToWorld(e, georef)) : entities;
       const { zip, exportedIds, skippedIds } = await exportEntitiesToShapefileZipWithReport(exportEntities, { crs: georef.crs });
+      const payload = buildBinaryExportPayload(zip, {
+        base64Field: "zip_base64",
+        byteLengthField: "bytes",
+        pathField: "path",
+        path: safePath,
+        includeContent: args.include_content,
+      });
       if (safePath) {
         await mkdir(dirname(safePath), { recursive: true });
         await writeFile(safePath, zip);
@@ -212,7 +247,7 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
       return {
         entity_ids: exportedIds,
         data: {
-          path: safePath, zip_base64: zip.toString("base64"), bytes: zip.byteLength,
+          ...payload,
           skipped_ids: skippedIds, skipped_count: skippedIds.length,
         },
       };

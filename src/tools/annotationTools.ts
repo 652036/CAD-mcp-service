@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Entity, Entity2D, EntityType } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { ensureLayerForCreate, pointSchema, toolError } from "../utils/common.js";
+import { createJsonRecordSchema, createPointSchema, ensureLayerForCreate, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { TABLE_LIMITS, validateTableLayout } from "../utils/tableLimits.js";
 import { computeBBox } from "./preview/svgPreview.js";
@@ -13,9 +13,9 @@ type RawArgs = Record<string, unknown>;
 type SchemaMap = Record<string, z.ZodTypeAny>;
 
 const flatPoints = (pts: Pt[]): number[] => pts.flatMap((p) => [p.x, p.y]);
-const optStr = z.string().optional();
-const posNum = z.number().positive();
-const posInt = z.number().int().positive();
+const optStr = (description: string) => z.string().optional().describe(description);
+const posNum = (description: string) => z.number().positive().describe(description);
+const posInt = (description: string) => z.number().int().positive().describe(description);
 
 function getEntityCenterAndRadius(entity: Entity): { center: Pt; radius?: number } {
   const c = entity.coords;
@@ -90,48 +90,96 @@ export function registerAnnotationTools(server: McpServer, session: CadSession):
     return getEntityCenterAndRadius(entity);
   };
 
-  const leaderSchema: SchemaMap = { points: z.array(pointSchema).min(2), annotation: optStr, content: optStr, style: optStr };
+  const createLeaderSchema = (): SchemaMap => ({
+    points: z.array(createPointSchema("Leader vertex.")).min(2).describe("Ordered list of at least 2 leader polyline points."),
+    annotation: optStr("Optional annotation text displayed at the leader landing."),
+    content: optStr("Alias for annotation text displayed at the leader landing."),
+    style: optStr("Optional leader style name."),
+  });
   const specs: Array<[string, EntityType, string, SchemaMap, (a: RawArgs) => { coords: number[]; properties?: RawArgs }]> = [
     ["add_linear_dimension", "dimension", "Add a linear dimension annotation.",
-      { p1: pointSchema, p2: pointSchema, offset: z.number(), style: optStr },
+      {
+        p1: createPointSchema("First dimension extension origin point."),
+        p2: createPointSchema("Second dimension extension origin point."),
+        offset: z.number().describe("Perpendicular offset distance of the dimension line in mm."),
+        style: optStr("Optional dimension style name."),
+      },
       (a) => ({ coords: flatPoints([a.p1 as Pt, a.p2 as Pt]) })],
     ["add_aligned_dimension", "dimension", "Add an aligned dimension annotation.",
-      { p1: pointSchema, p2: pointSchema, offset: z.number() },
+      {
+        p1: createPointSchema("First measured point."),
+        p2: createPointSchema("Second measured point."),
+        offset: z.number().describe("Offset distance from the measured segment in mm."),
+      },
       (a) => ({ coords: flatPoints([a.p1 as Pt, a.p2 as Pt]) })],
     ["add_angular_dimension", "dimension", "Add an angular dimension annotation.",
-      { vertex: pointSchema, p1: pointSchema, p2: pointSchema },
+      {
+        vertex: createPointSchema("Angle vertex point."),
+        p1: createPointSchema("Point on the first angle ray."),
+        p2: createPointSchema("Point on the second angle ray."),
+      },
       (a) => ({ coords: flatPoints([a.vertex as Pt, a.p1 as Pt, a.p2 as Pt]) })],
     ["add_radius_dimension", "dimension", "Add a radius dimension referencing an existing arc or circle entity.",
-      { arc_id: z.string().min(1), leader_point: pointSchema },
+      {
+        arc_id: z.string().min(1).describe("Entity ID of the referenced arc or circle."),
+        leader_point: createPointSchema("Point where the radius dimension text/leader terminates."),
+      },
       (a) => {
         const { center, radius } = requireArcOrCircle(String(a.arc_id), "arc/circle", "an arc or circle", "add_radius_dimension");
         return { coords: flatPoints([a.leader_point as Pt]), properties: { center, radius } };
       }],
     ["add_diameter_dimension", "dimension", "Add a diameter dimension referencing an existing circle or arc entity.",
-      { circle_id: z.string().min(1), leader_point: pointSchema },
+      {
+        circle_id: z.string().min(1).describe("Entity ID of the referenced circle or arc."),
+        leader_point: createPointSchema("Point where the diameter dimension text/leader terminates."),
+      },
       (a) => {
         const { center, radius } = requireArcOrCircle(String(a.circle_id), "circle", "a circle or arc", "add_diameter_dimension");
         return { coords: flatPoints([a.leader_point as Pt]), properties: { center, radius, diameter: radius !== undefined ? radius * 2 : undefined } };
       }],
     ["add_ordinate_dimension", "dimension", "Add an ordinate dimension.",
-      { point: pointSchema, datum_point: pointSchema, axis: z.enum(["x", "y"]) },
+      {
+        point: createPointSchema("Feature point whose ordinate is dimensioned."),
+        datum_point: createPointSchema("Datum reference origin point."),
+        axis: z.enum(["x", "y"]).describe('Ordinate axis to measure ("x" or "y").'),
+      },
       (a) => ({ coords: flatPoints([a.point as Pt, a.datum_point as Pt]) })],
     ["add_baseline_dimension", "dimension", "Add baseline dimensions.",
-      { points: z.array(pointSchema).min(1), baseline: z.number() },
+      {
+        points: z.array(createPointSchema("Dimension target point.")).min(1).describe("Ordered target points measured from the baseline."),
+        baseline: z.number().describe("Baseline offset or reference coordinate in mm."),
+      },
       (a) => ({ coords: flatPoints(a.points as Pt[]) })],
     ["add_continued_dimension", "dimension", "Add continued dimensions.",
-      { points: z.array(pointSchema).min(2) },
+      { points: z.array(createPointSchema("Chain dimension point.")).min(2).describe("Ordered points for chained continued dimensions.") },
       (a) => ({ coords: flatPoints(a.points as Pt[]) })],
     ["add_text", "text", "Add a single-line text annotation. DXF export uses degrees for rotation and the Standard text style.",
-      { content: z.string(), position: pointSchema, height: posNum, rotation: z.number().optional(), style: optStr },
+      {
+        content: z.string().describe("Text string content to display."),
+        position: createPointSchema("Insertion point of the text annotation."),
+        height: posNum("Text character height in mm."),
+        rotation: z.number().optional().describe("Optional text rotation angle in degrees."),
+        style: optStr("Optional text style name."),
+      },
       (a) => ({ coords: [(a.position as Pt).x, (a.position as Pt).y] })],
     ["add_mtext", "mtext", "Add a multi-line text annotation.",
-      { content: z.string(), position: pointSchema, width: posNum, height: posNum, style: optStr },
+      {
+        content: z.string().describe("Multi-line text content."),
+        position: createPointSchema("Top-left insertion point of the multi-line text box."),
+        width: posNum("Text box wrapping width in mm."),
+        height: posNum("Text character height in mm."),
+        style: optStr("Optional text style name."),
+      },
       (a) => ({ coords: [(a.position as Pt).x, (a.position as Pt).y] })],
-    ["add_leader", "leader", "Add a leader annotation.", leaderSchema, (a) => ({ coords: flatPoints(a.points as Pt[]) })],
-    ["add_multileader", "multileader", "Add a multileader annotation.", leaderSchema, (a) => ({ coords: flatPoints(a.points as Pt[]) })],
+    ["add_leader", "leader", "Add a leader annotation.", createLeaderSchema(), (a) => ({ coords: flatPoints(a.points as Pt[]) })],
+    ["add_multileader", "multileader", "Add a multileader annotation.", createLeaderSchema(), (a) => ({ coords: flatPoints(a.points as Pt[]) })],
     ["create_table", "table", "Create a table annotation.",
-      { rows: posInt.max(TABLE_LIMITS.maxRows), cols: posInt.max(TABLE_LIMITS.maxColumns), position: pointSchema, style: optStr },
+      {
+        rows: posInt("Number of table rows.").max(TABLE_LIMITS.maxRows),
+        cols: posInt("Number of table columns.").max(TABLE_LIMITS.maxColumns),
+        position: createPointSchema("Top-left insertion point of the table."),
+        style: optStr("Optional table style name."),
+      },
       (a) => {
         const rows = Number(a.rows), cols = Number(a.cols);
         validateTableLayout({ rows, cols, cells: [] });
@@ -143,7 +191,7 @@ export function registerAnnotationTools(server: McpServer, session: CadSession):
   ];
 
   for (const [name, type, description, schema, build] of specs) {
-    server.registerTool(name, { description, inputSchema: { ...schema, layer: optStr } }, async (args) => {
+    server.registerTool(name, { description, inputSchema: { ...schema, layer: optStr('Target layer name (defaults to "0").') } }, async (args) => {
       try {
         const raw = args as RawArgs;
         const { coords, properties } = build(raw);
@@ -160,7 +208,12 @@ export function registerAnnotationTools(server: McpServer, session: CadSession):
     "set_table_cell",
     {
       description: "Set a table cell value within table bounds.",
-      inputSchema: { table_id: z.string().min(1), row: z.number().int().nonnegative(), col: z.number().int().nonnegative(), content: z.string() },
+      inputSchema: {
+        table_id: z.string().min(1).describe("Entity ID of the target table."),
+        row: z.number().int().nonnegative().describe("Zero-based row index within the table."),
+        col: z.number().int().nonnegative().describe("Zero-based column index within the table."),
+        content: z.string().describe("Text content to store in the specified cell."),
+      },
     },
     async (args) => {
       try {
@@ -187,13 +240,19 @@ export function registerAnnotationTools(server: McpServer, session: CadSession):
     },
   );
 
-  const symbolSchema = {
-    position: pointSchema.optional(), circle_id: optStr, entities: z.array(z.string()).optional(),
-    roughness: optStr, options: z.record(z.string(), z.unknown()).optional(),
-    symbol: optStr, tolerance: optStr, datum: optStr, layer: optStr,
-  };
+  const createSymbolSchema = () => ({
+    position: createPointSchema("Optional placement point for the symbol annotation.").optional(),
+    circle_id: optStr("Optional referenced circle or arc entity ID."),
+    entities: z.array(z.string()).optional().describe("Optional list of referenced entity IDs for positioning or center-line derivation."),
+    roughness: optStr("Optional surface roughness value string (e.g. Ra 1.6)."),
+    options: createJsonRecordSchema("Optional key-value symbol annotation metadata options.").optional(),
+    symbol: optStr("Optional weld or GD&T characteristic symbol code."),
+    tolerance: optStr("Optional geometric tolerance value string."),
+    datum: optStr("Optional datum reference label (e.g. A, B)."),
+    layer: optStr('Target layer name (defaults to "0").'),
+  });
   for (const name of ["add_surface_finish_symbol", "add_weld_symbol", "add_gdt_frame", "add_center_mark", "add_center_line"]) {
-    server.registerTool(name, { description: `Add symbol annotation ${name}.`, inputSchema: symbolSchema }, async (args) => {
+    server.registerTool(name, { description: `Add symbol annotation ${name}.`, inputSchema: createSymbolSchema() }, async (args) => {
       try {
         const refs = [...(args.circle_id ? [args.circle_id] : []), ...(args.entities ?? [])].map((id) => {
           const found = session.sceneGraph.getEntity(id);

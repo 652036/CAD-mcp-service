@@ -475,6 +475,7 @@ test("HIGH-27 & LOW-09: Shapefile UTF-8 Chinese roundtrip, .cpg, real CRS .prj, 
     const exp = await call<{ zip_base64: string }>("export_shapefile", {
       entity_ids: [ptId, lnId, polyId],
       path: zipPath,
+      include_content: true,
     });
     assert.equal(exp.success, true);
 

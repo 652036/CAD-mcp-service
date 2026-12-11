@@ -51,6 +51,8 @@
   - material density and mass-property unit conversion / 材料密度与质量属性单位换算
 
 ### Changed / 变更
+- MCP clients should page through the results from `list_entities` using `limit` and `offset` (default page size 200, maximum 1000). Continue until `has_more` is false. / MCP 客户端需用 `limit` 和 `offset` 分页读取 `list_entities` 结果（默认 200，最多 1000 条），直到 `has_more` 为 false。
+- Inline text exports default to UTF-8. To also receive Base64, request `encoding: "both"`. A disk export with `path` or `output_path` defaults to metadata only. Set `include_content: true` only if you also need inline content and it fits the applicable size limit. / 文本内联导出默认使用 UTF-8，同时需要 Base64 时请指定 `encoding: "both"`。指定 `path` 或 `output_path` 写入磁盘时，默认仅返回元数据；如还需内联内容，请设 `include_content: true` 并遵守对应的大小限制。
 - `boolean_subtract` now returns a distinct approximate subtraction result instead of mirroring union behavior. / `boolean_subtract` 现在会返回独立的近似减法结果，不再与并集行为相同。
 - Assembly interference and clearance analysis now account for component placement transforms. / 装配干涉与间隙分析现在会考虑组件位姿变换。
 - `set_material` and `get_mass_properties` now use consistent density metadata and SI mass conversion. / `set_material` 和 `get_mass_properties` 现在使用一致的密度元数据和 SI 质量单位换算。

@@ -9,5 +9,11 @@ export type ToolPayload = {
 };
 
 export function mcpJson(payload: ToolPayload): CallToolResult {
-  return { content: [{ type: "text", text: JSON.stringify(payload) }] };
+  const result: CallToolResult = {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+  };
+  if (payload.success === false) {
+    result.isError = true;
+  }
+  return result;
 }

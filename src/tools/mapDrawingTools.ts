@@ -6,15 +6,15 @@ import { z } from "zod";
 import type { DrawingRecord, Entity, ProjectExtent } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
 import { readDrawingTemplate } from "../resources/templates.js";
-import { assertLayerUnlocked, escapeXml, pointSchema, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, createPointSchema, escapeXml, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWriteDir, resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { buildPdfFromSvg } from "../utils/pdfWriter.js";
 import { computeBBox, type BBox } from "./preview/svgPreview.js";
 import { mcpJson } from "./mcpJson.js";
 
-const idStr = z.string().min(1);
-const optStr = z.string().optional();
+const reqId = (desc: string) => z.string().min(1).describe(desc);
+const optStr = (desc: string) => z.string().optional().describe(desc);
 const SAFE_TEMPLATE_FILENAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]*\.json$/;
 const MAX_GRID_LINES_PER_AXIS = 200;
 const MAX_TOTAL_GRID_LINES = 400;
@@ -188,7 +188,12 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
   reg(
     "create_map_layout",
     "Create a map-oriented drawing layout using current project extent and drawing scale metadata.",
-    { name: idStr, sheet_size: z.string().default("A3"), template: optStr, margin: z.number().positive().optional() },
+    {
+      name: reqId("Name for the new map layout drawing."),
+      sheet_size: z.string().default("A3").describe('Paper sheet size identifier (default "A3").'),
+      template: optStr('Optional drawing template name (default "resource-map").'),
+      margin: z.number().positive().optional().describe("Viewport margin in millimetres (default 20)."),
+    },
     (args) => {
       const drawing = session.drawingManager.createDrawing(args.name, args.template ?? "resource-map");
       session.drawingManager.setSheetSize(drawing.id, args.sheet_size);
@@ -205,7 +210,12 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
   reg(
     "apply_thesis_template",
     "Apply a stored thesis/map template to an existing drawing and persist layout/export metadata.",
-    { drawing_id: idStr, template_name: idStr, title: optStr, figure_no: optStr },
+    {
+      drawing_id: reqId("Target drawing ID."),
+      template_name: reqId("Stored template filename (with or without .json suffix)."),
+      title: optStr("Optional figure title metadata."),
+      figure_no: optStr("Optional figure number metadata."),
+    },
     async (args) => {
       assertDrawingExists(session, args.drawing_id);
       const normalized = normalizeAndValidateTemplateName(args.template_name);
@@ -222,7 +232,12 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
 
   reg(
     "add_north_arrow", "Add a north arrow symbol annotation for a map drawing.",
-    { drawing_id: idStr, position: pointSchema, size: z.number().positive().optional(), layer: optStr },
+    {
+      drawing_id: reqId("Target drawing ID."),
+      position: createPointSchema("2D insertion point ({x, y}) for the north arrow."),
+      size: z.number().positive().optional().describe("North arrow symbol size in millimetres (default 10)."),
+      layer: optStr('Optional target layer name (default "map_layout").'),
+    },
     (args) => {
       assertDrawingExists(session, args.drawing_id);
       const layer = ensureLayer(session, args.layer);
@@ -240,8 +255,12 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
   reg(
     "add_scale_bar", "Add a simple scale bar annotation to a map drawing.",
     {
-      drawing_id: idStr, position: pointSchema, segment_length: z.number().positive(),
-      segments: z.number().int().positive().max(12).optional(), label: optStr, layer: optStr,
+      drawing_id: reqId("Target drawing ID."),
+      position: createPointSchema("2D origin point ({x, y}) of the scale bar."),
+      segment_length: z.number().positive().describe("Length of each scale bar segment."),
+      segments: z.number().int().positive().max(12).optional().describe("Number of scale bar segments (1–12, default 4)."),
+      label: optStr("Optional custom scale bar label."),
+      layer: optStr('Optional target layer name (default "map_layout").'),
     },
     (args) => {
       assertDrawingExists(session, args.drawing_id);
@@ -263,7 +282,13 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
 
   reg(
     "add_legend", "Add a simple map legend annotation listing domain layers or categories.",
-    { drawing_id: idStr, position: pointSchema, title: optStr, items: z.array(z.string()).min(1), layer: optStr },
+    {
+      drawing_id: reqId("Target drawing ID."),
+      position: createPointSchema("2D insertion point ({x, y}) for the legend."),
+      title: optStr('Optional legend title (default "Legend").'),
+      items: z.array(z.string()).min(1).describe("List of legend entry labels."),
+      layer: optStr('Optional target layer name (default "map_layout").'),
+    },
     (args) => {
       assertDrawingExists(session, args.drawing_id);
       const layer = ensureLayer(session, args.layer);
@@ -278,9 +303,10 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
   reg(
     "add_coordinate_grid", "Add a coordinate grid using the provided extent and spacing.",
     {
-      drawing_id: idStr,
-      extent: z.object({ minX: z.number(), minY: z.number(), maxX: z.number(), maxY: z.number() }).optional(),
-      spacing: z.number().positive(), layer: optStr,
+      drawing_id: reqId("Target drawing ID."),
+      extent: z.object({ minX: z.number(), minY: z.number(), maxX: z.number(), maxY: z.number() }).optional().describe("Optional grid extent ({minX, minY, maxX, maxY}); defaults to project map extent."),
+      spacing: z.number().positive().describe("Grid line spacing along X and Y."),
+      layer: optStr('Optional target layer name (default "map_layout").'),
     },
     (args) => {
       assertDrawingExists(session, args.drawing_id);
@@ -321,7 +347,10 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
     renderFile: (drawing: DrawingRecord, batchContext: BatchSelectionContext) => Promise<string | Buffer>,
   ) => reg(
     name, `Generate ${ext.toUpperCase()} files for one or more drawings and write them into an output directory.`,
-    { drawing_ids: z.array(z.string()).min(1).max(MAX_BATCH_DRAWINGS), output_dir: idStr },
+    {
+      drawing_ids: z.array(z.string()).min(1).max(MAX_BATCH_DRAWINGS).describe(`Drawing IDs to export (1–${MAX_BATCH_DRAWINGS}).`),
+      output_dir: reqId("Output directory path where generated files will be written."),
+    },
     async (args) => {
       if (args.drawing_ids.length > MAX_BATCH_DRAWINGS) {
         throw new Error(`Batch export exceeds maximum drawing limit (${args.drawing_ids.length} > ${MAX_BATCH_DRAWINGS}); split into smaller batches.`);

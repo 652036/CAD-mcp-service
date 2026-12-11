@@ -9,9 +9,12 @@ import { toolError } from "../utils/common.js";
 import { validateGeoTiffPreviewRead, withGeoTiffImage } from "../utils/geoTiffRead.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
+import { buildBinaryExportPayload, createBinaryExportOptionsSchema } from "./exportPayload.js";
 import { mcpJson } from "./mcpJson.js";
 
 const DEFAULT_RASTER_PREVIEW_DIMENSION = 1024;
+const PIXEL_YIELD_CHUNK = 65_536;
+const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 type GeoTiffSummary = {
   path: string; width: number; height: number; samplesPerPixel: number;
@@ -81,9 +84,10 @@ async function loadGeoTiffSummary(filePath: string): Promise<GeoTiffSummary> {
   });
 }
 
-function makeBandStretch(band: ArrayLike<number>, noData: number | null) {
+async function makeBandStretchAsync(band: ArrayLike<number>, noData: number | null) {
   let min = Infinity, max = -Infinity;
   for (let i = 0; i < band.length; i += 1) {
+    if (i > 0 && (i % PIXEL_YIELD_CHUNK) === 0) await yieldToEventLoop();
     const v = band[i];
     if (!isNoDataValue(v, noData)) { if (v < min) min = v; if (v > max) max = v; }
   }
@@ -114,9 +118,12 @@ async function decodeGeoTiffToPng(filePath: string, maxWidth: number, maxHeight:
   const rgba = new Uint8Array(pixelCount * 4);
   let noDataPixelCount = 0;
   const isRgb = Math.min(samplesPerPixel, 3) >= 3;
-  const stretches = isRgb ? [0, 1, 2].map((c) => makeBandStretch(raster[c], noData)) : [makeBandStretch(raster[0], noData)];
+  const stretches = isRgb
+    ? [await makeBandStretchAsync(raster[0], noData), await makeBandStretchAsync(raster[1], noData), await makeBandStretchAsync(raster[2], noData)]
+    : [await makeBandStretchAsync(raster[0], noData)];
 
   for (let i = 0; i < pixelCount; i += 1) {
+    if (i > 0 && (i % PIXEL_YIELD_CHUNK) === 0) await yieldToEventLoop();
     if (isRgb) {
       const v0 = raster[0][i], v1 = raster[1][i], v2 = raster[2][i];
       const invalid = !Number.isFinite(v0) || !Number.isFinite(v1) || !Number.isFinite(v2) ||
@@ -155,14 +162,19 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
   reg(
     "import_geotiff_metadata",
     "Read a GeoTIFF file and return width / height / sample format / bbox / origin / resolution / CRS without attaching it to the session. Use attach_raster_layer to keep it as a session basemap.",
-    { path: z.string().min(1) },
+    { path: z.string().min(1).describe("Local path to the GeoTIFF file to inspect.") },
     (args) => loadGeoTiffSummary(args.path),
   );
 
   reg(
     "attach_raster_layer",
     "Attach a GeoTIFF on disk to the session as a raster basemap layer. Pass the id of an unresolved restored layer to reattach it explicitly. Returns the assigned layer id and parsed metadata. Use list_raster_layers / render_raster_layer_png afterwards.",
-    { path: z.string().min(1), name: z.string().optional(), id: z.string().optional(), visible: z.boolean().optional() },
+    {
+      path: z.string().min(1).describe("Local path to the GeoTIFF file to attach."),
+      name: z.string().optional().describe("Optional display name for the raster layer (defaults to filename)."),
+      id: z.string().optional().describe("Optional existing raster layer ID to reattach or overwrite."),
+      visible: z.boolean().optional().describe("Initial visibility flag for the raster layer."),
+    },
     async (args) => {
       const canonicalPath = await resolveRegularFilePath(args.path);
       const s = await loadGeoTiffSummary(canonicalPath);
@@ -180,31 +192,47 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
     return { layers, count: layers.length };
   });
 
-  reg("get_raster_layer", "Return one raster layer record by id.", { id: z.string().min(1) }, (args) => {
+  reg("get_raster_layer", "Return one raster layer record by id.", { id: z.string().min(1).describe("Raster layer ID to fetch.") }, (args) => {
     const layer = session.rasterStore.get(args.id);
     if (!layer) throw new Error(`Raster layer not found: ${args.id}`);
     return layer;
   });
 
-  reg("remove_raster_layer", "Remove a raster layer by id.", { id: z.string().min(1) }, (args) => {
+  reg("remove_raster_layer", "Remove a raster layer by id.", { id: z.string().min(1).describe("Raster layer ID to remove.") }, (args) => {
     if (!session.rasterStore.remove(args.id)) throw new Error(`Raster layer not found: ${args.id}`);
     return { removed: args.id };
   });
 
-  reg("set_raster_layer_visible", "Toggle a raster layer's visibility flag.", { id: z.string().min(1), visible: z.boolean() },
-    (args) => session.rasterStore.setVisible(args.id, args.visible));
+  reg(
+    "set_raster_layer_visible",
+    "Toggle a raster layer's visibility flag.",
+    {
+      id: z.string().min(1).describe("Raster layer ID to update."),
+      visible: z.boolean().describe("True to show the raster layer, false to hide it."),
+    },
+    (args) => session.rasterStore.setVisible(args.id, args.visible),
+  );
 
-  reg("rename_raster_layer", "Rename a raster layer for human reference.", { id: z.string().min(1), name: z.string().min(1) },
-    (args) => session.rasterStore.rename(args.id, args.name));
+  reg(
+    "rename_raster_layer",
+    "Rename a raster layer for human reference.",
+    {
+      id: z.string().min(1).describe("Raster layer ID to rename."),
+      name: z.string().min(1).describe("New display name for the raster layer."),
+    },
+    (args) => session.rasterStore.rename(args.id, args.name),
+  );
 
   reg(
     "render_raster_layer_png",
-    `Decode an explicitly attached raster layer (or a GeoTIFF path supplied in this call) into a PNG preview up to ${MAX_PREVIEW_DIMENSION} pixels per side, subject to a source read budget. Restored project layers must be reattached first. Single-band rasters are auto-stretched to grayscale; multi-band rasters use the first three bands. Returns base64 PNG bytes; pass \`output_path\` to also write to disk.`,
+    `Decode an explicitly attached raster layer (or a GeoTIFF path supplied in this call) into a PNG preview up to ${MAX_PREVIEW_DIMENSION} pixels per side, subject to a source read budget. Restored project layers must be reattached first. Single-band rasters are auto-stretched to grayscale; multi-band rasters use the first three bands. Returns base64 PNG bytes inline when \`output_path\` is omitted, or metadata only by default when \`output_path\` is provided (pass \`include_content: true\` to also include base64).`,
     {
-      id: z.string().optional(), path: z.string().optional(),
-      max_width: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional(),
-      max_height: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional(),
-      output_path: z.string().optional(),
+      id: z.string().optional().describe("Attached raster layer ID to render (mutually optional with path)."),
+      path: z.string().optional().describe("Direct local GeoTIFF file path to render (alternative to id)."),
+      max_width: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional().describe(`Maximum output PNG width in pixels (default ${DEFAULT_RASTER_PREVIEW_DIMENSION}, max ${MAX_PREVIEW_DIMENSION}).`),
+      max_height: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional().describe(`Maximum output PNG height in pixels (default ${DEFAULT_RASTER_PREVIEW_DIMENSION}, max ${MAX_PREVIEW_DIMENSION}).`),
+      output_path: z.string().optional().describe("Optional destination file path to write the rendered PNG to disk."),
+      ...createBinaryExportOptionsSchema("output_path"),
     },
     async (args) => {
       const maxWidth = args.max_width ?? DEFAULT_RASTER_PREVIEW_DIMENSION;
@@ -230,13 +258,21 @@ export function registerRasterTools(server: McpServer, session: CadSession): voi
       }
       if (!filePath) throw new Error("Either `id` or `path` is required");
       const { pngBuffer, width, height, noData, noDataPixelCount } = await decodeGeoTiffToPng(filePath, maxWidth, maxHeight);
+      const payload = buildBinaryExportPayload(pngBuffer, {
+        base64Field: "png_base64",
+        byteLengthField: "byte_length",
+        pathField: "output_path",
+        path: safeOutputPath,
+        includeContent: args.include_content,
+      });
       if (safeOutputPath) {
         await mkdir(path.dirname(safeOutputPath), { recursive: true });
         await writeFile(safeOutputPath, pngBuffer);
       }
       return {
-        mimeType: "image/png", png_base64: pngBuffer.toString("base64"), byte_length: pngBuffer.byteLength,
-        width, height, no_data: noData, nodata_pixel_count: noDataPixelCount, output_path: safeOutputPath,
+        mimeType: "image/png",
+        ...payload,
+        width, height, no_data: noData, nodata_pixel_count: noDataPixelCount,
       };
     },
   );
