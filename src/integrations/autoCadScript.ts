@@ -327,11 +327,25 @@ const AUTOCAD_REQUEST_DISPATCH_BODY = String.raw`  $apps = Get-AutoCadApps
       }
       'entities' {
         $items = New-Object System.Collections.Generic.List[object]
-        foreach ($e in $doc.ModelSpace) {
-          if ($params.layer -and [string]$e.Layer -ne $params.layer) { continue }
-          if ($params.objectName -and [string]$e.ObjectName -ne $params.objectName) { continue }
-          $items.Add([pscustomobject]@{ handle = [string]$e.Handle; objectName = [string]$e.ObjectName; layer = [string]$e.Layer })
-          if ($items.Count -ge $params.limit) { break }
+        $filterLayer = $params.layer
+        $filterObjName = $params.objectName
+        $limit = [int]$params.limit
+        if ($limit -gt 0) {
+          foreach ($e in $doc.ModelSpace) {
+            if ($filterLayer) {
+              $layer = [string]$e.Layer
+              if ($layer -ne $filterLayer) { continue }
+            }
+            if ($filterObjName) {
+              $objName = [string]$e.ObjectName
+              if ($objName -ne $filterObjName) { continue }
+            }
+            $handle = [string]$e.Handle
+            if (-not $filterObjName) { $objName = [string]$e.ObjectName }
+            if (-not $filterLayer) { $layer = [string]$e.Layer }
+            $items.Add([pscustomobject]@{ handle = $handle; objectName = $objName; layer = $layer })
+            if ($items.Count -ge $limit) { break }
+          }
         }
         $result = @($items.ToArray())
       }
