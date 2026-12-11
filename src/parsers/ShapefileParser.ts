@@ -3,7 +3,7 @@ import proj4 from "proj4";
 import * as shapefile from "shapefile";
 import shpwrite from "shp-write";
 import type { Entity2D, ProjectCrs } from "../core/types.js";
-import { buildStoreZip } from "../utils/common.js";
+import { buildStoreZipAsync } from "../utils/common.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { exportEntitiesToGeoJsonWithReport, parseGeoJsonObjectToEntities } from "./GeoJsonParser.js";
 
@@ -409,7 +409,7 @@ export async function exportEntitiesToShapefileZipWithReport(
     const pfx = folder ? `${folder}/${name}` : name;
     zipEntries.push({ name: `${pfx}.shp`, data: shp }, { name: `${pfx}.shx`, data: shx }, { name: `${pfx}.dbf`, data: buildUtf8Dbf(rows) }, { name: `${pfx}.prj`, data: prjBytes }, { name: `${pfx}.cpg`, data: cpgBytes });
   }
-  return { zip: buildStoreZip(zipEntries), exportedIds, skippedIds };
+  return { zip: await buildStoreZipAsync(zipEntries), exportedIds, skippedIds };
 }
 
 export async function exportEntitiesToShapefileZip(entities: readonly Entity2D[], options: ShapefileExportOptions = {}): Promise<Uint8Array> {

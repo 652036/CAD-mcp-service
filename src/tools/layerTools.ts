@@ -11,7 +11,7 @@ export const LAYER_TOOL_NAMES = [
 
 export function registerLayerTools(server: McpServer, session: CadSession): void {
   const { sceneGraph } = session;
-  const nonEmpty = z.string().min(1);
+  const nonEmpty = (description: string) => z.string().min(1).describe(description);
   const idsOnLayer = (name: string) =>
     sceneGraph.listEntities().filter((e) => e.layer === name).map((e) => e.id);
   const run = (fn: () => ToolPayload) => {
@@ -22,7 +22,7 @@ export function registerLayerTools(server: McpServer, session: CadSession): void
     "delete_layer",
     {
       description: "Delete a layer by name. Entities on that layer are reassigned to the default layer 0.",
-      inputSchema: { name: nonEmpty },
+      inputSchema: { name: nonEmpty("Name of the layer to delete.") },
     },
     async ({ name }) => run(() => {
       const moved = idsOnLayer(name);
@@ -38,7 +38,10 @@ export function registerLayerTools(server: McpServer, session: CadSession): void
     "rename_layer",
     {
       description: "Rename an existing layer. Any entities on the old layer are updated to the new layer name.",
-      inputSchema: { old_name: nonEmpty, new_name: nonEmpty },
+      inputSchema: {
+        old_name: nonEmpty("Current name of the layer to rename."),
+        new_name: nonEmpty("New unique name for the layer."),
+      },
     },
     async ({ old_name, new_name }) => run(() => {
       const moved = idsOnLayer(old_name);
@@ -52,7 +55,13 @@ export function registerLayerTools(server: McpServer, session: CadSession): void
 
   server.registerTool(
     "set_layer_visible",
-    { description: "Set whether a layer is visible in previews and listings.", inputSchema: { name: nonEmpty, visible: z.boolean() } },
+    {
+      description: "Set whether a layer is visible in previews and listings.",
+      inputSchema: {
+        name: nonEmpty("Target layer name."),
+        visible: z.boolean().describe("True to show the layer, false to hide it."),
+      },
+    },
     async ({ name, visible }) => run(() => {
       sceneGraph.setLayerVisible(name, visible);
       return { success: true, data: { name, visible } };
@@ -61,7 +70,13 @@ export function registerLayerTools(server: McpServer, session: CadSession): void
 
   server.registerTool(
     "set_layer_locked",
-    { description: "Set whether a layer is locked against editing.", inputSchema: { name: nonEmpty, locked: z.boolean() } },
+    {
+      description: "Set whether a layer is locked against editing.",
+      inputSchema: {
+        name: nonEmpty("Target layer name."),
+        locked: z.boolean().describe("True to lock the layer against edits, false to unlock it."),
+      },
+    },
     async ({ name, locked }) => run(() => {
       sceneGraph.setLayerLocked(name, locked);
       return { success: true, data: { name, locked } };
@@ -72,7 +87,10 @@ export function registerLayerTools(server: McpServer, session: CadSession): void
     "set_layer_color",
     {
       description: "Set or clear a layer display color. Pass an empty string to clear the stored color.",
-      inputSchema: { name: nonEmpty, color: z.string() },
+      inputSchema: {
+        name: nonEmpty("Target layer name."),
+        color: z.string().describe("CSS/hex color string (e.g. #ff0000), or empty string to clear the color."),
+      },
     },
     async ({ name, color }) => run(() => {
       const nextColor = color.trim() === "" ? undefined : color;

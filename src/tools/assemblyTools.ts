@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { access } from "node:fs/promises";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { CadSession } from "../session/index.js";
@@ -7,13 +7,18 @@ import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { getBoundingBox3D } from "../utils/solidMetrics.js";
 import { mcpJson } from "./mcpJson.js";
 
-const idStr = z.string().min(1);
-const optId = idStr.optional();
-const vec3 = z.tuple([z.number(), z.number(), z.number()]);
-const mateRefSchema = {
-  assembly_id: idStr, a: optId, b: optId,
-  face_a: optId, face_b: optId, axis_a: optId, axis_b: optId,
-};
+const reqId = (description: string) => z.string().min(1).describe(description);
+const optId = (description: string) => z.string().min(1).optional().describe(description);
+const vec3 = (description: string) => z.tuple([z.number(), z.number(), z.number()]).describe(description);
+const createMateRefSchema = () => ({
+  assembly_id: reqId("Target assembly ID."),
+  a: optId("First component mate reference (e.g. instanceId or instanceId:face)."),
+  b: optId("Second component mate reference (e.g. instanceId or instanceId:face)."),
+  face_a: optId("Alias for the first component face reference."),
+  face_b: optId("Alias for the second component face reference."),
+  axis_a: optId("Alias for the first component axis reference."),
+  axis_b: optId("Alias for the second component axis reference."),
+});
 
 export const ASSEMBLY_TOOL_NAMES = [
   "create_assembly", "add_component", "remove_component",
@@ -50,7 +55,7 @@ export function registerAssemblyTools(server: McpServer, session: CadSession): v
     extraSchema: T,
     getValue: (args: { [K in keyof T]: z.infer<T[K]> }) => number | undefined,
   ) => {
-    reg(name, description, { ...mateRefSchema, ...extraSchema }, (args) => {
+    reg(name, description, { ...createMateRefSchema(), ...extraSchema }, (args) => {
       const left = (args.a ?? args.face_a ?? args.axis_a) as string | undefined;
       const right = (args.b ?? args.face_b ?? args.axis_b) as string | undefined;
       if (!left || !right) {
@@ -66,18 +71,24 @@ export function registerAssemblyTools(server: McpServer, session: CadSession): v
     });
   };
 
-  reg("create_assembly", "Create an empty assembly.", { name: idStr }, (a) => ({
+  reg("create_assembly", "Create an empty assembly.", { name: reqId("Display name for the new assembly.") }, (a) => ({
     success: true, data: { assembly: assemblies.createAssembly(a.name) },
   }));
 
   reg(
     "add_component",
     "Add an existing scene entity or file component to an assembly.",
-    { assembly_id: idStr, file_path_or_id: idStr, position: vec3, rotation: vec3.optional() },
+    {
+      assembly_id: reqId("Target assembly ID."),
+      file_path_or_id: reqId("Scene entity ID or local component file path."),
+      position: vec3("Initial 3D translation [x, y, z] in mm."),
+      rotation: z.tuple([z.number(), z.number(), z.number()]).optional().describe("Optional Euler rotation [rx, ry, rz] in degrees (defaults to [0, 0, 0])."),
+    },
     async (a) => {
       if (!session.sceneGraph.getEntity(a.file_path_or_id)) {
         const safePath = await resolveAllowedReadPath(a.file_path_or_id, { allowMissing: true });
-        if (!existsSync(safePath)) {
+        const exists = await access(safePath).then(() => true, () => false);
+        if (!exists) {
           return { success: false, error: `Component reference not found in scene or filesystem: ${a.file_path_or_id}` };
         }
       }
@@ -89,7 +100,7 @@ export function registerAssemblyTools(server: McpServer, session: CadSession): v
   reg(
     "remove_component",
     "Remove a component instance from an assembly and cascade-clean associated mates and explode steps.",
-    { assembly_id: idStr, instance_id: idStr },
+    { assembly_id: reqId("Target assembly ID."), instance_id: reqId("Component instance ID to remove.") },
     (a) => assemblies.removeComponent(a.assembly_id, a.instance_id)
       ? { success: true, data: { instance_id: a.instance_id } }
       : { success: false, error: `Component not found in assembly "${a.assembly_id}": ${a.instance_id}`, data: { instance_id: a.instance_id } },
@@ -105,39 +116,53 @@ export function registerAssemblyTools(server: McpServer, session: CadSession): v
   regMate(
     "mate_distance", "distance",
     "Create and solve a distance mate between two component faces, updating the driven component position.",
-    { distance: z.number() }, (a) => a.distance,
+    { distance: z.number().describe("Target separation distance between the two faces in mm.") }, (a) => a.distance,
   );
   regMate(
     "mate_angle", "angle",
     "Create and solve an angle mate (in degrees) between two component faces, updating the driven component rotation.",
-    { angle: z.number() }, (a) => a.angle,
+    { angle: z.number().describe("Target angle between the two faces in degrees.") }, (a) => a.angle,
   );
 
   reg(
     "set_component_flexible",
     "Mark a component as flexible or rigid.",
-    { assembly_id: idStr, instance_id: idStr, flexible: z.boolean() },
+    {
+      assembly_id: reqId("Target assembly ID."),
+      instance_id: reqId("Component instance ID to update."),
+      flexible: z.boolean().describe("True to mark the component flexible, false for rigid."),
+    },
     (a) => ({ success: true, data: { component: assemblies.setComponentFlexible(a.assembly_id, a.instance_id, a.flexible) } }),
   );
 
   reg(
     "create_exploded_view",
     "Create an exploded view definition for an assembly.",
-    { assembly_id: idStr, name: idStr },
+    { assembly_id: reqId("Target assembly ID."), name: reqId("Display name for the exploded view.") },
     (a) => ({ success: true, data: { view: assemblies.createExplodedView(a.assembly_id, a.name) } }),
   );
 
   reg(
     "add_explode_step",
     "Add an explode step to an exploded view.",
-    { assembly_id: idStr, view_id: idStr, component_ids: z.array(idStr).min(1), direction: vec3, distance: z.number().positive() },
+    {
+      assembly_id: reqId("Target assembly ID."),
+      view_id: reqId("Exploded view ID."),
+      component_ids: z.array(z.string().min(1)).min(1).describe("Component instance IDs moved by this explode step."),
+      direction: vec3("3D unit or directional vector [dx, dy, dz] for the explode translation."),
+      distance: z.number().positive().describe("Translation distance along the explode direction in mm."),
+    },
     (a) => ({ success: true, data: { view: assemblies.addExplodeStep(a.assembly_id, a.view_id, a.component_ids, a.direction, a.distance) } }),
   );
 
   reg(
     "animate_explode",
     "Return a simple explode animation plan.",
-    { assembly_id: idStr, view_id: idStr, fps: z.number().int().positive().optional() },
+    {
+      assembly_id: reqId("Target assembly ID."),
+      view_id: reqId("Exploded view ID to animate."),
+      fps: z.number().int().positive().optional().describe("Animation playback frame rate in frames per second (defaults to 24)."),
+    },
     (a) => {
       const assembly = assemblies.getAssembly(a.assembly_id);
       if (!assembly) return { success: false, error: `Assembly not found: ${a.assembly_id}` };

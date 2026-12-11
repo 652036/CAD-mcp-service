@@ -13,7 +13,50 @@ export const lengthUnitSchema = z
   .enum(["mm", "cm", "m", "in", "inch", "ft"])
   .optional();
 
+export const createLengthUnitSchema = (description = "Length unit for coordinates and dimensions (mm, cm, m, in, inch, ft; defaults to mm).") =>
+  z.enum(["mm", "cm", "m", "in", "inch", "ft"]).optional().describe(description);
+
 export const pointSchema = z.object({ x: z.number(), y: z.number() });
+
+export const createPointSchema = (description = "2D point with x and y coordinates.") =>
+  z.object({
+    x: z.number().describe("X coordinate."),
+    y: z.number().describe("Y coordinate."),
+  }).describe(description);
+
+export const createJsonValueSchema = (description?: string) => {
+  const leaf = () => z.union([z.string(), z.number(), z.boolean(), z.null()]);
+  const level1 = () => z.union([
+    z.string(),
+    z.number(),
+    z.boolean(),
+    z.null(),
+    z.array(leaf()),
+    z.record(z.string(), leaf()),
+  ]);
+  const level2 = () => z.union([
+    z.string(),
+    z.number(),
+    z.boolean(),
+    z.null(),
+    z.array(level1()),
+    z.record(z.string(), level1()),
+  ]);
+  const valueSchema = z.union([
+    z.string(),
+    z.number(),
+    z.boolean(),
+    z.null(),
+    z.array(level2()),
+    z.record(z.string(), level2()),
+  ]);
+  return description ? valueSchema.describe(description) : valueSchema;
+};
+
+export const createJsonRecordSchema = (description?: string) => {
+  const recordSchema = z.record(z.string(), createJsonValueSchema());
+  return description ? recordSchema.describe(description) : recordSchema;
+};
 
 export function snapZero(n: number, eps = 1e-12): number {
   return Math.abs(n) < eps ? 0 : n;

@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { SceneGraph } from "../core/SceneGraph.js";
 import type { Entity2D, NewEntity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { assertLayerUnlocked, lengthUnitSchema, pointSchema, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, createLengthUnitSchema, createPointSchema, lengthUnitSchema, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import {
   coordsFromPoints, mirrorPointAcrossLine, normalizeAngle, offsetPolylinePoints,
@@ -209,7 +209,12 @@ export function registerModify2dTools(server: McpServer, session: CadSession): v
     "mirror_2d",
     {
       description: "Create mirrored copies of one or more entities across an axis line.",
-      inputSchema: { entity_ids: z.array(z.string()).min(1), axis_start: pointSchema, axis_end: pointSchema, unit: lengthUnitSchema },
+      inputSchema: {
+        entity_ids: z.array(z.string()).min(1).describe("Entity IDs of 2D entities to mirror."),
+        axis_start: createPointSchema("Start point ({x, y}) of the mirror axis line."),
+        axis_end: createPointSchema("End point ({x, y}) of the mirror axis line."),
+        unit: createLengthUnitSchema("Length unit for axis coordinates (default mm)."),
+      },
     },
     async ({ entity_ids, axis_start, axis_end, unit }) => run(() => {
       const [aStart, aEnd] = [toMmPt(axis_start, unit), toMmPt(axis_end, unit)];
@@ -223,10 +228,12 @@ export function registerModify2dTools(server: McpServer, session: CadSession): v
     {
       description: "Create rectangular array copies using row and column spacing in the current units.",
       inputSchema: {
-        entity_ids: z.array(z.string()).min(1),
-        rows: z.number().int().positive().max(ARRAY_2D_LIMITS.maxDimension),
-        cols: z.number().int().positive().max(ARRAY_2D_LIMITS.maxDimension),
-        dx: z.number(), dy: z.number(), unit: lengthUnitSchema,
+        entity_ids: z.array(z.string()).min(1).describe("Entity IDs of 2D entities to replicate."),
+        rows: z.number().int().positive().max(ARRAY_2D_LIMITS.maxDimension).describe(`Number of rows (1–${ARRAY_2D_LIMITS.maxDimension}).`),
+        cols: z.number().int().positive().max(ARRAY_2D_LIMITS.maxDimension).describe(`Number of columns (1–${ARRAY_2D_LIMITS.maxDimension}).`),
+        dx: z.number().describe("Column spacing along X."),
+        dy: z.number().describe("Row spacing along Y."),
+        unit: createLengthUnitSchema("Length unit for dx and dy spacing (default mm)."),
       },
     },
     async ({ entity_ids, rows, cols, dx, dy, unit }) => run(() => {
@@ -256,9 +263,11 @@ export function registerModify2dTools(server: McpServer, session: CadSession): v
     {
       description: "Create polar array copies around a center. Angle is in radians and includes the source entity.",
       inputSchema: {
-        entity_ids: z.array(z.string()).min(1), center: pointSchema,
-        count: z.number().int().positive().max(ARRAY_2D_LIMITS.maxPolarCount),
-        angle: z.number().optional(), unit: lengthUnitSchema,
+        entity_ids: z.array(z.string()).min(1).describe("Entity IDs of 2D entities to replicate around the center."),
+        center: createPointSchema("Center of rotation ({x, y})."),
+        count: z.number().int().positive().max(ARRAY_2D_LIMITS.maxPolarCount).describe(`Total number of instances including source (1–${ARRAY_2D_LIMITS.maxPolarCount}).`),
+        angle: z.number().optional().describe("Total sweep angle in radians (default 2π)."),
+        unit: createLengthUnitSchema("Length unit for center coordinates (default mm)."),
       },
     },
     async ({ entity_ids, center, count, angle, unit }) => run(() => {
@@ -289,7 +298,12 @@ export function registerModify2dTools(server: McpServer, session: CadSession): v
     "offset",
     {
       description: "Create an offset copy of a supported 2D entity. Use left/right for open curves and inside/outside or inward/outward for closed curves.",
-      inputSchema: { entity_id: z.string().min(1), distance: z.number().positive(), side: offsetSideSchema, unit: lengthUnitSchema },
+      inputSchema: {
+        entity_id: z.string().min(1).describe("Entity ID of the 2D entity to offset."),
+        distance: z.number().positive().describe("Positive offset distance."),
+        side: z.enum(["left", "right", "inside", "outside", "inward", "outward"]).describe("Offset direction: left/right for open curves, inside/outside/inward/outward for closed curves."),
+        unit: createLengthUnitSchema("Length unit for offset distance (default mm)."),
+      },
     },
     async ({ entity_id, distance: dist, side, unit }) => run(() => {
       const entity = sceneGraph.getEntity(entity_id);

@@ -1,0 +1,271 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createCadMcpServer } from "../src/server/CadMcpServer.js";
+import { runConverter } from "../src/tools/ioTools.js";
+import { readFileBounded, readTextFileBounded } from "../src/utils/boundedRead.js";
+
+const execFileAsync = promisify(execFile);
+
+async function withConnectedClient<T>(fn: (client: Client) => Promise<T>): Promise<T> {
+  const server = await createCadMcpServer();
+  const client = new Client({ name: "runtime-hardening-test", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  try {
+    return await fn(client);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+}
+
+function parseToolResult(res: Awaited<ReturnType<Client["callTool"]>>) {
+  const text = (res.content as Array<{ text: string }>)[0].text;
+  return { isError: res.isError, payload: JSON.parse(text) as Record<string, any> };
+}
+
+test("cold get_project_info returns in < 20 ms without initializing OCCT WASM", async () => {
+  const repoRoot = path.resolve(process.cwd());
+  const script = `
+    import { performance } from "node:perf_hooks";
+    import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+    import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+    import { createCadMcpServer } from "./dist/server/CadMcpServer.js";
+    import { getLoadedOcctModuleSync } from "./dist/core/OpenCascadeAdapter.js";
+
+    const server = await createCadMcpServer();
+    const client = new Client({ name: "cold-probe", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await server.connect(st);
+    await client.connect(ct);
+
+    const t0 = performance.now();
+    const res = await client.callTool({ name: "get_project_info", arguments: {} });
+    const elapsedMs = performance.now() - t0;
+    const payload = JSON.parse(res.content[0].text);
+    const loadedSync = getLoadedOcctModuleSync();
+
+    await client.close();
+    await server.close();
+    process.stdout.write(JSON.stringify({ elapsedMs, payload, occtLoaded: loadedSync !== null }));
+  `;
+
+  const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: repoRoot,
+    timeout: 15_000,
+  });
+
+  const parsed = JSON.parse(stdout) as {
+    elapsedMs: number;
+    payload: { success: boolean; data: { geometryBackend: { available: boolean; backend: string; reason?: string } } };
+    occtLoaded: boolean;
+  };
+
+  assert.equal(parsed.payload.success, true);
+  assert.equal(parsed.occtLoaded, false, "get_project_info must not initialize OCCT WASM");
+  assert.equal(parsed.payload.data.geometryBackend.available, false);
+  assert.equal(parsed.payload.data.geometryBackend.backend, "mock");
+  assert.match(parsed.payload.data.geometryBackend.reason ?? "", /not initialized/i);
+  assert.ok(parsed.elapsedMs < 20, `Expected cold get_project_info < 20 ms, got ${parsed.elapsedMs.toFixed(2)} ms`);
+});
+
+test("list_entities supports limit/offset pagination with total_count and has_more", async () => {
+  await withConnectedClient(async (client) => {
+    for (let i = 0; i < 12; i++) {
+      await client.callTool({ name: "create_point", arguments: { x: i, y: i * 2 } });
+    }
+
+    const page1 = parseToolResult(await client.callTool({
+      name: "list_entities",
+      arguments: { limit: 5, offset: 0 },
+    }));
+    assert.equal(page1.isError, undefined);
+    assert.equal(page1.payload.success, true);
+    assert.equal(page1.payload.data.entities.length, 5);
+    assert.equal(page1.payload.data.count, 5);
+    assert.equal(page1.payload.data.total_count, 12);
+    assert.equal(page1.payload.data.limit, 5);
+    assert.equal(page1.payload.data.offset, 0);
+    assert.equal(page1.payload.data.has_more, true);
+
+    const page3 = parseToolResult(await client.callTool({
+      name: "list_entities",
+      arguments: { limit: 5, offset: 10 },
+    }));
+    assert.equal(page3.payload.success, true);
+    assert.equal(page3.payload.data.entities.length, 2);
+    assert.equal(page3.payload.data.total_count, 12);
+    assert.equal(page3.payload.data.has_more, false);
+
+    // Exceeding max limit (1000) is rejected by schema validation
+    const invalid = await client.callTool({
+      name: "list_entities",
+      arguments: { limit: 1001 },
+    });
+    assert.equal(invalid.isError, true);
+  });
+});
+
+test("readFileBounded and import tools reject oversized files", async () => {
+  const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-bounded-read-")));
+  const prevRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  const prevMax = process.env.CAD_MCP_MAX_READ_BYTES;
+  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
+  try {
+    const smallFile = path.join(tmpDir, "small.txt");
+    const largeFile = path.join(tmpDir, "large.dxf");
+    await writeFile(smallFile, "hello", "utf8");
+    await writeFile(largeFile, "x".repeat(256), "utf8");
+
+    const okBuf = await readFileBounded(smallFile, { maxBytes: 64 });
+    assert.equal(okBuf.toString("utf8"), "hello");
+    const okText = await readTextFileBounded(smallFile, { maxBytes: 64 });
+    assert.equal(okText, "hello");
+
+    await assert.rejects(() => readFileBounded(largeFile, { maxBytes: 64 }), /exceeds maximum allowed read limit/i);
+
+    process.env.CAD_MCP_MAX_READ_BYTES = "64";
+    await withConnectedClient(async (client) => {
+      const dxfRes = parseToolResult(await client.callTool({
+        name: "import_dxf",
+        arguments: { path: largeFile },
+      }));
+      assert.equal(dxfRes.isError, true);
+      assert.equal(dxfRes.payload.success, false);
+      assert.match(dxfRes.payload.error, /exceeds maximum allowed read limit/i);
+
+      const projFile = path.join(tmpDir, "large.cad.json");
+      await writeFile(projFile, JSON.stringify({ pad: "y".repeat(200) }), "utf8");
+      const openRes = parseToolResult(await client.callTool({
+        name: "open_project",
+        arguments: { path: projFile },
+      }));
+      assert.equal(openRes.isError, true);
+      assert.equal(openRes.payload.success, false);
+      assert.match(openRes.payload.error, /exceeds maximum allowed read limit/i);
+    });
+  } finally {
+    if (prevRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevRoot;
+    if (prevMax === undefined) delete process.env.CAD_MCP_MAX_READ_BYTES;
+    else process.env.CAD_MCP_MAX_READ_BYTES = prevMax;
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runConverter enforces timeout and caps stdout/stderr output", async () => {
+  const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-converter-test-")));
+  try {
+    const inFile = path.join(tmpDir, "in.dwg");
+    const outFile = path.join(tmpDir, "out.dxf");
+    await writeFile(inFile, "dummy", "utf8");
+
+    const slowScript = path.join(tmpDir, "slow-converter.mjs");
+    await writeFile(slowScript, `#!${process.execPath}\nsetTimeout(() => {}, 10000);\n`, "utf8");
+    await chmod(slowScript, 0o755);
+
+    const t0 = Date.now();
+    await assert.rejects(
+      () => runConverter(slowScript, inFile, outFile, { timeoutMs: 150, killGraceMs: 100 }),
+      /timed out after 150\s*ms/i,
+    );
+    assert.ok(Date.now() - t0 < 5000, "Timed-out converter process should exit promptly");
+
+    const noisyScript = path.join(tmpDir, "noisy-converter.mjs");
+    await writeFile(
+      noisyScript,
+      `#!${process.execPath}\nprocess.stdout.write("A".repeat(20000)); process.stderr.write("B".repeat(20000)); process.exit(1);\n`,
+      "utf8",
+    );
+    await chmod(noisyScript, 0o755);
+
+    await assert.rejects(
+      () => runConverter(noisyScript, inFile, outFile, { timeoutMs: 5000, maxOutputBytes: 256 }),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.ok(msg.length < 1200, `Expected capped converter error output, got length ${msg.length}`);
+        assert.match(msg, /truncated/i);
+        return true;
+      },
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("binary export tools and render_preview_svg default to metadata-only on disk and honor include_content", async () => {
+  const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-binary-bounds-")));
+  const prevRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
+  try {
+    await withConnectedClient(async (client) => {
+      await client.callTool({ name: "create_box", arguments: { width: 10, height: 10, depth: 10 } });
+      await client.callTool({ name: "create_line", arguments: { x1: 0, y1: 0, x2: 20, y2: 20 } });
+
+      // export_3mf disk default vs include_content: true
+      const out3mf = path.join(tmpDir, "model.3mf");
+      const meta3mf = parseToolResult(await client.callTool({
+        name: "export_3mf",
+        arguments: { path: out3mf },
+      }));
+      assert.equal(meta3mf.payload.success, true);
+      assert.equal(meta3mf.payload.data.path, out3mf);
+      assert.equal(meta3mf.payload.data.base64, undefined);
+      assert.equal(meta3mf.payload.data.byte_length, (await readFile(out3mf)).byteLength);
+
+      const full3mf = parseToolResult(await client.callTool({
+        name: "export_3mf",
+        arguments: { path: out3mf, include_content: true },
+      }));
+      assert.equal(full3mf.payload.success, true);
+      assert.equal(typeof full3mf.payload.data.base64, "string");
+
+      // render_preview_svg disk default vs include_content: true
+      const outSvg = path.join(tmpDir, "preview.svg");
+      const metaSvg = parseToolResult(await client.callTool({
+        name: "render_preview_svg",
+        arguments: { path: outSvg },
+      }));
+      assert.equal(metaSvg.payload.success, true);
+      assert.equal(metaSvg.payload.data.path, outSvg);
+      assert.equal(metaSvg.payload.data.svg, undefined);
+      const writtenSvg = await readFile(outSvg, "utf8");
+      assert.ok(writtenSvg.includes("<svg"));
+      assert.equal(metaSvg.payload.data.byte_length, Buffer.byteLength(writtenSvg, "utf8"));
+
+      const fullSvg = parseToolResult(await client.callTool({
+        name: "render_preview_svg",
+        arguments: { path: outSvg, include_content: true },
+      }));
+      assert.equal(fullSvg.payload.success, true);
+      assert.equal(fullSvg.payload.data.svg, writtenSvg);
+
+      // add_component async access check
+      const asmRes = parseToolResult(await client.callTool({
+        name: "create_assembly",
+        arguments: { name: "TestAsm" },
+      }));
+      const asmId = asmRes.payload.data.assembly.id as string;
+      const partPath = path.join(tmpDir, "part.step");
+      await writeFile(partPath, "ISO-10303-21;\nEND-ISO-10303-21;\n", "utf8");
+      const compRes = parseToolResult(await client.callTool({
+        name: "add_component",
+        arguments: { assembly_id: asmId, file_path_or_id: partPath, position: [0, 0, 0] },
+      }));
+      assert.equal(compRes.isError, undefined);
+      assert.equal(compRes.payload.success, true);
+    });
+  } finally {
+    if (prevRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevRoot;
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

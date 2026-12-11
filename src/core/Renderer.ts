@@ -200,6 +200,12 @@ const toSvgPreview = (svg: string) => ({
   mimeType: "image/svg+xml", imageBase64: Buffer.from(svg, "utf8").toString("base64"), svg,
 });
 
+export interface RenderImagePreviewOptions extends RendererOptions {
+  includeSvg?: boolean;
+}
+
+export const MAX_PREVIEW_SVG_BYTES = 4 * 1024 * 1024; // 4 MiB
+
 export class Renderer {
   renderSvg(entities: readonly Entity[], options?: RendererOptions): string {
     const projected: Entity2D[] = [];
@@ -211,7 +217,12 @@ export class Renderer {
     return toSvgPreview(this.renderSvg(entities, options));
   }
 
-  async renderImagePreview(entities: readonly Entity[], width = 512, height = 512, options?: RendererOptions) {
+  async renderImagePreview(
+    entities: readonly Entity[],
+    width = 512,
+    height = 512,
+    options?: RenderImagePreviewOptions,
+  ): Promise<{ mimeType: string; imageBase64: string; svg?: string }> {
     validatePreviewDimensions(width, height);
     const svg = this.renderSvg(entities, options);
     try {
@@ -226,7 +237,9 @@ export class Renderer {
         .flatten({ background: bg })
         .png()
         .toBuffer();
-      return { mimeType: "image/png", imageBase64: png.toString("base64"), svg };
+      return options?.includeSvg === true
+        ? { mimeType: "image/png", imageBase64: png.toString("base64"), svg }
+        : { mimeType: "image/png", imageBase64: png.toString("base64") };
     } catch {
       return toSvgPreview(svg);
     }

@@ -151,8 +151,12 @@ test("export_shapefile and exportEntitiesToShapefileZipWithReport produce byte-i
     assert.deepEqual(toolRes.data.skipped_ids, withReport.skippedIds);
     assert.equal(toolRes.data.skipped_count, 1);
     assert.equal(toolRes.data.bytes, withReport.zip.byteLength);
-    assert.equal(toolRes.data.zip_base64, withReport.zip.toString("base64"));
+    assert.equal(toolRes.data.zip_base64, undefined, "disk export should omit zip_base64 by default");
     assert.deepEqual(await fs.readFile(outPath), withReport.zip);
+
+    const inlineRes = await call("export_shapefile", { path: outPath, include_content: true });
+    assert.equal(inlineRes.success, true);
+    assert.equal(inlineRes.data.zip_base64, withReport.zip.toString("base64"));
   });
 });
 

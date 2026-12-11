@@ -24,7 +24,7 @@ proj4.defs([
   ...cgcs2000Zones(4534, false),
 ]);
 
-const point3dSchema = z.object({ x: z.number(), y: z.number(), z: z.number().optional() });
+const createPoint3dSchema = (desc: string) => z.object({ x: z.number(), y: z.number(), z: z.number().optional() }).describe(desc);
 
 function createReprojector(from: string, to: string) {
   let converter: proj4.Converter | undefined;
@@ -79,7 +79,13 @@ export function registerGisTools(server: McpServer, session: CadSession): void {
   reg(
     "set_project_crs",
     "Set project CRS and optional origin metadata for resource/environment mapping workflows.",
-    { code: z.string().optional(), name: z.string().optional(), wkt: z.string().optional(), units: z.string().optional(), origin: point3dSchema.optional() },
+    {
+      code: z.string().optional().describe("CRS code (e.g., EPSG:4326 or EPSG:4527)."),
+      name: z.string().optional().describe("Human-readable CRS name."),
+      wkt: z.string().optional().describe("Optional Well-Known Text (WKT) CRS definition."),
+      units: z.string().optional().describe("CRS coordinate units (e.g., m, deg)."),
+      origin: createPoint3dSchema("Optional world origin ({x, y, z?}) corresponding to local (0, 0).").optional(),
+    },
     (args) => patchGeo((cur) => ({ ...cur, crs: normalizeProjectCrs(args), origin: args.origin ? normalizeProjectOrigin(args.origin) : cur.origin })),
   );
 
@@ -88,21 +94,29 @@ export function registerGisTools(server: McpServer, session: CadSession): void {
   reg(
     "set_map_extent",
     "Set the current map extent used for paper layout, grids, and exports.",
-    { minX: z.number(), minY: z.number(), maxX: z.number(), maxY: z.number() },
+    {
+      minX: z.number().describe("Minimum X bound of the map extent."),
+      minY: z.number().describe("Minimum Y bound of the map extent."),
+      maxX: z.number().describe("Maximum X bound of the map extent."),
+      maxY: z.number().describe("Maximum Y bound of the map extent."),
+    },
     (args) => patchGeo((cur) => ({ ...cur, extent: normalizeProjectExtent(args) })),
   );
 
   reg(
     "set_drawing_scale",
     "Set a drawing scale factor between local drawing units and world coordinates.",
-    { scale: z.number().positive() },
+    { scale: z.number().positive().describe("Positive scale factor between local drawing units and world coordinates.") },
     (args) => patchGeo((cur) => ({ ...cur, drawingScale: args.scale })),
   );
 
   reg(
     "transform_coords",
     "Transform coordinates between local drawing space and world space using project origin and drawing scale.",
-    { point: point3dSchema, direction: z.enum(["local_to_world", "world_to_local"]) },
+    {
+      point: createPoint3dSchema("Input 2D/3D point ({x, y, z?}) to transform."),
+      direction: z.enum(["local_to_world", "world_to_local"]).describe("Transform direction: local_to_world or world_to_local."),
+    },
     (args) => {
       const georef = session.sceneGraph.getGeoReference();
       return { point: transformBetweenLocalAndWorld(args.point, georef, args.direction), georef };
@@ -112,7 +126,11 @@ export function registerGisTools(server: McpServer, session: CadSession): void {
   reg(
     "reproject_point",
     "Reproject a single point between two CRSes using proj4. `from`/`to` accept EPSG codes (e.g. 'EPSG:4326', '4326') or full proj4 strings. Common CN CRSes (EPSG:4326/3857/4479/4490/4513-4554) are pre-registered.",
-    { from: z.string().min(1), to: z.string().min(1), point: point3dSchema },
+    {
+      from: z.string().min(1).describe("Source CRS code (e.g., EPSG:4326) or proj4 definition string."),
+      to: z.string().min(1).describe("Target CRS code (e.g., EPSG:3857) or proj4 definition string."),
+      point: createPoint3dSchema("Input point ({x, y, z?}) in the source CRS."),
+    },
     (args) => {
       const from = normalizeCrsKey(args.from), to = normalizeCrsKey(args.to);
       return { point: createReprojector(from, to)(args.point), from, to };
@@ -122,7 +140,11 @@ export function registerGisTools(server: McpServer, session: CadSession): void {
   reg(
     "reproject_points",
     "Reproject many points between two CRSes in one call. Same `from`/`to` semantics as reproject_point.",
-    { from: z.string().min(1), to: z.string().min(1), points: z.array(point3dSchema).min(1) },
+    {
+      from: z.string().min(1).describe("Source CRS code (e.g., EPSG:4326) or proj4 definition string."),
+      to: z.string().min(1).describe("Target CRS code (e.g., EPSG:3857) or proj4 definition string."),
+      points: z.array(createPoint3dSchema("Input point ({x, y, z?}) in the source CRS.")).min(1).describe("Non-empty list of points ({x, y, z?}) to reproject."),
+    },
     (args) => {
       const from = normalizeCrsKey(args.from), to = normalizeCrsKey(args.to);
       const points = args.points.map(createReprojector(from, to));
@@ -133,7 +155,10 @@ export function registerGisTools(server: McpServer, session: CadSession): void {
   reg(
     "register_crs_definition",
     "Register a CRS definition with proj4 for later reprojection. `code` can be an EPSG number or a qualified identifier such as 'EPSG:4548' or 'CUSTOM:LOCAL_GRID'. `definition` is a proj4 string.",
-    { code: z.string().min(1), definition: z.string().min(1) },
+    {
+      code: z.string().min(1).describe("CRS identifier (EPSG number/code or qualified key like CUSTOM:LOCAL_GRID)."),
+      definition: z.string().min(1).describe("proj4 definition string for the CRS."),
+    },
     (args) => {
       const code = normalizeCrsKey(args.code);
       if (!isCrsDefinitionKey(code)) {

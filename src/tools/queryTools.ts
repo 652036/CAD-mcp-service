@@ -2,14 +2,21 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Entity, Entity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { DEFAULT_LAYER, hasUnsafePropertyKeyDeep, isUnsafePropertyKey, sanitizeJsonValue, toolError } from "../utils/common.js";
+import {
+  createJsonValueSchema,
+  DEFAULT_LAYER,
+  hasUnsafePropertyKeyDeep,
+  isUnsafePropertyKey,
+  sanitizeJsonValue,
+  toolError,
+} from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { arcSweepAngle, distance, ellipsePerimeter, pointsFromCoords, splineArcLength } from "../utils/math2d.js";
 import { validateTableLayout } from "../utils/tableLimits.js";
 import { mcpJson } from "./mcpJson.js";
 import { computeBBox } from "./preview/svgPreview.js";
 
-const idStr = z.string().min(1);
+const reqId = (description: string) => z.string().min(1).describe(description);
 const isClosedEntity = (e: Entity2D): boolean =>
   e.type === "polygon" ? e.properties?.closed !== false : e.type === "polyline" && e.closed === true;
 const getEntityProp = (e: Entity, prop: string): unknown => {
@@ -101,7 +108,10 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
 
   server.registerTool(
     "get_entity_type",
-    { description: "Get the entity type string for a specific entity id.", inputSchema: { entity_id: idStr } },
+    {
+      description: "Get the entity type string for a specific entity id.",
+      inputSchema: { entity_id: reqId("Entity ID to inspect.") },
+    },
     async ({ entity_id }) => {
       const entity = sceneGraph.getEntity(entity_id);
       return entity
@@ -114,7 +124,10 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
     "find_entities_by_layer",
     {
       description: "Return entities assigned to a specific layer name. Hidden layers are excluded unless include_hidden is true.",
-      inputSchema: { layer_name: idStr, include_hidden: z.boolean().optional() },
+      inputSchema: {
+        layer_name: reqId("Exact layer name to query."),
+        include_hidden: z.boolean().optional().describe("Include entities even if the layer is currently hidden (defaults to false)."),
+      },
     },
     async ({ layer_name, include_hidden }) => {
       const entities = sceneGraph.listEntitiesByLayer(layer_name, include_hidden === true);
@@ -126,7 +139,13 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
     "find_entities_in_region",
     {
       description: "Find entities whose bounding boxes intersect the given region. Hidden layers are excluded unless include_hidden is true.",
-      inputSchema: { x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number(), include_hidden: z.boolean().optional() },
+      inputSchema: {
+        x1: z.number().describe("First corner X coordinate of the search box in mm."),
+        y1: z.number().describe("First corner Y coordinate of the search box in mm."),
+        x2: z.number().describe("Opposite corner X coordinate of the search box in mm."),
+        y2: z.number().describe("Opposite corner Y coordinate of the search box in mm."),
+        include_hidden: z.boolean().optional().describe("Include entities on hidden layers (defaults to false)."),
+      },
     },
     async ({ x1, y1, x2, y2, include_hidden }) => {
       const [minX, maxX, minY, maxY] = [Math.min(x1, x2), Math.max(x1, x2), Math.min(y1, y2), Math.max(y1, y2)];
@@ -142,7 +161,11 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
     "find_entities_by_property",
     {
       description: "Find entities by direct field or property-bag value using exact matching. Hidden layers are excluded unless include_hidden is true.",
-      inputSchema: { property: idStr, value: z.unknown(), include_hidden: z.boolean().optional() },
+      inputSchema: {
+        property: reqId("Direct entity field name or custom property-bag key to match."),
+        value: createJsonValueSchema("Exact JSON value to match against the property (string, number, boolean, null, array, or object)."),
+        include_hidden: z.boolean().optional().describe("Include entities on hidden layers (defaults to false)."),
+      },
     },
     async ({ property, value, include_hidden }) => {
       const includeHidden = include_hidden === true;
@@ -160,7 +183,10 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
     "get_bounding_box",
     {
       description: "Compute a bounding box for all visible entities or a selected subset. Hidden layers are excluded unless include_hidden is true.",
-      inputSchema: { entity_ids: z.array(z.string()).optional(), include_hidden: z.boolean().optional() },
+      inputSchema: {
+        entity_ids: z.array(z.string()).optional().describe("Optional subset of entity IDs to compute bounds for."),
+        include_hidden: z.boolean().optional().describe("Include entities on hidden layers (defaults to false)."),
+      },
     },
     async ({ entity_ids, include_hidden }) => {
       const includeHidden = include_hidden === true;
@@ -177,7 +203,10 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
 
   server.registerTool(
     "get_curve_length",
-    { description: "Measure length or perimeter for a 2D entity in internal millimetres.", inputSchema: { entity_id: idStr } },
+    {
+      description: "Measure length or perimeter for a 2D entity in internal millimetres.",
+      inputSchema: { entity_id: reqId("Entity ID of the 2D curve to measure.") },
+    },
     async ({ entity_id }) => {
       const entity = sceneGraph.getEntity(entity_id);
       if (!entity) return mcpJson({ success: false, error: `Entity not found: ${entity_id}` });
@@ -190,7 +219,11 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
     "set_entity_property",
     {
       description: "Set a mutable entity field (`layer`, `coords`, `closed`, `properties`) or a custom property-bag value. Reserved fields id and type cannot be changed.",
-      inputSchema: { entity_id: idStr, property: idStr, value: z.unknown() },
+      inputSchema: {
+        entity_id: reqId("Entity ID to modify."),
+        property: reqId("Mutable field name (layer, coords, closed, properties) or custom property key."),
+        value: createJsonValueSchema("New JSON value to assign to the property (string, number, boolean, null, array, or object)."),
+      },
     },
     async ({ entity_id, property, value }) => {
       try {
@@ -244,16 +277,19 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
     },
   );
 
-  for (const [name, prop] of [
-    ["set_entity_color", "color"],
-    ["set_entity_linetype", "linetype"],
-    ["set_entity_lineweight", "lineweight"],
+  for (const [name, prop, propDesc] of [
+    ["set_entity_color", "color", "CSS/hex color string to apply (e.g. #ff0000)."],
+    ["set_entity_linetype", "linetype", "Linetype name to apply (e.g. CONTINUOUS, DASHED, CENTER)."],
+    ["set_entity_lineweight", "lineweight", "Non-negative lineweight value in mm (e.g. 0.35)."],
   ] as const) {
     server.registerTool(
       name,
       {
         description: `Set entity ${prop} display metadata on one or more entities.`,
-        inputSchema: { entity_ids: z.array(z.string()).min(1), [prop]: prop === "lineweight" ? z.number().nonnegative() : idStr },
+        inputSchema: {
+          entity_ids: z.array(z.string()).min(1).describe("Entity IDs to update."),
+          [prop]: prop === "lineweight" ? z.number().nonnegative().describe(propDesc) : reqId(propDesc),
+        },
       },
       async (args) => {
         try {

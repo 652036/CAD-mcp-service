@@ -105,7 +105,7 @@ test("export_dxf counts actual selected records and identifies unsupported/missi
     ]);
     assert.ok(warnings.length);
     assert.equal(data.byte_length, Buffer.byteLength(data.dxf, "utf8"));
-    assert.equal(data.dxf, Buffer.from(data.dxf_base64, "base64").toString("utf8"));
+    assert.equal(data.dxf_base64, undefined, "default inline export_dxf should emit utf8 only");
     assert.deepEqual(parse(data.dxf).entities.map(({ type }) => type), ["TEXT", "MTEXT"]);
 
     const base64Only = (await call("export_dxf", { entity_ids: [text, mtext], encoding: "base64" })).data;

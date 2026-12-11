@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { access, lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { readTextFileBounded } from "../utils/boundedRead.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { parseProjectFileJson } from "./codec.js";
@@ -9,7 +10,7 @@ import type { CadProjectFileV1 } from "./format.js";
 
 export async function readProjectFile(path: string): Promise<CadProjectFileV1> {
   const safePath = await resolveAllowedReadPath(path);
-  const body = await readFile(safePath, "utf8");
+  const body = await readTextFileBounded(safePath, { label: "Project file" });
   return parseProjectFileJson(body);
 }
 

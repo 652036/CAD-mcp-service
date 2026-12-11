@@ -1,11 +1,21 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { CadSession } from "../session/index.js";
-import { ensureLayerForCreate, lengthUnitSchema, pointSchema, toolError } from "../utils/common.js";
+import {
+  createJsonRecordSchema,
+  createLengthUnitSchema,
+  createPointSchema,
+  ensureLayerForCreate,
+  toolError,
+} from "../utils/common.js";
 import { mcpJson } from "./mcpJson.js";
 import { normalizeLengthUnit, toMillimetres, type LengthUnit } from "./units.js";
 
-const commonMeta = { layer: z.string().optional(), unit: lengthUnitSchema, attributes: z.record(z.string(), z.unknown()).optional() };
+const createCommonMeta = () => ({
+  layer: z.string().optional().describe('Target layer name (created if missing; defaults to "0").'),
+  unit: createLengthUnitSchema(),
+  attributes: createJsonRecordSchema("Optional domain-specific key-value attributes stored on the entity.").optional(),
+});
 
 function domainProperties(kind: string, base: Record<string, unknown>, attributes?: Record<string, unknown>): Record<string, unknown> {
   const result: Record<string, unknown> = { ...(attributes ?? {}) };
@@ -58,7 +68,13 @@ export function registerFieldSurveyTools(server: McpServer, session: CadSession)
   regCreate(
     "create_sampling_point",
     "Create a resource/environment sampling point with optional label, elevation, and attribute metadata.",
-    { x: z.number(), y: z.number(), label: z.string().optional(), elevation: z.number().optional(), ...commonMeta },
+    {
+      x: z.number().describe("Sampling point X / easting coordinate."),
+      y: z.number().describe("Sampling point Y / northing coordinate."),
+      label: z.string().optional().describe("Optional display label or sample code."),
+      elevation: z.number().optional().describe("Optional ground or sample elevation value."),
+      ...createCommonMeta(),
+    },
     (a, u, layer, sourceUnit) => session.sceneGraph.createPoint([toMillimetres(a.x, u), toMillimetres(a.y, u)], {
       layer, properties: domainProperties("sampling_point", { label: a.label, elevation: a.elevation, sourceUnit }, a.attributes),
     }),
@@ -68,8 +84,13 @@ export function registerFieldSurveyTools(server: McpServer, session: CadSession)
     "create_monitoring_well",
     "Create a monitoring well point with optional depth and screened interval metadata.",
     {
-      x: z.number(), y: z.number(), well_id: z.string().optional(),
-      depth: z.number().optional(), screen_from: z.number().optional(), screen_to: z.number().optional(), ...commonMeta,
+      x: z.number().describe("Monitoring well X / easting coordinate."),
+      y: z.number().describe("Monitoring well Y / northing coordinate."),
+      well_id: z.string().optional().describe("Optional monitoring well identifier."),
+      depth: z.number().optional().describe("Optional total well depth (non-negative)."),
+      screen_from: z.number().optional().describe("Optional top depth of screened interval (non-negative, < screen_to)."),
+      screen_to: z.number().optional().describe("Optional bottom depth of screened interval (non-negative, <= depth)."),
+      ...createCommonMeta(),
     },
     (a, u, layer, sourceUnit) => {
       validateWellDepthAndScreen(a);
@@ -87,7 +108,11 @@ export function registerFieldSurveyTools(server: McpServer, session: CadSession)
   regCreate(
     "create_profile_line",
     "Create a profile line used for section sampling and resource/environment transects.",
-    { points: z.array(pointSchema).min(2), name: z.string().optional(), ...commonMeta },
+    {
+      points: z.array(createPointSchema("Profile vertex.")).min(2).describe("Ordered vertices along the profile transect (at least 2 points)."),
+      name: z.string().optional().describe("Optional display name for the profile line."),
+      ...createCommonMeta(),
+    },
     (a, u, layer, sourceUnit) => session.sceneGraph.createPolyline(toCoords(a.points, u), {
       layer, closed: false, properties: domainProperties("profile_line", { name: a.name, sourceUnit }, a.attributes),
     }),
@@ -96,7 +121,11 @@ export function registerFieldSurveyTools(server: McpServer, session: CadSession)
   regCreate(
     "create_boundary_polygon",
     "Create a study boundary or management zone polygon with domain metadata.",
-    { points: z.array(pointSchema).min(3), name: z.string().optional(), ...commonMeta },
+    {
+      points: z.array(createPointSchema("Boundary vertex.")).min(3).describe("Ordered boundary polygon vertices (at least 3 points)."),
+      name: z.string().optional().describe("Optional display name for the boundary polygon."),
+      ...createCommonMeta(),
+    },
     (a, u, layer, sourceUnit) => session.sceneGraph.createPolygon(toCoords(a.points, u), {
       layer, properties: domainProperties("boundary_polygon", { name: a.name, closed: true, sourceUnit }, a.attributes),
     }),
@@ -106,7 +135,7 @@ export function registerFieldSurveyTools(server: McpServer, session: CadSession)
     "list_entities_by_domain_kind",
     {
       description: "List entities tagged with a domain kind such as sampling_point, monitoring_well, or profile_line.",
-      inputSchema: { kind: z.string().min(1) },
+      inputSchema: { kind: z.string().min(1).describe("Domain kind tag to filter entities by (e.g. sampling_point, monitoring_well, profile_line, boundary_polygon).") },
     },
     async (args) => {
       const entities = session.sceneGraph.listEntities().filter((e) => e.properties?.kind === args.kind);

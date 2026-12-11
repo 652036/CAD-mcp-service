@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Entity, Entity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { isUnsafePropertyKey, lengthUnitSchema, toolError } from "../utils/common.js";
+import { createLengthUnitSchema, isUnsafePropertyKey, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import {
   computeCutFillVolumeFromSamples, computeGridSurfaceVolume, computeSectionArea,
@@ -64,9 +64,9 @@ export function registerTerrainAnalysisTools(server: McpServer, session: CadSess
     "measure_polygon_area_stats",
     "Summarize polygonal area by entity, optionally grouped by a property field for study zones.",
     {
-      entity_ids: z.array(z.string()).min(1).max(POLYGON_AREA_LIMITS.maxPolygonBatchEntities),
-      group_by: z.string().optional(),
-      unit: lengthUnitSchema,
+      entity_ids: z.array(z.string()).min(1).max(POLYGON_AREA_LIMITS.maxPolygonBatchEntities).describe(`Closed 2D entity IDs to measure (1–${POLYGON_AREA_LIMITS.maxPolygonBatchEntities}).`),
+      group_by: z.string().optional().describe("Optional entity property key used to group area totals."),
+      unit: createLengthUnitSchema("Length unit for area output (inferred from entities or default mm)."),
     },
     (args) => {
       if (args.entity_ids.length > POLYGON_AREA_LIMITS.maxPolygonBatchEntities) {
@@ -117,7 +117,10 @@ export function registerTerrainAnalysisTools(server: McpServer, session: CadSess
   reg(
     "measure_profile_length",
     "Measure the length of a profile line or transect.",
-    { profile_line_id: z.string().min(1), unit: lengthUnitSchema },
+    {
+      profile_line_id: z.string().min(1).describe("Entity ID of the profile line or polyline."),
+      unit: createLengthUnitSchema("Length unit for output length (inferred or default mm)."),
+    },
     (args) => {
       const entity = getEntity2D(session, args.profile_line_id);
       const unit = resolveUniformUnit(args.unit, [entity], false);
@@ -129,8 +132,11 @@ export function registerTerrainAnalysisTools(server: McpServer, session: CadSess
     "compute_section_area",
     "Sample elevated points along a profile line and compute the section area against a baseline elevation.",
     {
-      profile_line_id: z.string().min(1), sample_point_ids: z.array(z.string()).optional(),
-      baseline_elevation: z.number(), max_offset: z.number().nonnegative().optional(), unit: lengthUnitSchema,
+      profile_line_id: z.string().min(1).describe("Entity ID of the profile line or polyline."),
+      sample_point_ids: z.array(z.string()).optional().describe("Optional subset of elevated point entity IDs to sample (defaults to all points)."),
+      baseline_elevation: z.number().describe("Reference baseline elevation for section area integration."),
+      max_offset: z.number().nonnegative().optional().describe("Optional maximum perpendicular distance from the profile line to include points."),
+      unit: createLengthUnitSchema("Length unit for station, offset, and area output (inferred or default mm)."),
     },
     (args) => {
       const profile = getEntity2D(session, args.profile_line_id);
@@ -160,7 +166,12 @@ export function registerTerrainAnalysisTools(server: McpServer, session: CadSess
   reg(
     "compute_cut_fill_volume",
     "Estimate cut/fill volume inside a polygon, rectangle, or circle boundary from enclosed elevated sample points and a base elevation.",
-    { boundary_id: z.string().min(1), sample_point_ids: z.array(z.string()).optional(), base_elevation: z.number(), unit: lengthUnitSchema },
+    {
+      boundary_id: z.string().min(1).describe("Entity ID of the enclosing 2D polygon, rectangle, or circle boundary."),
+      sample_point_ids: z.array(z.string()).optional().describe("Optional subset of elevated point entity IDs (defaults to all points)."),
+      base_elevation: z.number().describe("Reference datum elevation for cut/fill volume calculation."),
+      unit: createLengthUnitSchema("Length unit for area, elevation, and volume output (inferred or default mm)."),
+    },
     (args) => {
       const boundary = getEntity2D(session, args.boundary_id);
       const points = selectEntitiesInsidePolygon(boundary, getPointEntitiesByIds(session, args.sample_point_ids));
@@ -189,7 +200,11 @@ export function registerTerrainAnalysisTools(server: McpServer, session: CadSess
   reg(
     "compute_grid_surface_volume",
     "Estimate surface volume from elevated point samples and a representative cell area.",
-    { sample_point_ids: z.array(z.string()).optional(), cell_area: z.number().positive(), base_elevation: z.number() },
+    {
+      sample_point_ids: z.array(z.string()).optional().describe("Optional subset of elevated point entity IDs (defaults to all points)."),
+      cell_area: z.number().positive().describe("Representative area per grid cell."),
+      base_elevation: z.number().describe("Reference datum elevation for volume calculation."),
+    },
     (args) => mcpJson({ success: true, data: computeGridSurfaceVolume(getPointEntitiesByIds(session, args.sample_point_ids), args.cell_area, args.base_elevation) }),
   );
 }

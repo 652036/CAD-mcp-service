@@ -7,7 +7,7 @@ import { is3dEntity } from "../utils/entityKinds.js";
 import { getBoundingBox3D, type SolidTopologyData } from "../utils/solidMetrics.js";
 import { mcpJson } from "./mcpJson.js";
 
-const idStr = z.string().min(1);
+const reqId = (description: string) => z.string().min(1).describe(description);
 
 export const TOPOLOGY_TOOL_NAMES = [
   "get_face_normal", "get_edge_list", "get_face_list", "get_vertex_list", "get_topology",
@@ -26,7 +26,7 @@ export function registerTopologyTools(server: McpServer, session: CadSession): v
   ) => {
     (server.registerTool as Function)(
       name,
-      { description, inputSchema: { solid_id: idStr, ...extraSchema } },
+      { description, inputSchema: { solid_id: reqId("Target 3D solid entity ID."), ...extraSchema } },
       async (args: unknown) => {
         try {
           const typed = args as { solid_id: string } & { [K in keyof T]: z.infer<T[K]> };
@@ -46,7 +46,7 @@ export function registerTopologyTools(server: McpServer, session: CadSession): v
   regTopo(
     "get_face_normal",
     "Return the outward unit normal vector for a valid face ID on a 3D solid.",
-    { face_id: idStr },
+    { face_id: reqId("Face identifier on the 3D solid (from get_face_list or get_topology).") },
     (solid, topo, { face_id }) => {
       const face = topo.faces.find((item) => item.id === face_id);
       if (!face) {

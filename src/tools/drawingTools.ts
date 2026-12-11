@@ -14,12 +14,17 @@ import {
   type RendererOptions,
 } from "../core/Renderer.js";
 import type { CadSession } from "../session/index.js";
-import { DEFAULT_LAYER, escapeXml, FONT_FAMILY, getLayerColorMap, pointSchema, toolError } from "../utils/common.js";
+import { createPointSchema, DEFAULT_LAYER, escapeXml, FONT_FAMILY, getLayerColorMap, toolError } from "../utils/common.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { buildPdfFromSvg } from "../utils/pdfWriter.js";
 import { TABLE_RENDER_LIMITS } from "../utils/tableLimits.js";
 import { computeBBox, entitiesToSvg, validateAggregateTableRenderBudgets, type BBox } from "./preview/svgPreview.js";
-import { buildTextExportPayload, inlineExportOptionsSchema } from "./exportPayload.js";
+import {
+  buildBinaryExportPayload,
+  buildTextExportPayload,
+  createBinaryExportOptionsSchema,
+  createInlineExportOptionsSchema,
+} from "./exportPayload.js";
 import { mcpJson } from "./mcpJson.js";
 
 export const MAX_COMPOSITE_SVG_BYTES = TABLE_RENDER_LIMITS.maxSvgBytes;
@@ -347,8 +352,14 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
   };
 
   reg("create_viewport", "Create a viewport entity with optional clipping bounds.", {
-    name: z.string(), view_type: z.string(),
-    bounds: z.object({ x: z.number(), y: z.number(), width: z.number().positive(), height: z.number().positive() }).optional(),
+    name: z.string().describe("Display name for the viewport."),
+    view_type: z.string().describe("Projection view type (e.g. top, front, isometric)."),
+    bounds: z.object({
+      x: z.number().describe("Lower-left X coordinate in mm."),
+      y: z.number().describe("Lower-left Y coordinate in mm."),
+      width: z.number().positive().describe("Viewport width in mm."),
+      height: z.number().positive().describe("Viewport height in mm."),
+    }).optional().describe("Optional clipping bounds in drawing coordinates."),
   }, (a) => ({
     success: true,
     entity_ids: [session.sceneGraph.addEntity({
@@ -359,22 +370,31 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
   }));
 
   reg("set_view_standard", "Store active drawing projection standard (e.g. first_angle, third_angle, ISO, ANSI) applied during rendering and projection.",
-    { view_name: z.string() },
+    { view_name: z.string().describe("Projection standard name (e.g. first_angle, third_angle, ISO, ANSI).") },
     (a) => { session.parametricEngine.setParameter("view_standard", a.view_name); return { success: true, data: { view_standard: a.view_name } }; });
 
   reg("set_visual_style", "Store active visual style (e.g. wireframe, hidden, shaded, conceptual) applied during SVG/PNG rendering.",
-    { style: z.string() },
+    { style: z.string().describe("Visual style name (e.g. wireframe, hidden, shaded, conceptual).") },
     (a) => { session.parametricEngine.setParameter("visual_style", a.style); return { success: true, data: { visual_style: a.style } }; });
 
-  reg("create_drawing", "Create a drawing sheet.", { name: z.string(), template: optStr },
+  reg("create_drawing", "Create a drawing sheet.", {
+    name: z.string().describe("Display name for the new drawing sheet."),
+    template: z.string().optional().describe("Optional drawing template name or identifier."),
+  },
     (a) => ({ success: true, data: { drawing: session.drawingManager.createDrawing(a.name, a.template) } }));
 
-  const viewSchema = {
-    drawing_id: idStr, solid_id: optStr, parent_view_id: optStr, view_type: optStr,
-    scale: z.number().positive().optional(), position: pointSchema.optional(),
-    cut_line: z.array(pointSchema).optional(), center: pointSchema.optional(), direction: optStr,
-    compact_snapshot: z.boolean().optional(),
-  };
+  const createViewSchema = () => ({
+    drawing_id: z.string().min(1).describe("Target drawing sheet ID."),
+    solid_id: z.string().optional().describe("Optional 3D solid or entity ID to project in this view."),
+    parent_view_id: z.string().optional().describe("Optional parent view ID to derive this projected view from."),
+    view_type: z.string().optional().describe("Projection orientation (e.g. front, top, right, isometric)."),
+    scale: z.number().positive().optional().describe("Drawing view scale factor (defaults to 1)."),
+    position: createPointSchema("View placement origin on the drawing sheet in mm.").optional(),
+    cut_line: z.array(createPointSchema("Section cut-line vertex.")).optional().describe("Section cut line points for section views."),
+    center: createPointSchema("Detail view center point.").optional(),
+    direction: z.string().optional().describe("Projection direction vector or label for auxiliary views."),
+    compact_snapshot: z.boolean().optional().describe("Store compact digests instead of full per-entity geometry snapshots."),
+  });
   const viewSpecs: Array<[string, (a: Record<string, unknown>) => Record<string, unknown>]> = [
     ["add_view", (a) => ({ viewType: a.view_type ?? "front" })],
     ["add_section_view", (a) => ({ cutLine: a.cut_line, viewKind: "section" })],
@@ -382,7 +402,7 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
     ["add_auxiliary_view", (a) => ({ direction: a.direction, viewKind: "auxiliary" })],
   ];
   for (const [name, buildOptions] of viewSpecs) {
-    reg(name, "Add a view with a projected 2D geometry snapshot. Set `compact_snapshot` to store digests in place of per-entity geometry.", viewSchema, (args) => {
+    reg(name, "Add a view with a projected 2D geometry snapshot. Set `compact_snapshot` to store digests in place of per-entity geometry.", createViewSchema(), (args) => {
       const drawing = requireDrawing(args.drawing_id);
       if (drawing.views.length >= MAX_DRAWING_VIEWS) {
         throw new Error(`Drawing "${drawing.id}" exceeds maximum view limit (${MAX_DRAWING_VIEWS})`);
@@ -406,7 +426,8 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
   }
 
   reg("update_drawing_views", "Recompute drawing views from the current scene. Set `compact_snapshot` to store digests in place of per-entity geometry.", {
-    drawing_id: idStr, compact_snapshot: z.boolean().optional(),
+    drawing_id: z.string().min(1).describe("Drawing sheet ID whose views will be refreshed."),
+    compact_snapshot: z.boolean().optional().describe("Store compact digests instead of full per-entity geometry snapshots."),
   }, (args) => {
     const existing = requireDrawing(args.drawing_id);
     const visibleScene = getVisibleEntities(session);
@@ -428,12 +449,13 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
     return { success: true, data: { drawing } };
   });
 
-  reg("render_preview", "Render current visible scene or selected entities to a base64 PNG/SVG payload using the requested view projection and active visual style.",
+  reg("render_preview", "Render current visible scene or selected entities to a base64 PNG/SVG payload using the requested view projection and active visual style. Omits raw SVG when PNG rendering succeeds unless `include_svg: true` is passed.",
     {
-      entity_ids: z.array(z.string()).optional(),
-      view: optStr,
-      width: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional(),
-      height: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional(),
+      entity_ids: z.array(z.string()).optional().describe("Optional subset of entity IDs to render (defaults to all visible entities)."),
+      view: z.string().optional().describe('Projection view (e.g. "top", "front", "isometric"; defaults to "isometric").'),
+      width: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional().describe(`Output image width in pixels (default 512, max ${MAX_PREVIEW_DIMENSION}).`),
+      height: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional().describe(`Output image height in pixels (default 512, max ${MAX_PREVIEW_DIMENSION}).`),
+      include_svg: z.boolean().optional().describe("Include the intermediate raw SVG string alongside the PNG Base64 payload (defaults to false)."),
     },
     async (args) => {
       const [view, width, height] = [args.view ?? "isometric", args.width ?? 512, args.height ?? 512];
@@ -442,12 +464,23 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
         throw new Error(`Invalid preview dimensions: ${width}x${height} exceeds maximum pixel count ${MAX_PREVIEW_PIXELS}`);
       }
       const opts = getSessionRenderOptions(session, { view });
-      const preview = await session.renderer.renderImagePreview(getVisibleEntities(session, args.entity_ids), width, height, opts);
+      const preview = await session.renderer.renderImagePreview(
+        getVisibleEntities(session, args.entity_ids),
+        width,
+        height,
+        { ...opts, includeSvg: args.include_svg },
+      );
       return { success: true, data: { ...preview, view, visual_style: opts.visualStyle, view_standard: opts.viewStandard, width, height } };
     });
 
-  reg("generate_pdf", "Generate a valid PDF for a drawing with sheet-matched MediaBox, rendered geometry/annotations, and CJK support.",
-    { drawing_id: idStr, paper_size: z.string(), scale: z.number().optional(), path: optStr },
+  reg("generate_pdf", "Generate a valid PDF for a drawing with sheet-matched MediaBox, rendered geometry/annotations, and CJK support. Returns metadata only by default when `path` is provided (pass `include_content: true` to also return `pdf_base64`).",
+    {
+      drawing_id: z.string().min(1).describe("Drawing sheet ID to export as PDF."),
+      paper_size: z.string().describe("Target paper size (e.g. A4, A3, A2, A1, A0, Letter)."),
+      scale: z.number().optional().describe("Optional override scale factor for drawing views."),
+      path: z.string().optional().describe("Optional destination file path to write the PDF file to disk."),
+      ...createBinaryExportOptionsSchema("path"),
+    },
     async (args) => {
       const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
       const drawing = requireDrawing(args.drawing_id);
@@ -466,15 +499,27 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
       return {
         success: true,
         data: {
-          pdf_base64: pdfBuffer.toString("base64"), byte_length: pdfBuffer.byteLength, paper_size: sheetSize,
-          path: safePath, rendered_views: comp.viewSummaries,
-          rendered_entity_count: comp.renderedEntityCount, annotation_count: comp.annotationCount,
+          ...buildBinaryExportPayload(pdfBuffer, {
+            base64Field: "pdf_base64",
+            byteLengthField: "byte_length",
+            pathField: "path",
+            path: safePath,
+            includeContent: args.include_content,
+          }),
+          paper_size: sheetSize,
+          rendered_views: comp.viewSummaries,
+          rendered_entity_count: comp.renderedEntityCount,
+          annotation_count: comp.annotationCount,
         },
       };
     });
 
-  reg("generate_svg", "Generate SVG for visible selected entities or the full visible scene, with optional viewport clipping. Returns UTF-8 and Base64 by default. Use `encoding` to select a single format.",
-    { entity_ids: z.array(z.string()).optional(), viewport: optStr, ...inlineExportOptionsSchema },
+  reg("generate_svg", "Generate SVG for visible selected entities or the full visible scene, with optional viewport clipping. Returns UTF-8 by default. Use `encoding` to select \"base64\" or \"both\".",
+    {
+      entity_ids: z.array(z.string()).optional().describe("Optional subset of entity IDs to include in the SVG."),
+      viewport: z.string().optional().describe("Optional viewport entity ID, viewport name, or clipping rectangle."),
+      ...createInlineExportOptionsSchema(),
+    },
     (args) => {
       const vpSpec = resolveViewportSpec(session, args.viewport);
       const entities = getVisibleEntities(session, args.entity_ids).filter(

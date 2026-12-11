@@ -33,6 +33,7 @@ const CXA_POLYFILL =
 
 let sharedInitPromise: Promise<OpenCascadeStatus> | null = null;
 let sharedModule: OpenCascadeModule | null = null;
+let sharedCachedStatus: OpenCascadeStatus | null = null;
 let sharedAdapterInstance: OpenCascadeAdapter | null = null;
 
 export const getSharedOpenCascadeAdapter = (): OpenCascadeAdapter => (sharedAdapterInstance ??= new OpenCascadeAdapter());
@@ -40,6 +41,7 @@ export const getLoadedOcctModuleSync = (): OpenCascadeModule | null => sharedMod
 export function resetSharedOpenCascadeAdapter(): void {
   sharedInitPromise = null;
   sharedModule = null;
+  sharedCachedStatus = null;
   sharedAdapterInstance?.reset();
 }
 export function isOcctWasmFatalError(err: unknown): boolean {
@@ -51,21 +53,49 @@ export class OpenCascadeAdapter {
   private readonly useSharedCache: boolean;
   private initPromise: Promise<OpenCascadeStatus> | null = null;
   private module: OpenCascadeModule | null = null;
+  private cachedStatus: OpenCascadeStatus | null = null;
 
   constructor(private readonly deps: OpenCascadeAdapterDependencies = {}) {
     this.useSharedCache = Object.keys(deps).length === 0;
     if (this.useSharedCache && sharedModule) this.module = sharedModule;
+    if (this.useSharedCache && sharedCachedStatus) this.cachedStatus = sharedCachedStatus;
   }
 
   async getStatus(): Promise<OpenCascadeStatus> {
-    if (!this.useSharedCache) return (this.initPromise ??= this.initialize());
+    if (!this.useSharedCache) {
+      this.initPromise ??= this.initialize().then((status) => {
+        this.cachedStatus = status;
+        return status;
+      });
+      return this.initPromise;
+    }
     sharedInitPromise ??= this.initialize().then((status) => {
       if (status.available && this.module) sharedModule = this.module;
+      sharedCachedStatus = status;
       return status;
     });
     const status = await sharedInitPromise;
     if (sharedModule) this.module = sharedModule;
+    this.cachedStatus = status;
     return status;
+  }
+
+  getCachedStatus(): OpenCascadeStatus {
+    if (this.useSharedCache && sharedCachedStatus) {
+      this.cachedStatus = sharedCachedStatus;
+      return sharedCachedStatus;
+    }
+    if (this.cachedStatus) return this.cachedStatus;
+    const loaded = this.getLoadedModule();
+    if (loaded) {
+      const v = (loaded as { OCC_VERSION_COMPLETE?: unknown }).OCC_VERSION_COMPLETE;
+      return { backend: "occt", available: true, version: typeof v === "string" ? v : undefined };
+    }
+    return {
+      backend: "mock",
+      available: false,
+      reason: "OpenCascade WASM backend not initialized yet (lazy-loaded on first 3D OCCT operation or geometry_backend_status call).",
+    };
   }
 
   getLoadedModule(): OpenCascadeModule | null {
@@ -76,7 +106,8 @@ export class OpenCascadeAdapter {
   reset(): void {
     this.initPromise = null;
     this.module = null;
-    if (this.useSharedCache) { sharedInitPromise = null; sharedModule = null; }
+    this.cachedStatus = null;
+    if (this.useSharedCache) { sharedInitPromise = null; sharedModule = null; sharedCachedStatus = null; }
   }
 
   private async initialize(): Promise<OpenCascadeStatus> {

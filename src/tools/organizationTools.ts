@@ -3,13 +3,13 @@ import { z } from "zod";
 import type { SceneGraph } from "../core/SceneGraph.js";
 import type { Entity, Entity2D, NewEntity, NewEntity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { assertLayerUnlocked, DEFAULT_LAYER, isUnsafePropertyKey, pointSchema, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, createPointSchema, DEFAULT_LAYER, isUnsafePropertyKey, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { mcpJson, type ToolPayload } from "./mcpJson.js";
 import { rotateEntity2D, translateEntity2D } from "./modify2dTools.js";
 
-const idStr = z.string().min(1);
-const point3dSchema = z.object({ x: z.number(), y: z.number(), z: z.number().optional() });
+const reqId = (desc: string) => z.string().min(1).describe(desc);
+const createPoint3dSchema = (desc: string) => z.object({ x: z.number(), y: z.number(), z: z.number().optional() }).describe(desc);
 
 function scaleEntity2DOrigin(entity: Entity2D, s: number): NewEntity2D {
   const { id: _id, ...base } = entity;
@@ -76,7 +76,11 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
     "create_block",
     {
       description: "Create or update a block definition from existing entity ids, storing deep-cloned geometry templates relative to base_point.",
-      inputSchema: { name: idStr, entities: z.array(idStr).min(1), base_point: point3dSchema },
+      inputSchema: {
+        name: reqId("Unique block definition name."),
+        entities: z.array(z.string().min(1)).min(1).describe("Entity IDs to include in the block definition."),
+        base_point: createPoint3dSchema("Block insertion base point ({x, y, z?})."),
+      },
     },
     async ({ name, entities, base_point }) => run(() => {
       const entityTemplates = resolveEntities(sceneGraph, entities);
@@ -89,9 +93,11 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
     {
       description: "Insert a block definition at position with optional scale, rotation (radians), and attribute value overrides.",
       inputSchema: {
-        block_name: idStr, position: pointSchema,
-        scale: z.number().positive().optional(), rotation: z.number().optional(),
-        attributes: z.record(z.string(), z.string()).optional(),
+        block_name: reqId("Name of the block definition to insert."),
+        position: createPointSchema("2D insertion position ({x, y})."),
+        scale: z.number().positive().optional().describe("Uniform scale factor (default 1)."),
+        rotation: z.number().optional().describe("Rotation angle in radians (default 0)."),
+        attributes: z.record(z.string(), z.string()).optional().describe("Optional attribute tag-to-value overrides."),
       },
     },
     async ({ block_name, position, scale = 1, rotation = 0, attributes }) => run(() => {
@@ -133,7 +139,10 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
 
   server.registerTool(
     "explode_block",
-    { description: "Explode an inserted block instance group back into loose entities.", inputSchema: { instance_id: idStr } },
+    {
+      description: "Explode an inserted block instance group back into loose entities.",
+      inputSchema: { instance_id: reqId("Group ID of the inserted block instance to explode.") },
+    },
     async ({ instance_id }) => run(() => {
       const group = org.getGroup(instance_id);
       if (!group) return { success: false, error: `Block instance not found: ${instance_id}` };
@@ -154,10 +163,14 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
     {
       description: "Inspect or edit an existing block definition (entities, base_point, and/or attributes).",
       inputSchema: {
-        block_name: idStr,
-        entities: z.array(idStr).min(1).optional(),
-        base_point: point3dSchema.optional(),
-        attributes: z.array(z.object({ tag: idStr, prompt: idStr, default_value: z.string() })).optional(),
+        block_name: reqId("Name of the block definition to inspect or edit."),
+        entities: z.array(z.string().min(1)).min(1).optional().describe("Optional replacement entity IDs for the block."),
+        base_point: createPoint3dSchema("Optional updated block base point ({x, y, z?}).").optional(),
+        attributes: z.array(z.object({
+          tag: z.string().min(1),
+          prompt: z.string().min(1),
+          default_value: z.string(),
+        })).optional().describe("Optional replacement attribute definitions."),
       },
     },
     async ({ block_name, entities, base_point, attributes }) => run(() => {
@@ -177,7 +190,12 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
     "define_attribute",
     {
       description: "Define or update an attribute (deduplicated by tag) on a block definition.",
-      inputSchema: { block_name: idStr, tag: idStr, prompt: idStr, default_value: z.string() },
+      inputSchema: {
+        block_name: reqId("Name of the target block definition."),
+        tag: reqId("Attribute tag identifier."),
+        prompt: reqId("User prompt label for the attribute."),
+        default_value: z.string().describe("Default string value for the attribute."),
+      },
     },
     async ({ block_name, tag, prompt, default_value }) => run(() => ({
       success: true,
@@ -189,7 +207,10 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
     "create_group",
     {
       description: "Create a named group from existing entity ids.",
-      inputSchema: { entity_ids: z.array(idStr).min(1), name: z.string().optional() },
+      inputSchema: {
+        entity_ids: z.array(z.string().min(1)).min(1).describe("Entity IDs to include in the group."),
+        name: z.string().optional().describe("Optional group name."),
+      },
     },
     async ({ entity_ids, name }) => run(() => {
       resolveEntities(sceneGraph, entity_ids);
@@ -199,7 +220,10 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
 
   server.registerTool(
     "ungroup",
-    { description: "Remove a group by id.", inputSchema: { group_id: idStr } },
+    {
+      description: "Remove a group by id.",
+      inputSchema: { group_id: reqId("Group ID to dissolve.") },
+    },
     async ({ group_id }) =>
       org.removeGroup(group_id)
         ? mcpJson({ success: true, data: { group_id } })
@@ -208,7 +232,10 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
 
   server.registerTool(
     "select_group",
-    { description: "Return live entities in a group.", inputSchema: { group_id: idStr } },
+    {
+      description: "Return live entities in a group.",
+      inputSchema: { group_id: reqId("Group ID to select.") },
+    },
     async ({ group_id }) => {
       const group = org.pruneGroupEntities(group_id, (id) => sceneGraph.getEntityRef(id) !== undefined);
       return group

@@ -4,7 +4,7 @@ import type { CadSession } from "../session/index.js";
 import { toolError } from "../utils/common.js";
 import { mcpJson } from "./mcpJson.js";
 
-const idStr = z.string().min(1);
+const reqId = (description: string) => z.string().min(1).describe(description);
 
 export const BOOLEAN_TOOL_NAMES = [
   "boolean_union",
@@ -41,7 +41,10 @@ export function registerBooleanTools(server: McpServer, session: CadSession): vo
     regOp(
       `boolean_${op}`,
       `Perform OCCT B-Rep boolean ${op} on two 3D solids.`,
-      { solid_id_a: idStr, solid_id_b: idStr },
+      {
+        solid_id_a: reqId(`Primary (target) 3D solid ID for boolean ${op}.`),
+        solid_id_b: reqId(`Secondary (tool) 3D solid ID for boolean ${op}.`),
+      },
       (a) => geometry.createBooleanResultAsync(op, a.solid_id_a, a.solid_id_b),
     );
   }
@@ -49,21 +52,33 @@ export function registerBooleanTools(server: McpServer, session: CadSession): vo
   regOp(
     "fillet_3d",
     "Apply a 3D B-Rep fillet to selected (or all) sharp edges of a solid.",
-    { solid_id: idStr, radius: z.number().positive(), edge_ids: z.array(idStr).optional() },
+    {
+      solid_id: reqId("Target 3D solid ID."),
+      radius: z.number().positive().describe("Fillet radius in mm (positive number)."),
+      edge_ids: z.array(z.string().min(1)).optional().describe("Optional edge IDs to fillet (defaults to all sharp edges)."),
+    },
     (a) => geometry.filletSolidAsync(a.solid_id, a.radius, a.edge_ids),
   );
 
   regOp(
     "chamfer_3d",
     "Apply a 3D B-Rep chamfer to selected (or all) sharp edges of a solid.",
-    { solid_id: idStr, distance: z.number().positive(), edge_ids: z.array(idStr).optional() },
+    {
+      solid_id: reqId("Target 3D solid ID."),
+      distance: z.number().positive().describe("Chamfer distance in mm (positive number)."),
+      edge_ids: z.array(z.string().min(1)).optional().describe("Optional edge IDs to chamfer (defaults to all sharp edges)."),
+    },
     (a) => geometry.chamferSolidAsync(a.solid_id, a.distance, a.edge_ids),
   );
 
   regOp(
     "shell",
     "Hollow out a 3D solid with a specified wall thickness and optional open faces.",
-    { solid_id: idStr, thickness: z.number().positive(), open_faces: z.array(idStr).optional() },
+    {
+      solid_id: reqId("Target 3D solid ID to hollow out."),
+      thickness: z.number().positive().describe("Shell wall thickness in mm (positive number)."),
+      open_faces: z.array(z.string().min(1)).optional().describe("Optional face IDs to remove as shell openings."),
+    },
     (a) => geometry.shellSolidAsync(a.solid_id, a.thickness, a.open_faces),
   );
 
@@ -71,10 +86,10 @@ export function registerBooleanTools(server: McpServer, session: CadSession): vo
     "draft_angle",
     "Apply a B-Rep draft angle (in degrees) to side faces of a 3D solid.",
     {
-      solid_id: idStr,
-      angle: z.number().positive(),
-      face_ids: z.array(idStr).optional(),
-      direction: z.array(z.number()).length(3).optional(),
+      solid_id: reqId("Target 3D solid ID."),
+      angle: z.number().positive().describe("Draft angle in degrees (positive number)."),
+      face_ids: z.array(z.string().min(1)).optional().describe("Optional face IDs to draft (defaults to side faces)."),
+      direction: z.array(z.number()).length(3).optional().describe("Optional 3D pull direction vector [dx, dy, dz]."),
     },
     (a) => geometry.draftAngleSolidAsync(a.solid_id, a.angle, a.face_ids, a.direction),
   );
@@ -82,14 +97,20 @@ export function registerBooleanTools(server: McpServer, session: CadSession): vo
   regOp(
     "loft",
     "Create a 3D lofted solid through two or more 2D profile entities.",
-    { profiles: z.array(idStr).min(2), guides: z.array(idStr).optional() },
+    {
+      profiles: z.array(z.string().min(1)).min(2).describe("Ordered list of at least 2 cross-section profile entity IDs."),
+      guides: z.array(z.string().min(1)).optional().describe("Optional guide curve entity IDs."),
+    },
     (a) => geometry.loftProfilesAsync(a.profiles, a.guides),
   );
 
   regOp(
     "sweep",
     "Create a 3D swept solid by sweeping a 2D profile along a 2D path curve.",
-    { profile_id: idStr, path_id: idStr },
+    {
+      profile_id: reqId("2D profile entity ID to sweep."),
+      path_id: reqId("2D path curve entity ID to sweep along."),
+    },
     (a) => geometry.sweepProfileAsync(a.profile_id, a.path_id),
   );
 }

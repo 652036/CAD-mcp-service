@@ -443,6 +443,7 @@ export class GeometryEngine {
   }
 
   getBackendStatus(): Promise<OpenCascadeStatus> { return this.occtAdapter.getStatus(); }
+  getCachedBackendStatus(): OpenCascadeStatus { return this.occtAdapter.getCachedStatus(); }
   getLoadedOcctModule(): OpenCascadeModule | null { return this.occtAdapter.getLoadedModule(); }
   invalidateShape(entityId: string): void { this.shapeCache.delete(entityId); }
   clearShapeCache(): void { this.shapeCache.clear(); }

@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Entity, Entity3D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { pointSchema, toolError } from "../utils/common.js";
+import { createPointSchema, toolError } from "../utils/common.js";
 import { is3dEntity } from "../utils/entityKinds.js";
 import { getBoundingBox3D, getCentroid, getInertiaTensorSI, getSurfaceArea, getVolume, projectInertiaTensor } from "../utils/solidMetrics.js";
 import { listAssemblyCollisionsAsync, measureExactTargetDistanceAsync, resolveAnalysisTarget } from "../utils/assemblyAnalysis.js";
@@ -10,8 +10,8 @@ import { applyMaterialProperties, cubicMillimetresToCubicMetres, resolveMaterial
 import { getCurveLengthValue } from "./queryTools.js";
 import { mcpJson } from "./mcpJson.js";
 
-const idStr = z.string().min(1);
-const pt3Schema = z.object({ x: z.number(), y: z.number(), z: z.number().optional() });
+const reqId = (desc: string) => z.string().min(1).describe(desc);
+const createPt3Schema = (desc: string) => z.object({ x: z.number(), y: z.number(), z: z.number().optional() }).describe(desc);
 
 function getEntity(session: CadSession, id: string): Entity {
   const entity = session.sceneGraph.getEntity(id);
@@ -119,12 +119,18 @@ export function registerAnalysisTools(server: McpServer, session: CadSession): v
     return { distance: await measureExactTargetDistanceAsync(session, left, right), left, right };
   };
 
-  reg("measure_distance", "Measure distance between two points.", { point_a: pt3Schema, point_b: pt3Schema }, (a) => ({
+  reg("measure_distance", "Measure distance between two points.", {
+    point_a: createPt3Schema("First 2D/3D point ({x, y, z?}) in millimetres."),
+    point_b: createPt3Schema("Second 2D/3D point ({x, y, z?}) in millimetres."),
+  }, (a) => ({
     success: true,
     data: { distance: Math.hypot(a.point_a.x - a.point_b.x, a.point_a.y - a.point_b.y, (a.point_a.z ?? 0) - (a.point_b.z ?? 0)) },
   }));
 
-  reg("measure_angle", "Measure angle (in radians) between two non-degenerate lines.", { line_a: idStr, line_b: idStr }, (args) => {
+  reg("measure_angle", "Measure angle (in radians) between two non-degenerate lines.", {
+    line_a: reqId("Entity ID of the first line."),
+    line_b: reqId("Entity ID of the second line."),
+  }, (args) => {
     const [a, b] = [getEntity(session, args.line_a), getEntity(session, args.line_b)];
     if (a.type !== "line" || b.type !== "line") return { success: false, error: "measure_angle requires line entities" };
     const [ax, ay, bx, by] = [a.coords[2] - a.coords[0], a.coords[3] - a.coords[1], b.coords[2] - b.coords[0], b.coords[3] - b.coords[1]];
@@ -135,7 +141,10 @@ export function registerAnalysisTools(server: McpServer, session: CadSession): v
 
   reg(
     "measure_area", "Measure planar area from a closed 2D entity or polygon points.",
-    { entity_id: z.string().optional(), points: z.array(pointSchema).optional() },
+    {
+      entity_id: z.string().optional().describe("Entity ID of a closed 2D entity to measure (alternative to points)."),
+      points: z.array(createPointSchema("Polygon vertex ({x, y}).")).optional().describe("Ordered polygon vertices ({x, y}) to measure area (alternative to entity_id)."),
+    },
     (args) => {
       if (args.points) {
         if (args.points.length < 3) return { success: false, error: "At least 3 points are required to measure planar area" };
@@ -146,7 +155,7 @@ export function registerAnalysisTools(server: McpServer, session: CadSession): v
     },
   );
 
-  reg("measure_perimeter", "Measure perimeter or curve length for a 2D entity.", { entity_id: idStr }, (args) => {
+  reg("measure_perimeter", "Measure perimeter or curve length for a 2D entity.", { entity_id: reqId("Entity ID of the 2D entity to measure.") }, (args) => {
     const entity = getEntity(session, args.entity_id);
     if (is3dEntity(entity)) {
       return { success: false, error: `measure_perimeter requires a 2D entity, got 3D "${entity.type}". Use measure_surface_area or get_edge_list for 3D solids.` };
@@ -160,7 +169,10 @@ export function registerAnalysisTools(server: McpServer, session: CadSession): v
     ["measure_centroid", "Measure solid centroid (mm).", getCentroid],
   ];
   for (const [name, desc, getter] of solidMeasures) {
-    reg(name, desc, { solid_id: idStr, axis: z.array(z.number()).optional() }, (a) => ({
+    reg(name, desc, {
+      solid_id: reqId("Entity ID of the 3D solid to measure."),
+      axis: z.array(z.number()).optional().describe("Optional reference axis vector."),
+    }, (a) => ({
       success: true, data: { value: getter(getSolid(session, a.solid_id, name)) },
     }));
   }
@@ -168,7 +180,10 @@ export function registerAnalysisTools(server: McpServer, session: CadSession): v
   reg(
     "measure_moment_of_inertia",
     "Measure centroidal moment of inertia tensor (SI kg·m²) using material density and exact/OCCT solid geometry, with optional axis projection.",
-    { solid_id: idStr, axis: z.array(z.number()).length(3).optional() },
+    {
+      solid_id: reqId("Entity ID of the 3D solid."),
+      axis: z.array(z.number()).length(3).optional().describe("Optional 3D axis vector [x, y, z] for scalar inertia projection."),
+    },
     (args) => {
       const entity = getSolid(session, args.solid_id, "measure_moment_of_inertia");
       const matInfo = resolveMaterialInfo(entity);
@@ -184,7 +199,9 @@ export function registerAnalysisTools(server: McpServer, session: CadSession): v
     },
   );
 
-  reg("measure_bounding_box", "Measure the combined bounding box of entities.", { entity_ids: z.array(z.string()).min(1) }, (args) => {
+  reg("measure_bounding_box", "Measure the combined bounding box of entities.", {
+    entity_ids: z.array(z.string()).min(1).describe("Entity IDs to include in the combined bounding box."),
+  }, (args) => {
     const boxes = args.entity_ids.map((id) => getBoundingBox3D(getEntity(session, id)));
     const min = [0, 1, 2].map((i) => Math.min(...boxes.map((b) => b.min[i]))) as [number, number, number];
     const max = [0, 1, 2].map((i) => Math.max(...boxes.map((b) => b.max[i]))) as [number, number, number];
@@ -194,14 +211,20 @@ export function registerAnalysisTools(server: McpServer, session: CadSession): v
   reg(
     "measure_minimum_distance",
     "Measure exact minimum surface distance between two solids using OCCT BRepExtrema / exact analytical geometry.",
-    { solid_a: idStr, solid_b: idStr },
+    {
+      solid_a: reqId("Entity or component ID of the first solid."),
+      solid_b: reqId("Entity or component ID of the second solid."),
+    },
     async (a) => ({ success: true, data: { distance: (await resolvePairDistance(a.solid_a, a.solid_b, "Entity or component")).distance } }),
   );
 
   reg(
     "check_interference",
     "Check component interference in an assembly using exact Sphere/OBB SAT and OCCT BRepExtrema.",
-    { assembly_id: idStr, tolerance: z.number().optional() },
+    {
+      assembly_id: reqId("Assembly ID to check for component interference."),
+      tolerance: z.number().optional().describe("Optional clearance tolerance in millimetres (default 0)."),
+    },
     async (args) => {
       const collisions = await listAssemblyCollisionsAsync(session, args.assembly_id, args.tolerance ?? 0);
       return { success: true, data: { collisions, count: collisions.length } };
@@ -211,7 +234,12 @@ export function registerAnalysisTools(server: McpServer, session: CadSession): v
   reg(
     "check_clearance",
     "Check if exact minimum distance meets a clearance threshold. Accepts entity IDs or assembly component IDs; use assembly_id to scope component lookup.",
-    { component_a: idStr, component_b: idStr, assembly_id: idStr.optional(), min_clearance: z.number().nonnegative() },
+    {
+      component_a: reqId("First entity or assembly component ID."),
+      component_b: reqId("Second entity or assembly component ID."),
+      assembly_id: z.string().min(1).optional().describe("Optional assembly ID scoping component ID lookup."),
+      min_clearance: z.number().nonnegative().describe("Minimum required clearance distance in millimetres."),
+    },
     async (a) => {
       const { distance: clearance, left, right } = await resolvePairDistance(a.component_a, a.component_b, "Component or entity", a.assembly_id);
       return { success: true, data: { clearance, ok: clearance >= a.min_clearance, source_a: left.type, source_b: right.type } };
@@ -221,7 +249,11 @@ export function registerAnalysisTools(server: McpServer, session: CadSession): v
   reg(
     "set_material",
     "Attach material metadata to a solid. Clears previous material density when switching to an unknown material unless density_kg_m3 is supplied.",
-    { solid_id: idStr, material_name: idStr, density_kg_m3: z.number().positive().optional() },
+    {
+      solid_id: reqId("Entity ID of the solid to assign material metadata."),
+      material_name: reqId("Material name (e.g., steel, aluminum, titanium, or custom name)."),
+      density_kg_m3: z.number().positive().optional().describe("Optional custom material density in kg/m³."),
+    },
     (args) => {
       const entity = getEntity(session, args.solid_id);
       const applied = applyMaterialProperties(entity.properties, args.material_name, args.density_kg_m3);
@@ -241,7 +273,7 @@ export function registerAnalysisTools(server: McpServer, session: CadSession): v
   reg(
     "get_mass_properties",
     "Return SI mass properties (mass in kg, volume in mm³/m³, centroid in mm, centroidal inertia tensor in kg·m²).",
-    { solid_id: idStr },
+    { solid_id: reqId("Entity ID of the 3D solid.") },
     (args) => {
       const data = getMassPropertiesData(getSolid(session, args.solid_id, "get_mass_properties"));
       return { success: true, warnings: data.warning ? [data.warning] : undefined, data };

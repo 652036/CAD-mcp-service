@@ -106,7 +106,18 @@ test("render_preview MCP tool accepts valid dimensions and rejects oversized dim
     assert.equal(defaultPayload.data.height, 512);
     assert.equal(defaultPayload.data.mimeType, "image/png");
     assert.equal(typeof defaultPayload.data.imageBase64, "string");
-    assert.equal(typeof defaultPayload.data.svg, "string");
+    assert.equal(defaultPayload.data.svg, undefined, "default PNG render_preview should omit raw svg");
+
+    const withSvgRes = await ctx.client.callTool({
+      name: "render_preview",
+      arguments: { include_svg: true },
+    });
+    assert.notEqual(withSvgRes.isError, true);
+    const withSvgPayload = JSON.parse(
+      (withSvgRes.content as Array<{ type: string; text: string }>)[0].text,
+    );
+    assert.equal(withSvgPayload.success, true);
+    assert.equal(typeof withSvgPayload.data.svg, "string");
 
     // Boundary 4096x4096 succeeds
     const maxRes = await ctx.client.callTool({

@@ -461,6 +461,7 @@ test("CRIT-14: buildPdfFromSvg and generate_pdf emit structurally valid PDF with
       paper_size: "A3",
       scale: 1,
       path: pdfPath,
+      include_content: true,
     });
     assert.equal(res.success, true);
     const pdfBuf = await readFile(pdfPath);
@@ -601,9 +602,9 @@ test("HIGH-21 & LOW-07: Real 3D view projection, revolution non-zero projection,
   const ctx = await createConnectedClient();
   try {
     const boxId = (await ctx.callTool("create_box", { width: 40, height: 20, depth: 60 })).entity_ids[0];
-    const pTop = await ctx.callTool("render_preview", { view: "top", width: 160, height: 160 });
-    const pFront = await ctx.callTool("render_preview", { view: "front", width: 160, height: 160 });
-    const pIso = await ctx.callTool("render_preview", { view: "isometric", width: 160, height: 160 });
+    const pTop = await ctx.callTool("render_preview", { view: "top", width: 160, height: 160, include_svg: true });
+    const pFront = await ctx.callTool("render_preview", { view: "front", width: 160, height: 160, include_svg: true });
+    const pIso = await ctx.callTool("render_preview", { view: "isometric", width: 160, height: 160, include_svg: true });
 
     assert.equal(pTop.success, true);
     assert.equal(pFront.success, true);
@@ -781,7 +782,7 @@ test("HIGH-24, LOW-06, MED-13, MED-21: Prompts tool names/intro, template resour
 
     const countLines = (svg: string) => (svg.match(/<line\b/g) ?? []).length;
     const svgPrev = (await ctx.callTool("render_preview_svg", {})).data.svg as string;
-    const pngPrev = (await ctx.callTool("render_preview", {})).data.svg as string;
+    const pngPrev = (await ctx.callTool("render_preview", { include_svg: true })).data.svg as string;
     const genSvg = (await ctx.callTool("generate_svg", {})).data.svg as string;
     const expSvg = (await ctx.callTool("export_svg", {})).data.content as string;
     const resPrev = (await ctx.client.readResource({ uri: "cad://preview/current" })).contents[0] as { text: string };

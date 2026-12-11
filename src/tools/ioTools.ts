@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,11 +11,17 @@ import * as StlParser from "../parsers/StlParser.js";
 import { importDxfToSceneData } from "../parsers/dxfImport.js";
 import { exportDxfSelection } from "../parsers/dxfWriter.js";
 import type { CadSession } from "../session/index.js";
+import { readFileBounded, readTextFileBounded } from "../utils/boundedRead.js";
 import { DEFAULT_LAYER, ensureLayerForCreate, getLayerColorMap, toolError, unescapeXml } from "../utils/common.js";
 import { is3dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
-import { buildTextExportPayload, diskExportOptionsSchema } from "./exportPayload.js";
+import {
+  buildBinaryExportPayload,
+  buildTextExportPayload,
+  createBinaryExportOptionsSchema,
+  createDiskExportOptionsSchema,
+} from "./exportPayload.js";
 import { mcpJson } from "./mcpJson.js";
 
 type Matrix2D = [number, number, number, number, number, number];
@@ -40,13 +46,13 @@ export const IO_TOOL_NAMES = [
 ] as const;
 
 async function loadInput(args: InputArgs): Promise<string> {
-  if (args.path) return readFile(await resolveAllowedReadPath(args.path), "utf8");
+  if (args.path) return readTextFileBounded(await resolveAllowedReadPath(args.path), { label: "CAD input file" });
   if (!args.content) throw new Error("Either path or content is required");
   return args.encoding === "base64" ? Buffer.from(args.content, "base64").toString("utf8") : args.content;
 }
 
 async function loadBinaryInput(args: InputArgs): Promise<Buffer> {
-  if (args.path) return readFile(await resolveAllowedReadPath(args.path));
+  if (args.path) return readFileBounded(await resolveAllowedReadPath(args.path), { label: "CAD binary input file" });
   if (!args.content) throw new Error("Either path or content is required");
   if (args.encoding === "base64") return Buffer.from(args.content, "base64");
   if (!args.content.startsWith("%PDF-") && /^[A-Za-z0-9+/=\r\n]+$/.test(args.content.trim())) {
@@ -350,7 +356,31 @@ function validateConverterPath(filePath: string, label: string): string {
   return resolved;
 }
 
-function runConverter(binary: string, inputPath: string, outputPath: string): Promise<void> {
+export const DEFAULT_CONVERTER_TIMEOUT_MS = 30_000;
+export const CONVERTER_MAX_OUTPUT_BYTES = 64 * 1024; // 64 KiB
+const DEFAULT_CONVERTER_KILL_GRACE_MS = 5_000;
+
+export interface RunConverterOptions {
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+  killGraceMs?: number;
+}
+
+function getConfiguredConverterTimeoutMs(): number {
+  const raw = process.env.CAD_MCP_CONVERTER_TIMEOUT_MS;
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_CONVERTER_TIMEOUT_MS;
+}
+
+export function runConverter(
+  binary: string,
+  inputPath: string,
+  outputPath: string,
+  options: RunConverterOptions = {},
+): Promise<void> {
   let resolvedInput: string;
   let resolvedOutput: string;
   try {
@@ -359,16 +389,90 @@ function runConverter(binary: string, inputPath: string, outputPath: string): Pr
   } catch (err) {
     return Promise.reject(err);
   }
+  const timeoutMs = options.timeoutMs ?? getConfiguredConverterTimeoutMs();
+  const maxOutputBytes = options.maxOutputBytes ?? CONVERTER_MAX_OUTPUT_BYTES;
+  const killGraceMs = options.killGraceMs ?? DEFAULT_CONVERTER_KILL_GRACE_MS;
+
   return new Promise((resolve, reject) => {
     const p = spawn(binary, ["-o", resolvedOutput, "--", resolvedInput], { windowsHide: true });
-    let stdout = "", stderr = "";
-    p.stdout.on("data", (c) => (stdout += c.toString()));
-    p.stderr.on("data", (c) => (stderr += c.toString()));
+    let stdout = "";
+    let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+    let settled = false;
+    let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const appendCapped = (chunk: Buffer | string, current: string, currentBytes: number): [string, number, boolean] => {
+      if (currentBytes >= maxOutputBytes) return [current, currentBytes, true];
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+      const remaining = maxOutputBytes - currentBytes;
+      if (buf.byteLength <= remaining) {
+        return [current + buf.toString("utf8"), currentBytes + buf.byteLength, false];
+      }
+      return [current + buf.subarray(0, remaining).toString("utf8"), maxOutputBytes, true];
+    };
+
+    const cleanupTimers = () => {
+      clearTimeout(timeoutTimer);
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
+
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      try { p.kill("SIGTERM"); } catch { /* process may already have exited */ }
+      killTimer = setTimeout(() => {
+        try { p.kill("SIGKILL"); } catch { /* ignore */ }
+      }, killGraceMs);
+      killTimer.unref?.();
+      finish(new Error(`${path.basename(binary)} timed out after ${timeoutMs} ms`));
+    }, timeoutMs);
+    timeoutTimer.unref?.();
+
+    p.stdout.on("data", (c: Buffer | string) => {
+      const [next, bytes, trunc] = appendCapped(c, stdout, stdoutBytes);
+      stdout = next;
+      stdoutBytes = bytes;
+      if (trunc) stdoutTruncated = true;
+    });
+    p.stderr.on("data", (c: Buffer | string) => {
+      const [next, bytes, trunc] = appendCapped(c, stderr, stderrBytes);
+      stderr = next;
+      stderrBytes = bytes;
+      if (trunc) stderrTruncated = true;
+    });
     p.on("error", (err: NodeJS.ErrnoException) => {
       if (err.code === "ENOENT" || err.code === "ENOTDIR" || err.code === "EACCES") evictCachedDwgBinary(binary);
-      reject(err);
+      finish(err);
     });
-    p.on("close", (code) => code === 0 ? resolve() : reject(new Error(`${path.basename(binary)} exited with code ${code}: ${stderr.trim() || stdout.trim()}`)));
+    p.on("close", (code, signal) => {
+      if (timedOut) {
+        cleanupTimers();
+        return;
+      }
+      if (code === 0) {
+        finish();
+        return;
+      }
+      const stderrText = stderr.trim() + (stderrTruncated ? " [truncated]" : "");
+      const stdoutText = stdout.trim() + (stdoutTruncated ? " [truncated]" : "");
+      const detail = stderrText || stdoutText;
+      const exitInfo = code !== null ? `code ${code}` : `signal ${signal ?? "unknown"}`;
+      finish(new Error(`${path.basename(binary)} exited with ${exitInfo}${detail ? `: ${detail}` : ""}`));
+    });
   });
 }
 
@@ -501,21 +605,27 @@ const getDwgInstallHint = () => process.platform === "win32"
 // --- Tool Registration ---
 
 export function registerIoTools(server: McpServer, session: CadSession): void {
-  const inputSchema = { content: z.string().optional(), path: z.string().optional(), encoding: z.enum(["utf8", "base64"]).optional() };
-  const exportSchema = { entity_ids: z.array(z.string()).optional(), path: z.string().optional() };
-  const textExportSchema = { ...exportSchema, ...diskExportOptionsSchema };
+  const createInputSchema = (formatLabel: string) => ({
+    content: z.string().optional().describe(`Inline ${formatLabel} content string (UTF-8 or Base64 depending on encoding).`),
+    path: z.string().optional().describe(`Local file path to read ${formatLabel} data from (alternative to content).`),
+    encoding: z.enum(["utf8", "base64"]).optional().describe('Encoding of inline content: "utf8" (default) or "base64".'),
+  });
+  const createExportSchema = (formatLabel: string) => ({
+    entity_ids: z.array(z.string()).optional().describe(`Optional subset of entity IDs to export to ${formatLabel} (defaults to all visible matching entities).`),
+    path: z.string().optional().describe(`Optional destination file path to write the ${formatLabel} output to disk.`),
+  });
 
-  const imports: Array<[string, string, (args: InputArgs) => Promise<unknown[]>]> = [
-    ["import_step", "Import STEP content.", async (a) => StepParser.parseStepContentAsync(await loadInput(a), session.geometryEngine)],
-    ["import_iges", "Import IGES content.", async (a) => StepParser.parseIgesContentAsync(await loadInput(a), session.geometryEngine)],
-    ["import_obj", "Import OBJ content.", async (a) => StlParser.parseObjContent(await loadInput(a))],
-    ["import_svg", "Import SVG content.", async (a) => parseSvgContent(await loadInput(a))],
-    ["import_stl", "Import ASCII or binary STL content into 3D entities.", async (a) => StlParser.parseStlLikeContent(
-      a.path ? await readFile(await resolveAllowedReadPath(a.path)) : !a.content ? (() => { throw new Error("Either path or content is required"); })() : a.encoding === "base64" ? Buffer.from(a.content, "base64") : a.content,
+  const imports: Array<[string, string, string, (args: InputArgs) => Promise<unknown[]>]> = [
+    ["import_step", "STEP", "Import STEP content.", async (a) => StepParser.parseStepContentAsync(await loadInput(a), session.geometryEngine)],
+    ["import_iges", "IGES", "Import IGES content.", async (a) => StepParser.parseIgesContentAsync(await loadInput(a), session.geometryEngine)],
+    ["import_obj", "OBJ", "Import OBJ content.", async (a) => StlParser.parseObjContent(await loadInput(a))],
+    ["import_svg", "SVG", "Import SVG content.", async (a) => parseSvgContent(await loadInput(a))],
+    ["import_stl", "STL", "Import ASCII or binary STL content into 3D entities.", async (a) => StlParser.parseStlLikeContent(
+      a.path ? await readFileBounded(await resolveAllowedReadPath(a.path), { label: "STL file" }) : !a.content ? (() => { throw new Error("Either path or content is required"); })() : a.encoding === "base64" ? Buffer.from(a.content, "base64") : a.content,
     )],
   ];
-  for (const [name, description, loader] of imports) {
-    server.registerTool(name, { description, inputSchema }, async (args) => {
+  for (const [name, formatLabel, description, loader] of imports) {
+    server.registerTool(name, { description, inputSchema: createInputSchema(formatLabel) }, async (args) => {
       try {
         const ids = (await loader(args)).map((e) => {
           const rec = e as { layer?: string };
@@ -528,7 +638,7 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
   }
   server.registerTool("import_pdf_as_underlay", {
     description: "Validate a PDF file (path or base64 content), extract page count, byte length, and MediaBox metadata, and attach a structured PDF underlay to the scene.",
-    inputSchema,
+    inputSchema: createInputSchema("PDF"),
   }, async (args) => {
     try {
       const { entity, metadata } = parsePdfUnderlayMetadata(await loadBinaryInput(args), args.path);
@@ -551,8 +661,8 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
   for (const [name, encoder] of exports) {
     const fmt = name.replace("export_", "").toUpperCase();
     server.registerTool(name, {
-      description: `Export entities to ${fmt} format. Optional \`path\` writes UTF-8 to disk. Returns UTF-8 and Base64 by default. Use \`encoding\` to select a single format or \`include_content: false\` to return metadata only.`,
-      inputSchema: textExportSchema,
+      description: `Export entities to ${fmt} format. Optional \`path\` writes UTF-8 to disk and returns metadata only by default. Inline calls return UTF-8 by default; use \`encoding\` or \`include_content\` to override.`,
+      inputSchema: { ...createExportSchema(fmt), ...createDiskExportOptionsSchema() },
     }, async (args) => {
       try {
         const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
@@ -574,7 +684,10 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
       } catch (err) { return toolError(err); }
     });
   }
-  server.registerTool("export_3mf", { description: "Export 3D entities to a standard ZIP/OPC 3MF package (binary Buffer).", inputSchema: exportSchema }, async (args) => {
+  server.registerTool("export_3mf", {
+    description: "Export 3D entities to a standard ZIP/OPC 3MF package (binary Buffer). Returns metadata only by default when `path` is provided (pass `include_content: true` to also return Base64).",
+    inputSchema: { ...createExportSchema("3MF"), ...createBinaryExportOptionsSchema("path") },
+  }, async (args) => {
     try {
       let safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
       const buf = await StlParser.export3mfBufferAsync(collectEntities(session, args.entity_ids).filter(is3dEntity));
@@ -583,7 +696,16 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
         await mkdir(path.dirname(safePath), { recursive: true });
         await writeFile(safePath, buf);
       }
-      return mcpJson({ success: true, data: { base64: buf.toString("base64"), byte_length: buf.byteLength, path: safePath } });
+      return mcpJson({
+        success: true,
+        data: buildBinaryExportPayload(buf, {
+          base64Field: "base64",
+          byteLengthField: "byte_length",
+          pathField: "path",
+          path: safePath,
+          includeContent: args.include_content,
+        }),
+      });
     } catch (err) { return toolError(err); }
   });
 
@@ -596,7 +718,7 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
 
   server.registerTool("import_dwg", {
     description: "Import DWG by piping through LibreDWG's `dwg2dxf`. Provide either `path` (DWG on disk) or base64 `content`. Falls back with an error if `dwg2dxf` is not installed (run `dwg_tools_status` to check).",
-    inputSchema,
+    inputSchema: createInputSchema("DWG"),
   }, async (args) => {
     let validatedDwgPath: string | undefined;
     if (args.path !== undefined) {
@@ -617,7 +739,7 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
       }
       const dxfPath = path.join(scratch, "out.dxf");
       await runConverter(bin, dwgPath, dxfPath);
-      const res = importDxfToSceneData(await readFile(dxfPath, "utf8"));
+      const res = importDxfToSceneData(await readTextFileBounded(dxfPath, { label: "Converted DXF file" }));
       if (!res.success) return mcpJson({ success: false, error: res.error ?? "DXF parse failed after DWG conversion", data: { skippedTypes: res.skippedTypes } });
       for (const n of res.layerNames) { try { const c = res.layerColors?.[n]; session.sceneGraph.createLayer(n, c ? { color: c } : {}); } catch { /* dup */ } }
       const ids = res.newEntities.map((e) => session.sceneGraph.addEntity(e));
@@ -625,8 +747,8 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
     });
   });
   server.registerTool("export_dwg", {
-    description: "Export the current 2D scene to DWG by writing a DXF and converting via LibreDWG's `dxf2dwg`. Returns base64 DWG bytes; pass `path` to also write to disk. Run `dwg_tools_status` to confirm `dxf2dwg` is installed.",
-    inputSchema: exportSchema,
+    description: "Export the current 2D scene to DWG by writing a DXF and converting via LibreDWG's `dxf2dwg`. Returns metadata only by default when `path` is provided (pass `include_content: true` to also return `dwg_base64`). Run `dwg_tools_status` to confirm `dxf2dwg` is installed.",
+    inputSchema: { ...createExportSchema("DWG"), ...createBinaryExportOptionsSchema("path") },
   }, async (args) => {
     let safePath: string | undefined;
     try {
@@ -639,14 +761,24 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
       const dxfPath = path.join(scratch, "in.dxf"), dwgPath = path.join(scratch, "out.dwg");
       await writeFile(dxfPath, dxf, "utf8");
       await runConverter(bin, dxfPath, dwgPath);
-      const dwgBytes = await readFile(dwgPath);
+      const dwgBytes = await readFileBounded(dwgPath, { label: "Converted DWG file" });
       if (safePath) {
         await mkdir(path.dirname(safePath), { recursive: true });
         await writeFile(safePath, dwgBytes);
       }
       return mcpJson({
         success: true, warnings: skipped_entities.length ? ["Some entities were not exported; see data.skipped_entities."] : undefined,
-        data: { dwg_base64: dwgBytes.toString("base64"), byte_length: dwgBytes.byteLength, entity_count, skipped_entities, path: safePath },
+        data: {
+          ...buildBinaryExportPayload(dwgBytes, {
+            base64Field: "dwg_base64",
+            byteLengthField: "byte_length",
+            pathField: "path",
+            path: safePath,
+            includeContent: args.include_content,
+          }),
+          entity_count,
+          skipped_entities,
+        },
       });
     });
   });
