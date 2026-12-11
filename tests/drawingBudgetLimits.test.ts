@@ -90,40 +90,35 @@ test("DrawingManager.addView enforces MAX_DRAWING_VIEWS without mutating on reje
   assert.equal(manager.getDrawing(drawing.id)?.views.length, MAX_DRAWING_VIEWS);
 });
 
-test("DrawingManager.restoreState and project codec enforce MAX_DRAWING_VIEWS atomically", () => {
-  const manager = new DrawingManager();
-  const existing = manager.createDrawing("Existing Sheet");
-  manager.addView(existing.id, "scene", "front", 1, [0, 0]);
-
-  const validAtCap: DrawingRecord = {
-    id: "drw-at-cap",
-    name: "At Cap",
-    views: Array.from({ length: MAX_DRAWING_VIEWS }, (_, i) => makeViewRecord(i)),
-    annotations: [],
-  };
-  manager.restoreState({ drawings: [validAtCap] });
-  assert.equal(manager.getDrawing("drw-at-cap")?.views.length, MAX_DRAWING_VIEWS);
-
-  const overCap: DrawingRecord = {
-    id: "drw-over-cap",
-    name: "Over Cap",
+test("version 1 projects round-trip legacy drawings above MAX_DRAWING_VIEWS", () => {
+  const session = new CadSession();
+  const current = session.drawingManager.createDrawing("Current Sheet");
+  session.drawingManager.addView(current.id, "scene", "top", 1, [0, 0]);
+  const snapshot = session.exportSnapshot();
+  const legacy: DrawingRecord = {
+    id: "drw-legacy",
+    name: "Legacy Sheet",
     views: Array.from({ length: MAX_DRAWING_VIEWS + 1 }, (_, i) => makeViewRecord(i)),
     annotations: [],
   };
+  snapshot.drawings.drawings.push(legacy);
+
+  const project = parseProjectFileJson(serializeProjectFile(snapshot));
+  const restored = new CadSession();
+  restored.loadSnapshot(project.snapshot);
+  const loadedDrawing = restored.drawingManager.getDrawing(legacy.id)!;
+  assert.deepEqual(loadedDrawing, legacy);
   assert.throws(
-    () => manager.restoreState({ drawings: [overCap] }),
+    () => restored.drawingManager.addView(legacy.id, "scene", "top", 1, [0, 0]),
     /exceeds maximum view limit/,
   );
-  // Prior valid state must remain intact after failed restore
-  assert.equal(manager.getDrawing("drw-at-cap")?.views.length, MAX_DRAWING_VIEWS);
-  assert.equal(manager.getDrawing("drw-over-cap"), undefined);
+  assert.throws(() => renderDrawingCompositeSvg(restored, loadedDrawing), /exceeds maximum view limit/);
+  const currentDrawing = restored.drawingManager.getDrawing(current.id)!;
+  assert.equal(renderDrawingCompositeSvg(restored, currentDrawing).viewSummaries.length, 1);
 
-  // Project file parser also rejects drawings exceeding MAX_DRAWING_VIEWS
-  const session = new CadSession();
-  const snapshot = session.exportSnapshot();
-  snapshot.drawings.drawings.push(overCap);
-  const rawJson = serializeProjectFile(snapshot);
-  assert.throws(() => parseProjectFileJson(rawJson), /view count must not exceed/);
+  const saved = parseProjectFileJson(serializeProjectFile(restored.exportSnapshot()));
+  assert.ok("drawings" in saved.snapshot);
+  assert.deepEqual(saved.snapshot.drawings, snapshot.drawings);
 });
 
 test("MCP view registration tools reject adding views past MAX_DRAWING_VIEWS", async () => {
@@ -208,6 +203,25 @@ test("assertCompositeSvgByteBudget enforces MAX_COMPOSITE_SVG_BYTES boundary", (
     () => assertCompositeSvgByteBudget(101, 100),
     /Composite drawing SVG output exceeds maximum budget \(101 > 100 bytes\)/,
   );
+});
+
+test("generate_pdf enforces the UTF-8 SVG byte budget on zero-view drawings", async (t) => {
+  const session = new CadSession();
+  const drawing = session.drawingManager.createDrawing("Zero View Sheet");
+  const caption = "图纸";
+  const repeats = Math.floor(MAX_COMPOSITE_SVG_BYTES / Buffer.byteLength(caption, "utf8")) + 1;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg"><desc>${caption.repeat(repeats)}</desc></svg>`;
+  assert.ok(svg.length < MAX_COMPOSITE_SVG_BYTES);
+  t.mock.method(session.renderer, "renderSvg", () => svg);
+
+  const ctx = await createDrawingClient(session);
+  try {
+    const result = await ctx.callTool("generate_pdf", { drawing_id: drawing.id, paper_size: "A4" });
+    assert.equal(result.success, false);
+    assert.match(result.error ?? "", /Composite drawing SVG output exceeds maximum budget/);
+  } finally {
+    await ctx.close();
+  }
 });
 
 test("renderDrawingCompositeSvg rejects drawings over MAX_DRAWING_VIEWS and aggregate table budgets across views and annotations", async () => {

@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { MAX_DRAWING_VIEWS } from "../core/DrawingManager.js";
 import type { SceneSnapshotV1 } from "../core/types.js";
 import type { CadProjectFileV1, CadSessionSnapshotWithRastersV1 } from "./format.js";
 import { safeJsonParse } from "../utils/common.js";
@@ -86,8 +85,7 @@ const drawingStateSchema = z.object({
   drawings: z.array(z.object({
     id: str, name: str, template: optStr, sheetSize: optStr,
     layoutOptions: rec.optional(), exportOptions: rec.optional(),
-    views: z.array(z.object({ id: str, sourceId: str, viewType: str, scale: num, position: vec2, options: rec.optional() }))
-      .max(MAX_DRAWING_VIEWS, `Drawing view count must not exceed ${MAX_DRAWING_VIEWS}`),
+    views: z.array(z.object({ id: str, sourceId: str, viewType: str, scale: num, position: vec2, options: rec.optional() })),
     annotations: strArr,
   })),
 });

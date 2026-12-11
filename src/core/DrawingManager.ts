@@ -53,11 +53,6 @@ export class DrawingManager {
   }
 
   restoreState(state: DrawingState): void {
-    for (const d of state.drawings) {
-      if (d.views.length > MAX_DRAWING_VIEWS) {
-        throw new Error(`Drawing "${d.id}" exceeds maximum view limit (${d.views.length} > ${MAX_DRAWING_VIEWS})`);
-      }
-    }
     this.drawings = new Map();
     this.drawingsShared = false;
     for (const d of state.drawings) this.drawings.set(d.id, fastClone(d));

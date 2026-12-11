@@ -146,7 +146,9 @@ export function renderDrawingCompositeSvg(
   const baseOpts = getSessionRenderOptions(session);
   if (drawing.views.length === 0) {
     const entities = getVisibleEntities(session);
-    return { svg: session.renderer.renderSvg(entities, baseOpts), renderedEntityCount: entities.length, annotationCount: drawing.annotations.length, viewSummaries: [] };
+    const svg = session.renderer.renderSvg(entities, baseOpts);
+    assertCompositeSvgByteBudget(Buffer.byteLength(svg, "utf8"));
+    return { svg, renderedEntityCount: entities.length, annotationCount: drawing.annotations.length, viewSummaries: [] };
   }
   if (drawing.views.length > MAX_DRAWING_VIEWS) {
     throw new Error(`Drawing "${drawing.id}" exceeds maximum view limit (${drawing.views.length} > ${MAX_DRAWING_VIEWS})`);
