@@ -1,8 +1,10 @@
+import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { MAX_DRAWING_VIEWS } from "../core/DrawingManager.js";
 import type { DrawingRecord, DrawingViewRecord, Entity, Entity2D } from "../core/types.js";
 import {
   MAX_PREVIEW_DIMENSION,
@@ -15,9 +17,21 @@ import type { CadSession } from "../session/index.js";
 import { DEFAULT_LAYER, escapeXml, FONT_FAMILY, getLayerColorMap, pointSchema, toolError } from "../utils/common.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { buildPdfFromSvg } from "../utils/pdfWriter.js";
-import { computeBBox, entitiesToSvg, type BBox } from "./preview/svgPreview.js";
+import { TABLE_RENDER_LIMITS } from "../utils/tableLimits.js";
+import { computeBBox, entitiesToSvg, validateAggregateTableRenderBudgets, type BBox } from "./preview/svgPreview.js";
 import { buildTextExportPayload, inlineExportOptionsSchema } from "./exportPayload.js";
 import { mcpJson } from "./mcpJson.js";
+
+export const MAX_COMPOSITE_SVG_BYTES = TABLE_RENDER_LIMITS.maxSvgBytes;
+
+export function assertCompositeSvgByteBudget(
+  svgBytes: number,
+  maxBytes: number = MAX_COMPOSITE_SVG_BYTES,
+): void {
+  if (svgBytes > maxBytes) {
+    throw new Error(`Composite drawing SVG output exceeds maximum budget (${svgBytes} > ${maxBytes} bytes)`);
+  }
+}
 
 const VALID_AUX_DIRS = new Set(["top", "bottom", "front", "back", "right", "left", "isometric", "iso", "elevation", "side"]);
 const idStr = z.string().min(1);
@@ -134,6 +148,9 @@ export function renderDrawingCompositeSvg(
     const entities = getVisibleEntities(session);
     return { svg: session.renderer.renderSvg(entities, baseOpts), renderedEntityCount: entities.length, annotationCount: drawing.annotations.length, viewSummaries: [] };
   }
+  if (drawing.views.length > MAX_DRAWING_VIEWS) {
+    throw new Error(`Drawing "${drawing.id}" exceeds maximum view limit (${drawing.views.length} > ${MAX_DRAWING_VIEWS})`);
+  }
 
   const thisAnn = new Set(drawing.annotations);
   const otherAnn = new Set(
@@ -190,8 +207,14 @@ export function renderDrawingCompositeSvg(
   const dash = `${(borderSw * 6).toFixed(2)} ${(borderSw * 3).toFixed(2)}`;
   const renderInner = (ents: Entity2D[]) => ents.length > 0 ? extractClippedInnerSvg(entitiesToSvg(ents, { ...baseOpts, viewportBounds: sheetViewport })) : "";
 
+  validateAggregateTableRenderBudgets(
+    [...prepared.map((pv) => pv.entities), annotationEntities],
+    baseOpts,
+  );
+
   const groupParts: string[] = [];
   const viewSummaries: RenderedViewSummary[] = [];
+  let compositeGroupBytes = 0;
   for (const pv of prepared) {
     const inner = renderInner(pv.entities);
     const [fx, fyTop, fyBot, fw, fh] = [
@@ -199,22 +222,33 @@ export function renderDrawingCompositeSvg(
       pv.frameBBox.maxX - pv.frameBBox.minX, pv.frameBBox.maxY - pv.frameBBox.minY,
     ];
     const midX = fx + fw / 2;
-    groupParts.push([
+    const part = [
       `  <g class="cad-drawing-view" data-view-id="${escapeXml(pv.view.id)}" data-view-type="${escapeXml(pv.view.viewType)}" data-source-id="${escapeXml(pv.view.sourceId)}" data-scale="${pv.view.scale}" data-position="${pv.effectivePosition[0]},${pv.effectivePosition[1]}">`,
       `    <rect class="cad-view-border" x="${fx}" y="${fyTop}" width="${fw}" height="${fh}" fill="none" stroke="#667799" stroke-width="${borderSw}" stroke-dasharray="${dash}"/>`,
       inner ? `    ${inner}` : "",
       pv.entities.length === 0 ? `    <text x="${midX}" y="${fyTop + fh / 2}" text-anchor="middle" font-family="${FONT_FAMILY}" font-size="${labelFontSize * 0.85}" fill="#888888">No geometry</text>` : "",
       `    <text class="cad-view-label" x="${midX}" y="${fyBot + labelFontSize * 1.15}" text-anchor="middle" font-family="${FONT_FAMILY}" font-size="${labelFontSize}" fill="#223344">${escapeXml(pv.label)}</text>`,
       `  </g>`,
-    ].filter(Boolean).join("\n"));
+    ].filter(Boolean).join("\n");
+    compositeGroupBytes += Buffer.byteLength(part, "utf8") + 1;
+    assertCompositeSvgByteBudget(compositeGroupBytes);
+    groupParts.push(part);
     viewSummaries.push({ id: pv.view.id, viewType: pv.view.viewType, sourceId: pv.view.sourceId, scale: pv.view.scale, position: pv.effectivePosition, entityCount: pv.sourceEntityCount });
   }
 
   const annInner = renderInner(annotationEntities);
-  if (annInner) groupParts.push(`  <g class="cad-drawing-annotations" data-count="${annotationEntities.length}">\n    ${annInner}\n  </g>`);
+  if (annInner) {
+    const annPart = `  <g class="cad-drawing-annotations" data-count="${annotationEntities.length}">\n    ${annInner}\n  </g>`;
+    compositeGroupBytes += Buffer.byteLength(annPart, "utf8") + 1;
+    assertCompositeSvgByteBudget(compositeGroupBytes);
+    groupParts.push(annPart);
+  }
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${ox} 0 ${w} ${h}">\n${groupParts.join("\n")}\n</svg>`;
+  assertCompositeSvgByteBudget(Buffer.byteLength(svg, "utf8"));
 
   return {
-    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${ox} 0 ${w} ${h}">\n${groupParts.join("\n")}\n</svg>`,
+    svg,
     renderedEntityCount: totalRendered + annotationEntities.length,
     annotationCount: annotationEntities.length,
     viewSummaries,
@@ -348,6 +382,9 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
   for (const [name, buildOptions] of viewSpecs) {
     reg(name, "Add a view with a projected 2D geometry snapshot. Set `compact_snapshot` to store digests in place of per-entity geometry.", viewSchema, (args) => {
       const drawing = requireDrawing(args.drawing_id);
+      if (drawing.views.length >= MAX_DRAWING_VIEWS) {
+        throw new Error(`Drawing "${drawing.id}" exceeds maximum view limit (${MAX_DRAWING_VIEWS})`);
+      }
       let sourceId = "scene";
       if (args.solid_id) {
         if (!session.sceneGraph.getEntity(args.solid_id)) throw new Error(`Solid or entity not found: ${args.solid_id}`);

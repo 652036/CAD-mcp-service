@@ -2,6 +2,11 @@ import { randomUUID } from "node:crypto";
 import type { DrawingRecord, DrawingState, DrawingViewRecord } from "./types.js";
 import { fastClone } from "../utils/common.js";
 
+export const MAX_DRAWING_VIEWS = 64;
+export const DRAWING_LIMITS = Object.freeze({
+  maxViews: MAX_DRAWING_VIEWS,
+});
+
 export type DrawingInternalSnapshot = {
   drawings: Map<string, DrawingRecord>;
 };
@@ -48,6 +53,11 @@ export class DrawingManager {
   }
 
   restoreState(state: DrawingState): void {
+    for (const d of state.drawings) {
+      if (d.views.length > MAX_DRAWING_VIEWS) {
+        throw new Error(`Drawing "${d.id}" exceeds maximum view limit (${d.views.length} > ${MAX_DRAWING_VIEWS})`);
+      }
+    }
     this.drawings = new Map();
     this.drawingsShared = false;
     for (const d of state.drawings) this.drawings.set(d.id, fastClone(d));
@@ -82,6 +92,10 @@ export class DrawingManager {
     position: [number, number],
     options?: Record<string, unknown>,
   ): DrawingViewRecord {
+    const existing = this.requireDrawing(drawingId);
+    if (existing.views.length >= MAX_DRAWING_VIEWS) {
+      throw new Error(`Drawing "${existing.id}" exceeds maximum view limit (${MAX_DRAWING_VIEWS})`);
+    }
     const drawing = this.requireMutableDrawing(drawingId);
     const view: DrawingViewRecord = {
       id: randomUUID(),

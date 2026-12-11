@@ -54,6 +54,8 @@
 
 Polygon area tools allow up to one million candidate edge pairs per ring during self-intersection checks.
 
+Drawings allow at most 64 views per drawing sheet, and composite drawing rendering (`generate_pdf`) enforces aggregate table render limits and an 8 MiB composite SVG byte budget across all views and annotations combined.
+
 ## Live AutoCAD Tools
 
 - `autocad_status`
