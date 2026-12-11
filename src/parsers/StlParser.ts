@@ -489,6 +489,7 @@ export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): Triangle
   const cellHead = new Int32Array(cellTableSize).fill(-1);
   const cellTail = new Int32Array(cellTableSize).fill(-1);
   const cellNext = new Int32Array(vertCount).fill(-1);
+  const cellHashes = new Int32Array(vertCount);
   const weldedPos = new Float64Array(vertCount * 3);
   let weldedCount = 0;
   const remap = new Int32Array(vertCount).fill(-1);
@@ -507,8 +508,10 @@ export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): Triangle
       for (let gy = gy0; gy <= gy1; gy++) {
         const hxy = hx ^ Math.imul(gy, 19349663);
         for (let gz = gz0; gz <= gz1; gz++) {
-          const slot = (hxy ^ Math.imul(gz, 83492791)) & cellMask;
+          const hash = hxy ^ Math.imul(gz, 83492791);
+          const slot = hash & cellMask;
           for (let c = cellHead[slot]; c !== -1; c = cellNext[c]) {
+            if (cellHashes[c] !== hash) continue;
             const c3 = c * 3;
             const dx = x - weldedPos[c3], dy = y - weldedPos[c3 + 1], dz = z - weldedPos[c3 + 2];
             if (dx * dx + dy * dy + dz * dz <= tolSq) { matched = c; break outer; }
@@ -526,7 +529,9 @@ export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): Triangle
       weldedPos[w3 + 2] = z;
       remap[i] = nextIdx;
       const gx = Math.floor(x * invCell), gy = Math.floor(y * invCell), gz = Math.floor(z * invCell);
-      const slot = (Math.imul(gx, 73856093) ^ Math.imul(gy, 19349663) ^ Math.imul(gz, 83492791)) & cellMask;
+      const hash = Math.imul(gx, 73856093) ^ Math.imul(gy, 19349663) ^ Math.imul(gz, 83492791);
+      cellHashes[nextIdx] = hash;
+      const slot = hash & cellMask;
       const tail = cellTail[slot];
       if (tail === -1) {
         cellHead[slot] = nextIdx;

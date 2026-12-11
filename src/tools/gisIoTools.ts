@@ -7,7 +7,7 @@ import { parseCsvPointsWithStats } from "../parsers/CsvParser.js";
 import { exportEntitiesToGeoJsonWithReport, parseGeoJsonToEntities } from "../parsers/GeoJsonParser.js";
 import { exportEntitiesToShapefileZip, parseShapefileToEntities } from "../parsers/ShapefileParser.js";
 import type { CadSession } from "../session/index.js";
-import { assertLayerUnlocked, ensureLayerForCreate, lengthUnitSchema, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, ensureLayerForCreate, fastClone, lengthUnitSchema, toolError } from "../utils/common.js";
 import { transformBetweenLocalAndWorld } from "../utils/crs.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
@@ -27,7 +27,7 @@ function scaleAndCommit(session: CadSession, raw: readonly NewEntity2D[], unitAr
   if (count === 0) return [];
   const unit: LengthUnit = normalizeLengthUnit(unitArg);
   const explicitUnit = unitArg !== undefined;
-  const isMm = unit === "mm";
+  const mmPerUnit = toMillimetres(1, unit);
   const hasOverrideLayer = Boolean(overrideLayer && overrideLayer !== "");
   const entities = new Array<NewEntity2D>(count);
   const seenIds = new Set<string>();
@@ -49,37 +49,18 @@ function scaleAndCommit(session: CadSession, raw: readonly NewEntity2D[], unitAr
       checkedLayers.add(layerKey);
     }
 
-    const props = entity.properties ? { ...entity.properties } : {};
+    const props = entity.properties ? fastClone(entity.properties) : {};
     if (Array.isArray(props.holes)) {
-      const rawHoles = props.holes as unknown[];
-      const scaledHoles = new Array(rawHoles.length);
-      for (let h = 0; h < rawHoles.length; h++) {
-        const hole = rawHoles[h];
-        if (Array.isArray(hole)) {
-          if (isMm) {
-            scaledHoles[h] = (hole as number[]).slice();
-          } else {
-            const nums = hole as number[];
-            const out = new Array<number>(nums.length);
-            for (let k = 0; k < nums.length; k++) out[k] = toMillimetres(nums[k], unit);
-            scaledHoles[h] = out;
-          }
-        } else {
-          scaledHoles[h] = hole;
-        }
+      for (const hole of props.holes) {
+        if (!Array.isArray(hole)) continue;
+        for (let k = 0; k < hole.length; k++) hole[k] *= mmPerUnit;
       }
-      props.holes = scaledHoles;
     }
     if (explicitUnit) props.sourceUnit = unit;
 
-    let coords: number[];
-    if (isMm) {
-      coords = entity.coords.slice();
-    } else {
-      const srcCoords = entity.coords;
-      coords = new Array<number>(srcCoords.length);
-      for (let k = 0; k < srcCoords.length; k++) coords[k] = toMillimetres(srcCoords[k], unit);
-    }
+    const srcCoords = entity.coords;
+    const coords = new Array<number>(srcCoords.length);
+    for (let k = 0; k < srcCoords.length; k++) coords[k] = srcCoords[k] * mmPerUnit;
 
     entities[i] = {
       ...entity,

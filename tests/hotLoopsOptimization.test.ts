@@ -229,6 +229,22 @@ test("weldTriangleMesh matches reference on shared vertices, NaN/Infinity, degen
   assert.equal(Object.is(actual.positions[0], -0), false);
 });
 
+test("weldTriangleMesh keeps distinct triangles when neighboring cells share a hash bucket", () => {
+  const positions = [
+    -39.5, -48.5, -43.5,
+    -40.5, -47.5, -44.5,
+    -40, -48, -44,
+    100, 100, 100,
+    100, 103, 100,
+  ];
+  const indices = [0, 3, 4, 2, 3, 4];
+
+  assert.deepEqual(weldTriangleMesh({ positions, indices }, 1), {
+    positions: [...positions.slice(0, 3), ...positions.slice(9), ...positions.slice(3, 6)],
+    indices: [0, 1, 2, 3, 1, 2],
+  });
+});
+
 test("parseCsvPointsWithStats and parseCsvRows handle BOM, quoted commas, escaped quotes, CRLF, and invalid rows", () => {
   const csv = [
     "\ufeffid, x , y , z , note , kind",
@@ -281,6 +297,29 @@ test("parseCsvPointsWithStats and parseCsvRows handle BOM, quoted commas, escape
     kind: "well",
   });
   assert.equal(explicitKind[0].properties?.kind, "well");
+});
+
+test("parseCsvPointsWithStats supports shared columns and ignores empty optional column names", () => {
+  const shared = parseCsvPointsWithStats('value\n002\n"003"', {
+    xColumn: "value",
+    yColumn: "value",
+    zColumn: "value",
+    idColumn: "value",
+  });
+  assert.equal(shared.skipped, 0);
+  assert.deepEqual(shared.entities.map(({ id, coords, properties }) => ({
+    id, coords, elevation: properties?.elevation, label: properties?.label,
+  })), [
+    { id: "002", coords: [2, 2], elevation: 2, label: "002" },
+    { id: "003", coords: [3, 3], elevation: 3, label: "003" },
+  ]);
+
+  const [emptyOptionalNames] = parseCsvPointsToEntities("x,y,\n2,3,4", {
+    zColumn: "",
+    idColumn: "",
+  });
+  assert.equal(emptyOptionalNames.id, undefined);
+  assert.deepEqual(emptyOptionalNames.properties, { kind: "sampling_point", source: "csv-points", "": "4" });
 });
 
 test("import_csv_points enforces duplicate IDs, locked layers, and SceneGraph.addEntities CoW snapshot isolation", async () => {
@@ -360,6 +399,31 @@ test("import_csv_points enforces duplicate IDs, locked layers, and SceneGraph.ad
   assert.equal(sg.getEntityRef(id)?.properties?.tag, "orig");
 });
 
+test("import_geojson isolates multipart entity properties and normalizes default millimetre coordinates", async () => {
+  await withMcpClient(registerGisIoTools, async (client, session) => {
+    const result = await client.callTool({
+      name: "import_geojson",
+      arguments: {
+        content: JSON.stringify({
+          type: "Feature",
+          id: "sites",
+          properties: { survey: { tag: "phase A" } },
+          geometry: { type: "MultiPoint", coordinates: [[1, 2], ["3.25", "4.5"]] },
+        }),
+      },
+    });
+    assert.equal(result.isError, undefined);
+
+    const first = session.sceneGraph.getEntityRef("sites:1");
+    const second = session.sceneGraph.getEntityRef("sites:2");
+    assert.deepEqual(first?.coords, [1, 2]);
+    assert.deepEqual(second?.coords, [3.25, 4.5]);
+    assert.deepEqual(first?.properties?.survey, { tag: "phase A" });
+    assert.deepEqual(second?.properties?.survey, { tag: "phase A" });
+    assert.notEqual(first?.properties?.survey, second?.properties?.survey);
+  });
+});
+
 test("selectEntitiesInsidePolygon and pointInPolygon match brute-force on 32+ vertex rings, holes, and boundaries", () => {
   const outerCoords: number[] = [];
   const outerN = 128;
@@ -425,6 +489,23 @@ test("selectEntitiesInsidePolygon and pointInPolygon match brute-force on 32+ ve
   assert.equal(selectedIds.has("hole-center"), false);
 });
 
+test("pointInPolygon preserves short-edge boundary tolerance across Y-bands", () => {
+  const hole = [0, 0, 10, 0, 10, 4.99, 5, 4.99, 5, 5 - 2e-9, 10, 5 - 2e-9, 10, 10];
+  for (let i = 24; i >= 1; i--) hole.push(i * 10 / 25, 10);
+  hole.push(0, 10);
+
+  const polygon: Entity2D = {
+    id: "polygon-short-hole-edge",
+    type: "polygon",
+    coords: [-1, -1, 11, -1, 11, 11, -1, 11],
+    layer: "0",
+    properties: { holes: [hole] },
+  };
+  const point = { x: 5, y: 5 + 2e-9 };
+  assert.equal(bruteForcePointInRing(point.x, point.y, hole, false), false);
+  assert.equal(pointInPolygon(point, polygon), true);
+});
+
 test("getEntityPlanarArea and measure_polygon_area_stats match reference on simple, figure-8, and 200-vertex self-intersecting polygons", async () => {
   // 1. Figure-8 bowtie: two triangles of area 25 each => total 50
   const bowtie: Entity2D = {
@@ -435,6 +516,12 @@ test("getEntityPlanarArea and measure_polygon_area_stats match reference on simp
   };
   assert.ok(Math.abs(getEntityPlanarArea(bowtie) - 50) < 1e-9);
   assert.ok(Math.abs(getEntityPlanarArea(bowtie, { selfIntersecting: true }) - 50) < 1e-9);
+
+  const wideBowtie: Entity2D = {
+    ...bowtie,
+    coords: [0, 0, 1e200, 1e-200, 1e200, 0, 0, 1e-200],
+  };
+  assert.equal(getEntityPlanarArea(wideBowtie), 0.5);
 
   // 2. Multi-crossing 200-vertex self-intersecting polygon
   const self200Coords: number[] = [];

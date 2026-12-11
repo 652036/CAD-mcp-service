@@ -131,13 +131,12 @@ function scanlinePolygonArea(points: readonly Point2D[]): number {
   const order = new Int32Array(n);
   const ax = new Float64Array(n);
   const ay = new Float64Array(n);
-  const bx = new Float64Array(n);
-  const by = new Float64Array(n);
+  const edgeDx = new Float64Array(n);
+  const edgeDy = new Float64Array(n);
   const minX = new Float64Array(n);
   const maxX = new Float64Array(n);
   const minY = new Float64Array(n);
   const maxY = new Float64Array(n);
-  const slope = new Float64Array(n);
   const nonVertical = new Uint8Array(n);
   const xs: number[] = new Array<number>(n);
 
@@ -145,14 +144,11 @@ function scanlinePolygonArea(points: readonly Point2D[]): number {
     order[i] = i;
     const a = points[i], b = points[(i + 1) % n];
     ax[i] = a.x; ay[i] = a.y;
-    bx[i] = b.x; by[i] = b.y;
     if (a.x <= b.x) { minX[i] = a.x; maxX[i] = b.x; } else { minX[i] = b.x; maxX[i] = a.x; }
     if (a.y <= b.y) { minY[i] = a.y; maxY[i] = b.y; } else { minY[i] = b.y; maxY[i] = a.y; }
-    const dxEdge = b.x - a.x;
-    if (Math.abs(dxEdge) > EPS) {
-      nonVertical[i] = 1;
-      slope[i] = (b.y - a.y) / dxEdge;
-    }
+    edgeDx[i] = b.x - a.x;
+    edgeDy[i] = b.y - a.y;
+    if (Math.abs(edgeDx[i]) > EPS) nonVertical[i] = 1;
     xs[i] = a.x;
   }
 
@@ -222,7 +218,7 @@ function scanlinePolygonArea(points: readonly Point2D[]): number {
       const e = active[k];
       if (maxX[e] <= xm) continue;
       active[writeIdx++] = e;
-      ys[ysLen++] = ay[e] + (xm - ax[e]) * slope[e];
+      ys[ysLen++] = ay[e] + ((xm - ax[e]) / edgeDx[e]) * edgeDy[e];
     }
     activeLen = writeIdx;
 
@@ -691,6 +687,7 @@ export function computeSectionArea(
 }
 
 const RING_YBAND_THRESHOLD = 32;
+const RING_YBAND_MAX_REFS_PER_EDGE = 16;
 
 type FlatRing = {
   xs: Float64Array;
@@ -714,13 +711,13 @@ function toFlatRing(coords: readonly number[]): FlatRing {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (let i = 0; i < n; i++) {
     const x = coords[i * 2], y = coords[i * 2 + 1];
-    xs[i] = x; ys[i] = y;
+    xs[i + 1] = x; ys[i + 1] = y;
     if (x < minX) minX = x; if (x > maxX) maxX = x;
     if (y < minY) minY = y; if (y > maxY) maxY = y;
   }
   if (n > 0) {
-    xs[n] = xs[0];
-    ys[n] = ys[0];
+    xs[0] = xs[n];
+    ys[0] = ys[n];
   }
 
   let bandCount = 0;
@@ -735,37 +732,42 @@ function toFlatRing(coords: readonly number[]): FlatRing {
     const spanY = (maxY - minY) + 2 * EPS;
     invBandH = bandCount / spanY;
     const maxBand = bandCount - 1;
-    const counts = new Int32Array(bandCount);
     const edgeB0 = new Int32Array(n);
     const edgeB1 = new Int32Array(n);
+    let total = 0;
+    const maxReferences = n * RING_YBAND_MAX_REFS_PER_EDGE;
 
     for (let e = 0; e < n; e++) {
-      const ay = ys[e], by = ys[e + 1];
-      const eyMin = (ay <= by ? ay : by) - EPS;
-      const eyMax = (ay <= by ? by : ay) + EPS;
+      const ax = xs[e + 1], ay = ys[e + 1], bx = xs[e], by = ys[e];
+      const dx = bx - ax, dy = by - ay;
+      const lengthSq = dx * dx + dy * dy;
+      // The boundary test allows both cross- and dot-product error, even past an endpoint.
+      const padding = lengthSq > 0
+        ? Math.max(EPS, EPS * (Math.abs(dx) + Math.abs(dy)) / lengthSq)
+        : Infinity;
+      const eyMin = Math.min(ay, by) - padding;
+      const eyMax = Math.max(ay, by) + padding;
       let b0 = Math.floor((eyMin - bandMinY) * invBandH);
       let b1 = Math.floor((eyMax - bandMinY) * invBandH);
       if (b0 < 0) b0 = 0; else if (b0 > maxBand) b0 = maxBand;
       if (b1 < 0) b1 = 0; else if (b1 > maxBand) b1 = maxBand;
       edgeB0[e] = b0;
       edgeB1[e] = b1;
-      for (let b = b0; b <= b1; b++) counts[b]++;
+      total += b1 - b0 + 1;
+      if (total > maxReferences) break;
     }
 
-    bandOffsets = new Int32Array(bandCount + 1);
-    let total = 0;
-    for (let b = 0; b < bandCount; b++) {
-      bandOffsets[b] = total;
-      total += counts[b];
-    }
-    bandOffsets[bandCount] = total;
+    if (total <= maxReferences) {
+      bandOffsets = new Int32Array(bandCount + 1);
+      for (let e = 0; e < n; e++) {
+        for (let b = edgeB0[e]; b <= edgeB1[e]; b++) bandOffsets[b + 1]++;
+      }
+      for (let b = 0; b < bandCount; b++) bandOffsets[b + 1] += bandOffsets[b];
 
-    bandEdges = new Int32Array(total);
-    const cursor = bandOffsets.slice(0, bandCount);
-    for (let e = 0; e < n; e++) {
-      const b0 = edgeB0[e], b1 = edgeB1[e];
-      for (let b = b0; b <= b1; b++) {
-        bandEdges[cursor[b]++] = e;
+      bandEdges = new Int32Array(total);
+      const cursor = bandOffsets.slice(0, bandCount);
+      for (let e = 0; e < n; e++) {
+        for (let b = edgeB0[e]; b <= edgeB1[e]; b++) bandEdges[cursor[b]++] = e;
       }
     }
   }
@@ -790,7 +792,7 @@ function pointInFlatRing(px: number, py: number, ring: FlatRing, includeBoundary
     const end = bandOffsets[b + 1];
     for (let k = start; k < end; k++) {
       const e = bandEdges[k];
-      const ax = xs[e], ay = ys[e], bx = xs[e + 1], by = ys[e + 1];
+      const ax = xs[e + 1], ay = ys[e + 1], bx = xs[e], by = ys[e];
       const dx = bx - ax, dy = by - ay;
       const cross = (py - ay) * dx - (px - ax) * dy;
       if (Math.abs(cross) <= EPS) {
@@ -806,7 +808,7 @@ function pointInFlatRing(px: number, py: number, ring: FlatRing, includeBoundary
 
   const n = ring.edgeCount;
   for (let e = 0; e < n; e++) {
-    const ax = xs[e], ay = ys[e], bx = xs[e + 1], by = ys[e + 1];
+    const ax = xs[e + 1], ay = ys[e + 1], bx = xs[e], by = ys[e];
     const dx = bx - ax, dy = by - ay;
     const cross = (py - ay) * dx - (px - ax) * dy;
     if (Math.abs(cross) <= EPS) {

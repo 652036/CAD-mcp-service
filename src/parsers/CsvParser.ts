@@ -254,8 +254,8 @@ export function parseCsvPointsWithStats(
     const h = headers[c];
     if (xIdx === -1 && h === xColumn) xIdx = c;
     if (yIdx === -1 && h === yColumn) yIdx = c;
-    if (zIdx === -1 && zColumn !== undefined && h === zColumn) zIdx = c;
-    if (idIdx === -1 && idColumn !== undefined && h === idColumn) idIdx = c;
+    if (zIdx === -1 && zColumn && h === zColumn) zIdx = c;
+    if (idIdx === -1 && idColumn && h === idColumn) idIdx = c;
   }
 
   // Map column index -> extra property slot (-1 if not an extra column)
@@ -316,18 +316,14 @@ export function parseCsvPointsWithStats(
           : (fEnd === start || sliceTrimmed(input, start, fEnd) === "");
       }
 
-      if (col === xIdx) {
-        xVal = isQuoted
+      if (col === xIdx || col === yIdx || col === zIdx) {
+        const value = isQuoted
           ? (fStr ? Number(fStr) : NaN)
           : parseFastFloat(input, start, fEnd);
-      } else if (col === yIdx) {
-        yVal = isQuoted
-          ? (fStr ? Number(fStr) : NaN)
-          : parseFastFloat(input, start, fEnd);
-      } else if (col === zIdx) {
-        zVal = isQuoted
-          ? (fStr ? Number(fStr) : NaN)
-          : parseFastFloat(input, start, fEnd);
+        if (col === xIdx) xVal = value;
+        if (col === yIdx) yVal = value;
+        if (col === zIdx) zVal = value;
+        if (col === idIdx) idVal = isQuoted ? fStr! : sliceTrimmed(input, start, fEnd);
       } else if (col === idIdx) {
         idVal = isQuoted ? fStr! : sliceTrimmed(input, start, fEnd);
       } else if (col < headerCount) {
