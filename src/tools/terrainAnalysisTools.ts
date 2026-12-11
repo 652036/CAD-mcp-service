@@ -7,7 +7,7 @@ import { is2dEntity } from "../utils/entityKinds.js";
 import {
   computeCutFillVolumeFromSamples, computeGridSurfaceVolume, computeSectionArea,
   getEntityElevation, getEntityPlanarArea, getProfileLength,
-  isSelfIntersectingEntity, POLYGON_AREA_LIMITS, sampleProfileFromPoints, selectEntitiesInsidePolygon,
+  measureEntityPlanarArea, POLYGON_AREA_LIMITS, sampleProfileFromPoints, selectEntitiesInsidePolygon,
 } from "../utils/terrainMath.js";
 import { mcpJson } from "./mcpJson.js";
 import { normalizeLengthUnit, toMillimetres, type LengthUnit } from "./units.js";
@@ -86,11 +86,8 @@ export function registerTerrainAnalysisTools(server: McpServer, session: CadSess
       const rows = polygons.map((entity) => {
         let measurement = measurements.get(entity.id);
         if (!measurement) {
-          const selfIntersecting = isSelfIntersectingEntity(entity);
-          measurement = {
-            selfIntersecting,
-            area: getEntityPlanarArea(entity, { selfIntersecting }) / areaDivisor,
-          };
+          const { area, selfIntersecting } = measureEntityPlanarArea(entity);
+          measurement = { selfIntersecting, area: area / areaDivisor };
           measurements.set(entity.id, measurement);
         }
         const { area, selfIntersecting } = measurement;

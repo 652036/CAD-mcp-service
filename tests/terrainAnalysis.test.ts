@@ -1,8 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Entity, Entity2D } from "../src/core/types.js";
 import { CadSession } from "../src/session/CadSession.js";
+import { registerTools } from "../src/tools/register.js";
 import { is2dEntity } from "../src/utils/entityKinds.js";
 import { distance } from "../src/utils/math2d.js";
 import {
@@ -14,6 +18,7 @@ import {
   getEntityLineworkPoints,
   getEntityPlanarArea,
   getProfileLength,
+  POLYGON_AREA_LIMITS,
   sampleProfileFromPoints,
   selectEntitiesInsidePolygon,
   type SampledProfilePoint,
@@ -350,4 +355,232 @@ test("sampleProfileFromPoints scales efficiently on large profiles and point clo
     sampleProfileFromPoints(profile, subset, 30),
     bruteForceSampleProfileFromPoints(profile, subset, 30),
   );
+});
+
+function makeGoldenAngleCrossingPoints(count: number, radius = 1000): Array<{ x: number; y: number }> {
+  const pts: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i < count; i++) {
+    pts.push({
+      x: Math.cos(i * 2.399963229728653) * radius,
+      y: Math.sin(i * 2.399963229728653) * radius,
+    });
+  }
+  return pts;
+}
+
+function makeStarCoords(vertexCount: number, radius = 10, offsetX = 0, offsetY = 0): number[] {
+  const coords: number[] = [];
+  const step = Math.floor(vertexCount / 2) - 1;
+  for (let i = 0; i < vertexCount; i++) {
+    const idx = (i * step) % vertexCount;
+    const angle = (2 * Math.PI * idx) / vertexCount;
+    coords.push(offsetX + Math.cos(angle) * radius, offsetY + Math.sin(angle) * radius);
+  }
+  return coords;
+}
+
+test("getEntityPlanarArea computes exact unsigned areas for simple and figure-8 shapes and shares budgets across holes", () => {
+  // Simple polygon with a simple hole
+  const squareWithSimpleHole: Entity2D = {
+    id: "square-with-hole",
+    type: "polygon",
+    layer: "0",
+    coords: [0, 0, 20, 0, 20, 20, 0, 20],
+    properties: {
+      closed: true,
+      holes: [[5, 5, 15, 5, 15, 15, 5, 15]],
+    },
+  };
+  assert.equal(getEntityPlanarArea(squareWithSimpleHole), 300);
+
+  // Small self-intersecting figure-8 polygon and closed polyline
+  const figure8Polygon: Entity2D = {
+    id: "figure-8-poly",
+    type: "polygon",
+    layer: "0",
+    coords: [0, 0, 10, 10, 10, 0, 0, 10],
+    properties: { closed: true },
+  };
+  assert.ok(Math.abs(getEntityPlanarArea(figure8Polygon) - 50) < 1e-9);
+
+  const figure8Polyline: Entity2D = {
+    id: "figure-8-polyline",
+    type: "polyline",
+    layer: "0",
+    coords: [0, 0, 10, 10, 10, 0, 0, 10],
+    closed: true,
+  };
+  assert.ok(Math.abs(getEntityPlanarArea(figure8Polyline) - 50) < 1e-9);
+
+  // Simple outer ring with a small self-intersecting bowtie hole subtracts exact unsigned hole area
+  const outerWithBowtieHole: Entity2D = {
+    id: "outer-with-bowtie-hole",
+    type: "polygon",
+    layer: "0",
+    coords: [0, 0, 20, 0, 20, 20, 0, 20],
+    properties: {
+      closed: true,
+      holes: [[2, 2, 12, 12, 12, 2, 2, 12]],
+    },
+  };
+  assert.ok(Math.abs(getEntityPlanarArea(outerWithBowtieHole) - 350) < 1e-9);
+
+  // Many small self-intersecting holes cannot bypass the per-entity vertex budget
+  const holeCountOverVertexBudget = Math.floor(POLYGON_AREA_LIMITS.maxSelfIntersectingVertices / 4) + 1;
+  const manyBowtieHoles: number[][] = [];
+  for (let i = 0; i < holeCountOverVertexBudget; i++) {
+    const ox = i * 20;
+    manyBowtieHoles.push([ox, 0, ox + 10, 10, ox + 10, 0, ox, 10]);
+  }
+  const polyWithManyBowtieHoles: Entity2D = {
+    id: "many-bowtie-holes",
+    type: "polygon",
+    layer: "0",
+    coords: [0, 0, 10000, 0, 10000, 1000, 0, 1000],
+    properties: {
+      closed: true,
+      holes: manyBowtieHoles,
+    },
+  };
+  assert.throws(
+    () => getEntityPlanarArea(polyWithManyBowtieHoles),
+    /vertex count .* exceeds maximum supported limit/,
+  );
+
+  // Multiple self-intersecting star holes within individual limits still trip the shared intersection budget
+  // A 61-vertex star has 61 * (61 - 5) / 2 = 1708 intersections (each < 4096, 3 * 1708 = 5124 > 4096; 3 * 61 = 183 <= 512)
+  const polyWithDenseStarHoles: Entity2D = {
+    id: "dense-star-holes",
+    type: "polygon",
+    layer: "0",
+    coords: [0, 0, 1000, 0, 1000, 1000, 0, 1000],
+    properties: {
+      closed: true,
+      holes: [
+        makeStarCoords(61, 10, 100, 100),
+        makeStarCoords(61, 10, 200, 100),
+        makeStarCoords(61, 10, 300, 100),
+      ],
+    },
+  };
+  assert.throws(
+    () => getEntityPlanarArea(polyWithDenseStarHoles),
+    /intersection count exceeds maximum supported limit/,
+  );
+});
+
+test("MCP polygon area stats preserves ordinary holes and self-intersection reporting", async () => {
+  const session = new CadSession();
+  const server = new McpServer({ name: "terrain-area-test", version: "1.0.0" });
+  const client = new Client({ name: "terrain-area-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  registerTools(server, session);
+
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    const parcel = session.sceneGraph.createPolygon([0, 0, 20, 0, 20, 20, 0, 20], {
+      properties: { holes: [[5, 5, 15, 5, 15, 15, 5, 15]], region: "A" },
+    });
+    const figure8 = session.sceneGraph.createPolygon([0, 0, 10, 10, 10, 0, 0, 10], {
+      properties: { region: "B" },
+    });
+    const res = await client.callTool({
+      name: "measure_polygon_area_stats",
+      arguments: { entity_ids: [parcel, figure8, parcel], unit: "cm", group_by: "region" },
+    });
+    assert.equal(res.isError, undefined);
+    const { success, data } = JSON.parse((res.content as Array<{ text: string }>)[0].text);
+    assert.equal(success, true);
+    assert.equal(data.total_area, 6.5);
+    assert.deepEqual(data.grouped, { A: 6, B: 0.5 });
+    assert.equal(data.rows[0].self_intersecting, undefined);
+    assert.equal(data.rows[1].self_intersecting, true);
+    assert.equal(data.warnings.length, 1);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("MCP measure_polygon_area_stats and compute_cut_fill_volume fail fast on high-intersection polygons", async () => {
+  const session = new CadSession();
+  const server = new McpServer({ name: "terrain-complexity-test", version: "1.0.0" });
+  const client = new Client({ name: "terrain-complexity-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  registerTools(server, session);
+
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    // Create 400-vertex golden-angle crossing polygon via MCP create_polygon
+    const pts = makeGoldenAngleCrossingPoints(400, 1000);
+    const createRes = await client.callTool({
+      name: "create_polygon",
+      arguments: { points: pts, closed: true },
+    });
+    assert.equal(createRes.isError, undefined);
+    const createPayload = JSON.parse((createRes.content as Array<{ text: string }>)[0].text);
+    assert.equal(createPayload.success, true);
+    const polyId: string = createPayload.entity_ids[0];
+
+    // measure_polygon_area_stats rejects cleanly via toolError well under 500ms
+    const t0 = performance.now();
+    const areaRes = await client.callTool({
+      name: "measure_polygon_area_stats",
+      arguments: { entity_ids: [polyId] },
+    });
+    const areaElapsedMs = performance.now() - t0;
+    assert.equal(areaRes.isError, true);
+    const areaPayload = JSON.parse((areaRes.content as Array<{ text: string }>)[0].text);
+    assert.equal(areaPayload.success, false);
+    assert.match(areaPayload.error, /exceeds maximum supported limit/);
+    assert.ok(areaElapsedMs < 500, `Expected measure_polygon_area_stats < 500ms, got ${areaElapsedMs.toFixed(2)}ms`);
+
+    // compute_cut_fill_volume rejects cleanly via toolError well under 500ms
+    const t1 = performance.now();
+    const volRes = await client.callTool({
+      name: "compute_cut_fill_volume",
+      arguments: { boundary_id: polyId, base_elevation: 0 },
+    });
+    const volElapsedMs = performance.now() - t1;
+    assert.equal(volRes.isError, true);
+    const volPayload = JSON.parse((volRes.content as Array<{ text: string }>)[0].text);
+    assert.equal(volPayload.success, false);
+    assert.match(volPayload.error, /exceeds maximum supported limit/);
+    assert.ok(volElapsedMs < 500, `Expected compute_cut_fill_volume < 500ms, got ${volElapsedMs.toFixed(2)}ms`);
+
+    // Polygon with cumulative hole complexity exceeding budget also fails cleanly in both tools
+    const holeSplitId = session.sceneGraph.createPolygon([0, 0, 1000, 0, 1000, 1000, 0, 1000], {
+      properties: {
+        closed: true,
+        holes: [
+          makeStarCoords(61, 10, 100, 100),
+          makeStarCoords(61, 10, 200, 100),
+          makeStarCoords(61, 10, 300, 100),
+        ],
+      },
+    });
+    const holeAreaRes = await client.callTool({
+      name: "measure_polygon_area_stats",
+      arguments: { entity_ids: [holeSplitId] },
+    });
+    assert.equal(holeAreaRes.isError, true);
+    const holeAreaPayload = JSON.parse((holeAreaRes.content as Array<{ text: string }>)[0].text);
+    assert.equal(holeAreaPayload.success, false);
+    assert.match(holeAreaPayload.error, /exceeds maximum supported limit/);
+
+    const holeVolRes = await client.callTool({
+      name: "compute_cut_fill_volume",
+      arguments: { boundary_id: holeSplitId, base_elevation: 0 },
+    });
+    assert.equal(holeVolRes.isError, true);
+    const holeVolPayload = JSON.parse((holeVolRes.content as Array<{ text: string }>)[0].text);
+    assert.equal(holeVolPayload.success, false);
+    assert.match(holeVolPayload.error, /exceeds maximum supported limit/);
+  } finally {
+    await client.close();
+    await server.close();
+  }
 });
