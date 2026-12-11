@@ -4,7 +4,7 @@ import { access, lstat, mkdir, open, readFile, rename, rm } from "node:fs/promis
 import { dirname, join } from "node:path";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
-import { parseProjectFileJson, validateProjectFile } from "./codec.js";
+import { parseProjectFileJson } from "./codec.js";
 import type { CadProjectFileV1 } from "./format.js";
 
 export async function readProjectFile(path: string): Promise<CadProjectFileV1> {
@@ -17,9 +17,10 @@ export async function writeProjectFile(
   path: string,
   file: CadProjectFileV1,
 ): Promise<void> {
-  // Validate the in-memory project file before serializing or touching disk.
-  validateProjectFile(file);
+  // Validate exactly what the loader will see before touching the destination.
+  // The checked string is the one we write, so there is only one serialization.
   const body = JSON.stringify(file, null, 2);
+  parseProjectFileJson(body);
 
   // The guard resolves existing in-workspace links to the canonical target.
   // Use that checked path for staging and replacement; do not re-follow the input.

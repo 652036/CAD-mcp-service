@@ -413,5 +413,5 @@ export async function exportEntitiesToShapefileZipWithReport(
 }
 
 export async function exportEntitiesToShapefileZip(entities: readonly Entity2D[], options: ShapefileExportOptions = {}): Promise<Uint8Array> {
-  return (await exportEntitiesToShapefileZipWithReport(entities, options)).zip;
+  return new Uint8Array((await exportEntitiesToShapefileZipWithReport(entities, options)).zip);
 }

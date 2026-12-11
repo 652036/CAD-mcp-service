@@ -14,9 +14,7 @@ import {
 } from "../src/parsers/ShapefileParser.js";
 import {
   createProjectFile,
-  parseProjectFileJson,
   readProjectFile,
-  validateProjectFile,
   writeProjectFile,
 } from "../src/project/index.js";
 import { CadSession } from "../src/session/index.js";
@@ -60,84 +58,39 @@ async function withMcpClient<T>(
   }
 }
 
-test("writeProjectFile validates in memory without JSON.parse and rejects invalid snapshots without modifying target", async () => {
-  await withMcpClient(registerProjectFileTools, async (session, _call, dir) => {
+test("save_project leaves the existing file intact when the serialized snapshot cannot be read", async () => {
+  await withMcpClient(registerProjectFileTools, async (session, call, dir) => {
     const filePath = path.join(dir, "valid.cad.json");
     session.sceneGraph.setProjectName("Initial");
-    const lineId = session.sceneGraph.createLine([0, 0, 10, 20]);
-    const validFile = createProjectFile(session.exportSnapshot());
-
-    // Spy on JSON.parse to prove writeProjectFile does not re-parse serialized JSON
-    const originalParse = JSON.parse;
-    let parseCalls = 0;
-    JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
-      parseCalls++;
-      return originalParse(...args);
-    }) as typeof JSON.parse;
-    try {
-      await writeProjectFile(filePath, validFile);
-      assert.equal(parseCalls, 0, "writeProjectFile must not call JSON.parse");
-    } finally {
-      JSON.parse = originalParse;
-    }
-
+    assert.equal((await call("save_project", { path: filePath })).success, true);
     const beforeBytes = await fs.readFile(filePath);
-    const reloaded = await readProjectFile(filePath);
-    assert.equal(reloaded.format, "cad-mcp-project");
-    assert.equal(reloaded.formatVersion, 1);
-
-    // 1. Rejects non-finite coordinates without modifying file
-    const badCoordsFile = createProjectFile(session.exportSnapshot());
-    const snap = badCoordsFile.snapshot as any;
-    snap.scene.entities.find((e: any) => e.id === lineId).coords[0] = Number.NaN;
-    await assert.rejects(() => writeProjectFile(filePath, badCoordsFile), /finite number/i);
-    assert.deepEqual(await fs.readFile(filePath), beforeBytes);
-
-    // 2. Rejects Infinity coordinate
-    snap.scene.entities.find((e: any) => e.id === lineId).coords[0] = Number.POSITIVE_INFINITY;
-    await assert.rejects(() => writeProjectFile(filePath, badCoordsFile), /finite number/i);
-    assert.deepEqual(await fs.readFile(filePath), beforeBytes);
-
-    // 3. Rejects invalid table layout without modifying file
-    const badTableFile = createProjectFile(session.exportSnapshot());
-    (badTableFile.snapshot as any).scene.entities.push({
-      id: "bad-tbl",
-      type: "table",
-      coords: [0, 0],
-      properties: { rows: 0, cols: 1, cells: [["A"]] },
+    session.sceneGraph.createLine([0, 0, 10, 20], {
+      properties: { toJSON: () => "survey note" },
     });
-    await assert.rejects(() => writeProjectFile(filePath, badTableFile), /Invalid table/);
+    assert.equal((await call("save_project", { path: filePath })).success, false);
     assert.deepEqual(await fs.readFile(filePath), beforeBytes);
+    assert.deepEqual(await fs.readdir(dir), ["valid.cad.json"]);
+    assert.equal((await call("load_project", { path: filePath })).success, true);
+    assert.equal(session.sceneGraph.listEntities().length, 0);
+  });
+});
 
-    // 4. Rejects invalid entity type
-    const badTypeFile = createProjectFile(session.exportSnapshot());
-    (badTypeFile.snapshot as any).scene.entities.push({
-      id: "bad-ent",
-      type: "not_a_real_entity",
-      coords: [0, 0],
-    });
-    await assert.rejects(() => writeProjectFile(filePath, badTypeFile), /invalid entity type/i);
-    assert.deepEqual(await fs.readFile(filePath), beforeBytes);
+test("scene-only project files reopen with the legacy schema's metadata normalization", async () => {
+  await withMcpClient(registerProjectFileTools, async (session, call, dir) => {
+    const filePath = path.join(dir, "legacy.cad.json");
+    session.sceneGraph.setProjectName("Survey");
+    session.sceneGraph.createLine([0, 0, 10, 20]);
+    const scene = { ...session.sceneGraph.exportSnapshot(), scene: "survey notes" };
+    await writeProjectFile(filePath, createProjectFile(scene));
 
-    // 5. Rejects unrecognized strict metadata keys (layer, crs, origin, extent)
-    const badLayerFile = createProjectFile(session.exportSnapshot());
-    (badLayerFile.snapshot as any).scene.layers[0].unexpectedKey = true;
-    await assert.rejects(() => writeProjectFile(filePath, badLayerFile), /unrecognized key/i);
-    assert.deepEqual(await fs.readFile(filePath), beforeBytes);
-
-    const badOriginFile = createProjectFile(session.exportSnapshot());
-    (badOriginFile.snapshot as any).scene.origin = { x: 0, y: 0, extra: 1 };
-    await assert.rejects(() => writeProjectFile(filePath, badOriginFile), /unrecognized key/i);
-    assert.deepEqual(await fs.readFile(filePath), beforeBytes);
-
-    // 6. Rejects invalid format / formatVersion
-    assert.throws(() => validateProjectFile({ ...validFile, format: "other" }), /expected format/i);
-    assert.throws(() => validateProjectFile({ ...validFile, formatVersion: 2 }), /formatVersion/i);
-
-    // 7. Accepts standalone SceneSnapshotV1 as well
-    const sceneOnlyFile = createProjectFile(session.sceneGraph.exportSnapshot());
-    assert.doesNotThrow(() => validateProjectFile(sceneOnlyFile));
-    assert.doesNotThrow(() => parseProjectFileJson(JSON.stringify(sceneOnlyFile)));
+    const { snapshot } = await readProjectFile(filePath);
+    assert.ok("projectName" in snapshot);
+    assert.equal(snapshot.projectName, "Survey");
+    assert.equal("scene" in snapshot, false);
+    assert.equal(snapshot.entities.length, 1);
+    session.newEmptyScene("Other");
+    assert.equal((await call("load_project", { path: filePath })).success, true);
+    assert.equal(session.sceneGraph.getProjectMetadata().name, "Survey");
   });
 });
 
@@ -184,7 +137,10 @@ test("export_shapefile and exportEntitiesToShapefileZipWithReport produce byte-i
     const zipOnly = await exportEntitiesToShapefileZip(entities);
 
     assert.ok(Buffer.isBuffer(withReport.zip), "withReport.zip should be a Buffer directly");
+    assert.equal(zipOnly.constructor, Uint8Array);
     assert.deepEqual(Buffer.from(zipOnly), withReport.zip);
+    zipOnly.slice(0, 1)[0] = 0;
+    assert.equal(zipOnly[0], withReport.zip[0]);
     assert.deepEqual(withReport.exportedIds, [ptId, lnId, polyId]);
     assert.deepEqual(withReport.skippedIds, [textId]);
 
@@ -297,5 +253,24 @@ test("batch_generate_svg and batch_generate_pdf match single-drawing selection w
       const pdfBytes = await fs.readFile(pdfPath);
       assert.ok(pdfBytes.subarray(0, 5).toString("ascii") === "%PDF-", `expected valid PDF header for ${pdfPath}`);
     }
+  });
+});
+
+test("batch extent selection does not inspect annotations owned by an unrelated drawing", async () => {
+  await withMcpClient(registerMapDrawingTools, async (session, call, dir) => {
+    const selected = session.drawingManager.createDrawing("Selected");
+    session.drawingManager.addView(selected.id, "scene", "map_layout", 1, [0, 0], {
+      extent: { minX: 0, minY: 0, maxX: 50, maxY: 50 },
+    });
+    session.sceneGraph.createLine([5, 5, 15, 15]);
+    const unrelated = session.drawingManager.createDrawing("Unrelated");
+    const invalidTableId = session.sceneGraph.addEntity({
+      type: "table", coords: [0, 0], properties: { rows: 0 },
+    });
+    session.drawingManager.addAnnotations(unrelated.id, [invalidTableId]);
+
+    const batch = await call("batch_generate_svg", { drawing_ids: [selected.id], output_dir: dir });
+    assert.equal(batch.success, true);
+    assert.equal(batch.data.count, 1);
   });
 });

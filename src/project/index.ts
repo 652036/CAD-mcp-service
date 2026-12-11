@@ -5,6 +5,5 @@ export {
   parseProjectFileJson,
   sceneSnapshotV1Schema,
   serializeProjectFile,
-  validateProjectFile,
 } from "./codec.js";
 export { readProjectFile, writeProjectFile } from "./io.js";
