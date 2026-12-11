@@ -49,7 +49,26 @@ function normalizeCrsKey(input: string): string {
   return t.toUpperCase().startsWith("EPSG:") ? `EPSG:${t.slice(5).trim()}` : t;
 }
 
+const RESERVED_CRS_KEYS = new Set([
+  "__proto__",
+  "prototype",
+  "constructor",
+  "apply",
+  "call",
+  "bind",
+  "tostring",
+  "valueof",
+  "hasownproperty",
+]);
+
 function isCrsDefinitionKey(code: string): boolean {
+  if (
+    RESERVED_CRS_KEYS.has(code.toLowerCase()) ||
+    code in Object.prototype ||
+    code in Function.prototype
+  ) {
+    return false;
+  }
   if (code.startsWith("EPSG:")) return /^EPSG:[1-9][0-9]{0,8}$/.test(code);
   return /^[a-z][a-z0-9_-]{0,31}:[a-z0-9][a-z0-9_.-]{0,63}$/i.test(code);
 }

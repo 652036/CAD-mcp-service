@@ -4,6 +4,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import proj4 from "proj4";
 import sharp from "sharp";
 import shpwrite from "shp-write";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -810,6 +811,74 @@ test("CRS registration accepts normalized EPSG numbers and qualified custom iden
   const malformed = await call("register_crs_definition", { code: "EPSG:local-grid", definition });
   assert.equal(malformed.success, false);
   assert.match(malformed.error ?? "", /positive EPSG number or a qualified identifier/i);
+});
+
+test("register_crs_definition rejects reserved prototype/function keys and malformed codes while preserving valid CRS codes", async () => {
+  const { call } = createToolHarness();
+  const wgs84Def = "+proj=longlat +datum=WGS84 +no_defs";
+  const cgcs4548Def = "+proj=tmerc +lat_0=0 +lon_0=117 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs +type=crs";
+  const krassDef = "+proj=tmerc +lat_0=0 +lon_0=117 +k=1 +x_0=500000 +y_0=0 +ellps=krass +units=m +no_defs";
+
+  assert.equal(Object.getPrototypeOf(proj4.defs), Function.prototype);
+  assert.equal(typeof proj4.defs.apply, "function");
+
+  const invalidCodes = [
+    "__proto__",
+    "  __proto__  ",
+    "__PROTO__",
+    "constructor",
+    "Constructor",
+    "prototype",
+    "apply",
+    "call",
+    "bind",
+    "toString",
+    "valueOf",
+    "hasOwnProperty",
+    ":123",
+    "EPSG:",
+    "EPSG:0",
+    "   ",
+  ];
+
+  for (const invalidCode of invalidCodes) {
+    const res = await call("register_crs_definition", { code: invalidCode, definition: wgs84Def });
+    assert.equal(res.success, false, `Expected invalid CRS code ${JSON.stringify(invalidCode)} to be rejected`);
+    assert.match(res.error ?? "", /positive EPSG number or a qualified identifier/i);
+    assert.equal(
+      Object.getPrototypeOf(proj4.defs),
+      Function.prototype,
+      `proj4.defs prototype must remain Function.prototype after rejecting ${JSON.stringify(invalidCode)}`,
+    );
+    assert.equal(
+      typeof proj4.defs.apply,
+      "function",
+      `proj4.defs.apply must remain a function after rejecting ${JSON.stringify(invalidCode)}`,
+    );
+  }
+
+  const validCases: Array<{ input: string; expected: string; def: string }> = [
+    { input: "EPSG:4548", expected: "EPSG:4548", def: cgcs4548Def },
+    { input: "4548", expected: "EPSG:4548", def: cgcs4548Def },
+    { input: "ESRI:102001", expected: "ESRI:102001", def: wgs84Def },
+    { input: "CUSTOM:KRASS_TMERC", expected: "CUSTOM:KRASS_TMERC", def: krassDef },
+  ];
+
+  for (const { input, expected, def } of validCases) {
+    const res = await call<{ code: string }>("register_crs_definition", { code: input, definition: def });
+    assert.equal(res.success, true, `Expected valid CRS code ${JSON.stringify(input)} to succeed`);
+    assert.equal(res.data?.code, expected);
+  }
+
+  // Ensure reproject_point continues to accept full +proj=... strings
+  const projReproj = await call<{ point: { x: number; y: number } }>("reproject_point", {
+    from: "EPSG:4326",
+    to: "+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs",
+    point: { x: 0, y: 0 },
+  });
+  assert.equal(projReproj.success, true);
+  assert.ok(Math.abs(projReproj.data!.point.x) < 1e-6);
+  assert.ok(Math.abs(projReproj.data!.point.y) < 1e-6);
 });
 
 test("restored raster paths require explicit reattachment before render by id", async () => {
