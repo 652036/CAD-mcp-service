@@ -1,6 +1,6 @@
 import type { Entity, NewEntity3D } from "../core/types.js";
 import { is3dEntity } from "../utils/entityKinds.js";
-import { buildStoreZip, escapeXml } from "../utils/common.js";
+import { buildStoreZip, buildStoreZipAsync, escapeXml } from "../utils/common.js";
 import {
   getBoundingBox3D,
   getStoredOcctMetrics,
@@ -608,7 +608,9 @@ export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): Triangle
   return { positions: finalPositions, indices: finalIndices };
 }
 
-export function export3mfBuffer(entities: CadEntityLike[]): Buffer {
+function build3mfZipEntries(
+  entities: CadEntityLike[],
+): Array<{ name: string; data: Buffer }> {
   const objectBlocks: string[] = [], buildItems: string[] = [];
   let objectId = 1;
   for (const solid of entities) {
@@ -637,12 +639,17 @@ export function export3mfBuffer(entities: CadEntityLike[]): Buffer {
     '<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n  <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel" />\n</Relationships>';
   const modelXml =
     `<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n  <resources>\n${objectBlocks.join("\n")}\n  </resources>\n  <build>\n${buildItems.join("\n")}\n  </build>\n</model>`;
-  return buildStoreZip(
-    [
-      { name: "[Content_Types].xml", data: Buffer.from(contentTypesXml, "utf8") },
-      { name: "_rels/.rels", data: Buffer.from(relsXml, "utf8") },
-      { name: "3D/3dmodel.model", data: Buffer.from(modelXml, "utf8") },
-    ],
-    true,
-  );
+  return [
+    { name: "[Content_Types].xml", data: Buffer.from(contentTypesXml, "utf8") },
+    { name: "_rels/.rels", data: Buffer.from(relsXml, "utf8") },
+    { name: "3D/3dmodel.model", data: Buffer.from(modelXml, "utf8") },
+  ];
+}
+
+export function export3mfBuffer(entities: CadEntityLike[]): Buffer {
+  return buildStoreZip(build3mfZipEntries(entities), true);
+}
+
+export async function export3mfBufferAsync(entities: CadEntityLike[]): Promise<Buffer> {
+  return buildStoreZipAsync(build3mfZipEntries(entities), true);
 }

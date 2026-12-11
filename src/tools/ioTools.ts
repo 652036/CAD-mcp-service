@@ -576,9 +576,10 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
   }
   server.registerTool("export_3mf", { description: "Export 3D entities to a standard ZIP/OPC 3MF package (binary Buffer).", inputSchema: exportSchema }, async (args) => {
     try {
-      const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
-      const buf = StlParser.export3mfBuffer(collectEntities(session, args.entity_ids).filter(is3dEntity));
+      let safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
+      const buf = await StlParser.export3mfBufferAsync(collectEntities(session, args.entity_ids).filter(is3dEntity));
       if (safePath) {
+        safePath = await resolveSafeWritePath(safePath);
         await mkdir(path.dirname(safePath), { recursive: true });
         await writeFile(safePath, buf);
       }
