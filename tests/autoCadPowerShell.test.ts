@@ -177,3 +177,88 @@ test("PowerShell rejects commands when AutoCAD is busy or awaiting command input
     assert.ok(!result.bridgeError.message.includes("TEST_SEND_COMMAND_WAS_CALLED"));
   }
 });
+
+test("PowerShell entities action avoids redundant COM property reads across filter and limit combinations", windowsOnly, async () => {
+  const runCountingEntities = async (params: Record<string, unknown>) => {
+    const generated = buildAutoCadScript({ action: "entities", params, target: null });
+    const fakeDiscovery = String.raw`
+  $script:propReads = New-Object 'System.Collections.Generic.List[string]'
+  function New-CountingEntity($h, $o, $l) {
+    $obj = [pscustomobject]@{ _H = $h; _O = $o; _L = $l }
+    $obj | Add-Member -MemberType ScriptProperty -Name Handle -Value { $script:propReads.Add($this._H + ':Handle'); return $this._H }
+    $obj | Add-Member -MemberType ScriptProperty -Name ObjectName -Value { $script:propReads.Add($this._H + ':ObjectName'); return $this._O }
+    $obj | Add-Member -MemberType ScriptProperty -Name Layer -Value { $script:propReads.Add($this._H + ':Layer'); return $this._L }
+    return $obj
+  }
+  $fakeEntities = @(
+    (New-CountingEntity '10' 'AcDbLine' '0'),
+    (New-CountingEntity '11' 'AcDbCircle' 'Walls'),
+    (New-CountingEntity '12' 'AcDbLine' 'Walls'),
+    (New-CountingEntity '13' 'AcDbPolyline' 'Doors'),
+    (New-CountingEntity '14' 'AcDbLine' 'walls')
+  )
+  $fakeDoc = [pscustomobject]@{
+    Name = 'first.dwg'; FullName = 'C:/cad/first.dwg'; HWND = '90001'
+    Active = $true; ReadOnly = $false; Saved = $true
+    ActiveLayer = [pscustomobject]@{ Name = '0' }; Layers = @(); ModelSpace = $fakeEntities
+  }
+  $fakeApp = [pscustomobject]@{
+    Visible = $true; Caption = 'Fake AutoCAD'; Version = '24.3'
+    Documents = @($fakeDoc); ActiveDocument = $fakeDoc
+  }
+  $apps = @(@{
+    app = $fakeApp
+    identity = @{ windowHandle = '70001'; processId = 456; processStartTime = '2026-09-12T10:00:00.0000000Z' }
+  })
+`;
+    const script = generated
+      .replace("  $apps = Get-AutoCadApps", fakeDiscovery)
+      .replace(
+        "ConvertTo-Json -InputObject $result -Compress -Depth 10",
+        "ConvertTo-Json -InputObject @{ entities = @($result); reads = @($script:propReads.ToArray()) } -Compress -Depth 10",
+      );
+    const directory = await mkdtemp(path.join(tmpdir(), "cad-mcp-powershell-entities-"));
+    const scriptPath = path.join(directory, "counting-entities.ps1");
+    try {
+      await writeFile(scriptPath, "\uFEFF" + script, "utf8");
+      const { stdout } = await execFileAsync("powershell.exe", [
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
+        "-ExecutionPolicy", "Bypass", "-File", scriptPath,
+      ], { windowsHide: true, timeout: 15000, maxBuffer: 1024 * 1024, encoding: "utf8" });
+      return JSON.parse(stdout.replace(/^\uFEFF/, "").trim()) as {
+        entities: Array<{ handle: string; objectName: string; layer: string }>;
+        reads: string[];
+      };
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  };
+
+  // Both filters: 2 matched ('12', '14'), 1 right-layer/wrong-type ('11'), 2 wrong-layer ('10', '13')
+  const both = await runCountingEntities({ limit: 50, layer: "Walls", objectName: "AcDbLine" });
+  assert.deepEqual(both.entities, [
+    { handle: "12", objectName: "AcDbLine", layer: "Walls" },
+    { handle: "14", objectName: "AcDbLine", layer: "walls" },
+  ]);
+  assert.deepEqual(both.reads, [
+    "10:Layer", "11:Layer", "11:ObjectName", "12:Layer", "12:ObjectName", "12:Handle",
+    "13:Layer", "14:Layer", "14:ObjectName", "14:Handle",
+  ]);
+
+  // Both filters + limit=1: stops at '12'
+  const limited = await runCountingEntities({ limit: 1, layer: "Walls", objectName: "AcDbLine" });
+  assert.deepEqual(limited.entities, [{ handle: "12", objectName: "AcDbLine", layer: "Walls" }]);
+  assert.deepEqual(limited.reads, ["10:Layer", "11:Layer", "11:ObjectName", "12:Layer", "12:ObjectName", "12:Handle"]);
+
+  // Layer-only filter ("0"): 1 matched, 4 unmatched
+  const layerOnly = await runCountingEntities({ limit: 50, layer: "0" });
+  assert.deepEqual(layerOnly.entities, [{ handle: "10", objectName: "AcDbLine", layer: "0" }]);
+  assert.deepEqual(layerOnly.reads, ["10:Layer", "10:Handle", "10:ObjectName", "11:Layer", "12:Layer", "13:Layer", "14:Layer"]);
+
+  // ObjectName-only filter: 1 matched ('11'), 4 unmatched
+  const objOnly = await runCountingEntities({ limit: 50, objectName: "AcDbCircle" });
+  assert.deepEqual(objOnly.entities, [{ handle: "11", objectName: "AcDbCircle", layer: "Walls" }]);
+  assert.deepEqual(objOnly.reads, [
+    "10:ObjectName", "11:ObjectName", "11:Handle", "11:Layer", "12:ObjectName", "13:ObjectName", "14:ObjectName",
+  ]);
+});

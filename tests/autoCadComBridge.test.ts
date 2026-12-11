@@ -6,7 +6,7 @@ import {
   BLOCKED_AUTOCAD_COMMANDS,
   validateAutoCadCommand,
 } from "../src/integrations/AutoCadComBridge.js";
-import { buildAutoCadScript } from "../src/integrations/autoCadScript.js";
+import { buildAutoCadScript, buildAutoCadWorkerScript } from "../src/integrations/autoCadScript.js";
 
 type Request = {
   action: string;
@@ -405,4 +405,16 @@ test("AutoCadComBridge permits safe drafting commands, multi-step geometry, canc
   const script = buildAutoCadScript({ action: "command", params: { command: "_.REGEN" }, target: null });
   assert.ok(script.includes("function Assert-SafeAutoCadCommand"), "PowerShell script must contain defense-in-depth command guard");
   assert.ok(script.includes("Assert-SafeAutoCadCommand $txt"), "command branch must invoke Assert-SafeAutoCadCommand before SendCommand");
+});
+
+test("one-shot and worker scripts share the ModelSpace entities dispatch", () => {
+  function entitiesDispatch(script: string): string {
+    const start = script.indexOf("      'entities' {");
+    const end = script.indexOf("      'variables' {", start);
+    assert.ok(start >= 0 && end > start, "generated script must contain the entities dispatch");
+    return script.slice(start, end);
+  }
+
+  const oneShot = buildAutoCadScript({ action: "entities", params: { limit: 1 }, target: null });
+  assert.equal(entitiesDispatch(buildAutoCadWorkerScript()), entitiesDispatch(oneShot));
 });
