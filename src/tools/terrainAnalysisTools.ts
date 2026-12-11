@@ -86,9 +86,10 @@ export function registerTerrainAnalysisTools(server: McpServer, session: CadSess
       const rows = polygons.map((entity) => {
         let measurement = measurements.get(entity.id);
         if (!measurement) {
+          const selfIntersecting = isSelfIntersectingEntity(entity);
           measurement = {
-            selfIntersecting: isSelfIntersectingEntity(entity),
-            area: getEntityPlanarArea(entity) / areaDivisor,
+            selfIntersecting,
+            area: getEntityPlanarArea(entity, { selfIntersecting }) / areaDivisor,
           };
           measurements.set(entity.id, measurement);
         }
