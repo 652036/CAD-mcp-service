@@ -303,22 +303,28 @@ function getPolygonHoleRings(entity: Entity): Point2D[][] {
   return rings;
 }
 
+export function measureEntityPlanarArea(
+  entity: Entity,
+  options?: { selfIntersecting?: boolean },
+): { area: number; selfIntersecting: boolean } {
+  if (entity.type === "circle") return { area: Math.PI * entity.coords[2] ** 2, selfIntersecting: false };
+  if (entity.type === "rectangle") return { area: Math.abs(entity.coords[2] * entity.coords[3]), selfIntersecting: false };
+  if (entity.type !== "polygon" && !(entity.type === "polyline" && entity.closed)) {
+    return { area: 0, selfIntersecting: false };
+  }
+  const budget = createPolygonAreaBudget();
+  const points = pointsFromCoords(entity.coords);
+  const selfIntersecting = options?.selfIntersecting ?? checkSelfIntersectingPolygon(points, budget);
+  const outer = planarArea(points, selfIntersecting, budget);
+  let holes = 0;
+  for (const ring of getPolygonHoleRings(entity)) {
+    holes += planarArea(ring, undefined, budget);
+  }
+  return { area: Math.max(0, outer - holes), selfIntersecting };
+}
+
 export function getEntityPlanarArea(entity: Entity, options?: { selfIntersecting?: boolean }): number {
-  if (entity.type === "circle") return Math.PI * entity.coords[2] ** 2;
-  if (entity.type === "rectangle") return Math.abs(entity.coords[2] * entity.coords[3]);
-  if (entity.type === "polygon") {
-    const budget = createPolygonAreaBudget();
-    const outer = planarArea(pointsFromCoords(entity.coords), options?.selfIntersecting, budget);
-    let holes = 0;
-    for (const ring of getPolygonHoleRings(entity)) {
-      holes += planarArea(ring, undefined, budget);
-    }
-    return Math.max(0, outer - holes);
-  }
-  if (entity.type === "polyline" && entity.closed) {
-    return planarArea(pointsFromCoords(entity.coords), options?.selfIntersecting);
-  }
-  return 0;
+  return measureEntityPlanarArea(entity, options).area;
 }
 
 export function getEntityLineworkPoints(entity: Entity2D): Point2D[] {

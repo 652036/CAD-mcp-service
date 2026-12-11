@@ -469,6 +469,40 @@ test("getEntityPlanarArea computes exact unsigned areas for simple and figure-8 
   );
 });
 
+test("MCP polygon area stats preserves ordinary holes and self-intersection reporting", async () => {
+  const session = new CadSession();
+  const server = new McpServer({ name: "terrain-area-test", version: "1.0.0" });
+  const client = new Client({ name: "terrain-area-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  registerTools(server, session);
+
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    const parcel = session.sceneGraph.createPolygon([0, 0, 20, 0, 20, 20, 0, 20], {
+      properties: { holes: [[5, 5, 15, 5, 15, 15, 5, 15]], region: "A" },
+    });
+    const figure8 = session.sceneGraph.createPolygon([0, 0, 10, 10, 10, 0, 0, 10], {
+      properties: { region: "B" },
+    });
+    const res = await client.callTool({
+      name: "measure_polygon_area_stats",
+      arguments: { entity_ids: [parcel, figure8, parcel], unit: "cm", group_by: "region" },
+    });
+    assert.equal(res.isError, undefined);
+    const { success, data } = JSON.parse((res.content as Array<{ text: string }>)[0].text);
+    assert.equal(success, true);
+    assert.equal(data.total_area, 6.5);
+    assert.deepEqual(data.grouped, { A: 6, B: 0.5 });
+    assert.equal(data.rows[0].self_intersecting, undefined);
+    assert.equal(data.rows[1].self_intersecting, true);
+    assert.equal(data.warnings.length, 1);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
 test("MCP measure_polygon_area_stats and compute_cut_fill_volume fail fast on high-intersection polygons", async () => {
   const session = new CadSession();
   const server = new McpServer({ name: "terrain-complexity-test", version: "1.0.0" });
