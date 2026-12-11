@@ -1,8 +1,8 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { Entity, Entity3D, NewEntity3D } from "./types.js";
 import { SceneGraph } from "./SceneGraph.js";
 import { is3dEntity } from "../utils/entityKinds.js";
-import { ensureLayerForCreate as ensureSceneLayer, snapZero } from "../utils/common.js";
+import { ensureLayerForCreate as ensureSceneLayer, fastClone, snapZero } from "../utils/common.js";
 import { isOcctWasmFatalError, OpenCascadeAdapter, type OpenCascadeModule, type OpenCascadeStatus } from "./OpenCascadeAdapter.js";
 import {
   getBoundingBox3D, getStoredOcctMetrics, type BoundingBox3D, type SolidEdgeInfo,
@@ -415,9 +415,14 @@ const FINGERPRINT_KEYS = [
 ] as const;
 const DIR_NORMALS: Record<string, Vec3> = { left: [-1, 0, 0], right: [1, 0, 0], front: [0, -1, 0], back: [0, 1, 0], bottom: [0, 0, -1], top: [0, 0, 1] };
 
+function getStoredBrep(entity: Entity3D): string | undefined {
+  const brep = entity.properties?.occtBrep;
+  return typeof brep === "string" && brep !== "" ? brep : undefined;
+}
+
 export class GeometryEngine {
   private readonly occtAdapter = new OpenCascadeAdapter();
-  private readonly shapeCache = new Map<string, { shape: unknown; entityRef?: Entity3D; profileRef?: Entity; fingerprint?: string }>();
+  private readonly shapeCache = new Map<string, { shape: unknown; brep?: string; fingerprint?: string }>();
   constructor(private readonly sceneGraph: SceneGraph) {}
 
   private getSolidRef(id: string): Entity3D | undefined {
@@ -425,16 +430,11 @@ export class GeometryEngine {
     return e && is3dEntity(e) ? e : undefined;
   }
 
-  private resolveProfileRef(entity?: Entity3D): Entity | undefined {
-    const pid = entity?.properties?.profileId;
-    return typeof pid === "string" ? this.sceneGraph.getEntityRef(pid) : undefined;
-  }
-
-  private computeEntityShapeFingerprint(entity: Entity3D, profile: Entity | undefined): string {
-    const props = entity.properties ?? {}, brep = typeof props.occtBrep === "string" ? props.occtBrep : undefined;
+  private computeEntityShapeFingerprint(entity: Entity3D): string {
+    const props = entity.properties ?? {};
+    const profile = typeof props.profileId === "string" ? this.sceneGraph.getEntityRef(props.profileId) : undefined;
     const m = getStoredOcctMetrics(entity);
     const picked: Record<string, unknown> = {
-      occtBrepHash: brep ? createHash("sha256").update(brep).digest("hex").slice(0, 16) : undefined,
       profileFingerprint: profile && { id: profile.id, type: profile.type, coords: profile.coords, closed: "closed" in profile ? profile.closed : undefined, z: profile.properties?.z, elevation: profile.properties?.elevation },
       metricsSummary: m && { volume: m.volume, surfaceArea: m.surfaceArea, centroid: m.centroid, bbox: m.bbox, meshPosLen: m.mesh?.positions?.length, meshIdxLen: m.mesh?.indices?.length },
     };
@@ -451,9 +451,8 @@ export class GeometryEngine {
   listSolids(): Entity3D[] { return this.sceneGraph.listEntities().filter(is3dEntity); }
   measureBoundingBox(entity: Entity3D | Entity): BoundingBox3D { return getBoundingBox3D(entity); }
   getSolid(id: string): Entity3D | undefined {
-    const ref = this.sceneGraph.getEntityRef(id);
-    if (!ref || !is3dEntity(ref)) return undefined;
-    return this.sceneGraph.getEntity(id) as Entity3D | undefined;
+    const solid = this.getSolidRef(id);
+    return solid ? fastClone(solid) : undefined;
   }
   async createSolidAsync(entity: NewEntity3D): Promise<string> { await this.ensureOcctModule(); return this.createSolid(entity); }
   async ensureOcctModule(): Promise<OpenCascadeModule | null> {
@@ -465,50 +464,25 @@ export class GeometryEngine {
   }
 
   registerShape(entityId: string, shape: unknown, entity?: Entity3D): void {
-    const sgRef = this.getSolidRef(entityId);
-    const resolved = entity ?? sgRef;
-    if (!resolved) {
-      this.shapeCache.set(entityId, { shape });
-      return;
-    }
-    const profileRef = this.resolveProfileRef(resolved);
-    if (resolved === sgRef) {
-      this.shapeCache.set(entityId, { shape, entityRef: resolved, profileRef });
-      return;
-    }
+    const resolved = this.resolveSolidEntity(entityId, entity);
     this.shapeCache.set(entityId, {
       shape,
-      fingerprint: this.computeEntityShapeFingerprint(resolved, profileRef),
+      brep: resolved ? getStoredBrep(resolved) : undefined,
+      fingerprint: resolved ? this.computeEntityShapeFingerprint(resolved) : undefined,
     });
   }
 
   getCachedShape(entityId: string, entity?: Entity3D): unknown | undefined {
     const entry = this.shapeCache.get(entityId);
     if (!entry) return undefined;
-    const cur = this.resolveSolidEntity(entityId, entity);
-    if (!cur) {
-      if (entry.entityRef !== undefined || entry.fingerprint !== undefined) {
-        this.shapeCache.delete(entityId);
-        return undefined;
-      }
-      return entry.shape;
-    }
-    const curProfileRef = this.resolveProfileRef(cur);
-    if (entry.entityRef !== undefined && cur === entry.entityRef && curProfileRef === entry.profileRef) {
-      return entry.shape;
-    }
-    const expectedFingerprint = entry.fingerprint ?? (
-      entry.entityRef !== undefined
-        ? (entry.fingerprint = this.computeEntityShapeFingerprint(entry.entityRef, entry.profileRef))
-        : undefined
-    );
-    if (expectedFingerprint === undefined || this.computeEntityShapeFingerprint(cur, curProfileRef) !== expectedFingerprint) {
+    const current = this.resolveSolidEntity(entityId, entity);
+    if (!current && entry.fingerprint === undefined) return entry.shape;
+    // B-Rep is immutable string data. Compare it directly while continuing to
+    // validate the geometry fields of mutable entity and profile references.
+    if (!current || entry.fingerprint === undefined || getStoredBrep(current) !== entry.brep ||
+        this.computeEntityShapeFingerprint(current) !== entry.fingerprint) {
       this.shapeCache.delete(entityId);
       return undefined;
-    }
-    if (cur === this.getSolidRef(entityId)) {
-      entry.entityRef = cur;
-      entry.profileRef = curProfileRef;
     }
     return entry.shape;
   }
@@ -546,7 +520,7 @@ export class GeometryEngine {
     opName: string, solidId: string,
     build: (oc: OcctAny, shape: unknown, solid: Entity3D) => { shape: unknown; extraProps: Record<string, unknown> },
   ): Promise<string> {
-    const solid = this.getSolidRef(solidId);
+    const solid = this.getSolid(solidId);
     if (!solid) throw new Error(`${opName} requires a valid 3D solid (not found or not 3D: ${solidId})`);
     return this.runWithOcctSafety(opName, (oc) => {
       const shape = this.getOrBuildShapeSync(oc, solid);
@@ -557,7 +531,7 @@ export class GeometryEngine {
   }
 
   buildPrimitiveShapeOcct(oc: OcctAny, entity: Entity3D): unknown | undefined {
-    const brep = typeof entity.properties?.occtBrep === "string" ? entity.properties.occtBrep : undefined;
+    const brep = getStoredBrep(entity);
     if (entity.type === "boolean_result") return this.getCachedShape(entity.id, entity) ?? (brep ? deserializeOcctShapeFromBrep(oc, brep) : undefined);
     if ((entity.type === "prism" || entity.type === "revolution") && brep) {
       const restored = deserializeOcctShapeFromBrep(oc, brep);
@@ -705,7 +679,7 @@ export class GeometryEngine {
   }
 
   async createBooleanResultAsync(operation: "union" | "subtract" | "intersect", a: string, b: string): Promise<string> {
-    const entityA = this.getSolidRef(a), entityB = this.getSolidRef(b);
+    const entityA = this.getSolid(a), entityB = this.getSolid(b);
     if (!entityA || !entityB) throw new Error("Boolean operands must both be 3D solids");
     if (operation === "subtract" && a === b) throw new Error("Boolean operation result is empty");
     const oc = (await this.ensureOcctModule()) as OcctAny | null;
