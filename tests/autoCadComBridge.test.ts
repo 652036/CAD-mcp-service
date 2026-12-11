@@ -407,6 +407,99 @@ test("AutoCadComBridge permits safe drafting commands, multi-step geometry, canc
   assert.ok(script.includes("Assert-SafeAutoCadCommand $txt"), "command branch must invoke Assert-SafeAutoCadCommand before SendCommand");
 });
 
+test("AutoCadComBridge rejects space-chained non-allowlisted commands while preserving valid drafting arguments", async () => {
+  let callCount = 0;
+  const sent: string[] = [];
+  const bridge = new AutoCadComBridge(async (script) => {
+    callCount += 1;
+    const req = requestFromScript(script);
+    sent.push(String(req.params.command));
+    return JSON.stringify({
+      command: req.params.command,
+      documentName: "demo.dwg",
+      documentPath: "C:/demo.dwg",
+      state: "submitted",
+      commandActive: 0,
+      isQuiescent: true,
+    });
+  });
+
+  const spaceChainedRejects = [
+    "REGEN WEBLOAD",
+    "REGEN SAVEAS",
+    "REGEN _WEBLOAD",
+    "REGEN -SAVEAS",
+    "_.ZOOM _E WEBLOAD",
+    "_.LINE 0,0 10,10  SAVEAS",
+    "_.ZOOM _E UNKNOWN_CMD",
+    "_.ZOOM _E _UNKNOWN_CMD",
+    "_.ZOOM _E -UNKNOWN_CMD",
+    "_.ZOOM _E .OPEN",
+    "_.ZOOM _E 'PLOT",
+    "REDRAW _ALL",
+    "REDO _N",
+    "QSAVE WBLOCK",
+    "MSPACE DXFOUT",
+    "PSPACE FILEDIA",
+    "_.REGEN LEGACYCODESEARCH",
+    "_.REDRAW CMDDIA",
+  ];
+
+  for (const payload of spaceChainedRejects) {
+    await assert.rejects(
+      bridge.sendCommand(payload, { allowUnbound: true }),
+      /INVALID_ARGUMENT/,
+      `expected rejection for space-chained payload: ${JSON.stringify(payload)}`,
+    );
+  }
+  assert.equal(callCount, 0, "runner must never be invoked for rejected space-chained commands");
+
+  // Newly blocked commands must remain blocked even when listed in CAD_MCP_AUTOCAD_EXTRA_COMMANDS
+  const newlyBlocked = [
+    "WEBLOAD", "SAVEAS", "WBLOCK", "DXFOUT", "OPEN", "PLOT",
+    "LEGACYCODESEARCH", "FILEDIA", "CMDDIA",
+  ];
+  const prev = process.env.CAD_MCP_AUTOCAD_EXTRA_COMMANDS;
+  try {
+    process.env.CAD_MCP_AUTOCAD_EXTRA_COMMANDS = newlyBlocked.join(",");
+    for (const cmd of newlyBlocked) {
+      assert.ok(BLOCKED_AUTOCAD_COMMANDS.has(cmd), `${cmd} must be in BLOCKED_AUTOCAD_COMMANDS`);
+      assert.throws(() => validateAutoCadCommand(cmd), /INVALID_ARGUMENT/);
+      assert.throws(() => validateAutoCadCommand(`REGEN ${cmd}`), /INVALID_ARGUMENT/);
+      assert.throws(() => validateAutoCadCommand(`_.ZOOM _E _${cmd}`), /INVALID_ARGUMENT/);
+      assert.throws(() => validateAutoCadCommand(`_.ZOOM _E -${cmd}`), /INVALID_ARGUMENT/);
+    }
+  } finally {
+    if (prev === undefined) delete process.env.CAD_MCP_AUTOCAD_EXTRA_COMMANDS;
+    else process.env.CAD_MCP_AUTOCAD_EXTRA_COMMANDS = prev;
+  }
+
+  // Valid quoted layer/text arguments, negative coordinates/numbers, prompt options, and chained allowlisted commands must pass
+  const validPayloads = [
+    '_-LAYER _M "MyLayer"',
+    '_.TEXT 0,0 2.5 0 "Hello World"',
+    "_.LINE -10,5 20,-30",
+    "_.CIRCLE 0,0 -45",
+    "_.CIRCLE @ 10",
+    "_.CIRCLE _2P 0,0 10,0",
+    "_.REGEN _.ZOOM _E",
+    "_-PURGE _ALL * _N\n_.AUDIT _Y\n",
+  ];
+  for (const cmd of validPayloads) {
+    await bridge.sendCommand(cmd, { allowUnbound: true });
+  }
+  assert.deepEqual(sent, validPayloads);
+
+  // PowerShell defense-in-depth guard mirrors expanded blocklist and token-level allowlist
+  const script = buildAutoCadScript({ action: "command", params: { command: "_.REGEN" }, target: null });
+  for (const cmd of newlyBlocked) {
+    assert.ok(script.includes(`'${cmd}'`), `PowerShell guard must block ${cmd}`);
+  }
+  assert.ok(script.includes("$allowed = New-Object"), "PowerShell guard must enforce command allowlist");
+  assert.ok(script.includes("$zeroArg = New-Object"), "PowerShell guard must track zero-argument commands");
+  assert.ok(script.includes("$safeOpts = New-Object"), "PowerShell guard must validate prompt options");
+});
+
 test("one-shot and worker scripts share the ModelSpace entities dispatch", () => {
   function entitiesDispatch(script: string): string {
     const start = script.indexOf("      'entities' {");

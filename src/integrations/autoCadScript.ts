@@ -1,3 +1,70 @@
+export const ALLOWED_AUTOCAD_COMMANDS: ReadonlySet<string> = new Set([
+  // View / navigation / display
+  "ZOOM", "Z", "PAN", "P", "REGEN", "RE", "REGENALL", "REA",
+  "REDRAW", "R", "REDRAWALL", "VIEW", "VPOINT", "PLAN", "UCS", "VPORTS",
+  // Drawing / geometry
+  "LINE", "L", "PLINE", "PL", "POLYLINE", "LWPOLYLINE",
+  "CIRCLE", "C", "ARC", "A", "RECTANG", "RECTANGLE", "REC",
+  "POLYGON", "POL", "ELLIPSE", "EL", "SPLINE", "SPL", "POINT", "PO",
+  "XLINE", "XL", "RAY", "HATCH", "H", "BHATCH",
+  "TEXT", "DTEXT", "MTEXT", "T", "MT",
+  "DONUT", "DO", "SOLID", "REGION", "BOUNDARY", "BO",
+  "3DPOLY", "BOX", "SPHERE", "CYLINDER", "CONE", "WEDGE", "TORUS",
+  "EXTRUDE", "REVOLVE", "SWEEP", "LOFT", "UNION", "SUBTRACT", "INTERSECT",
+  // Modify / editing
+  "ERASE", "E", "MOVE", "M", "COPY", "CO", "CP",
+  "ROTATE", "RO", "SCALE", "SC", "MIRROR", "MI",
+  "OFFSET", "O", "TRIM", "TR", "EXTEND", "EX",
+  "FILLET", "F", "CHAMFER", "CHA", "STRETCH", "S",
+  "BREAK", "BR", "JOIN", "J", "EXPLODE", "X",
+  "ARRAY", "AR", "PEDIT", "PE", "ALIGN", "AL",
+  "LENGTHEN", "LEN", "DIVIDE", "DIV", "MEASURE", "ME", "OVERKILL",
+  // Layers / properties / blocks / dimensions
+  "LAYER", "LA", "CLAYER", "COLOR", "COL",
+  "LINETYPE", "LTYPE", "LT", "LWEIGHT", "LW",
+  "CHPROP", "CHANGE", "MATCHPROP", "MA", "PROPERTIES",
+  "BLOCK", "B", "INSERT", "I",
+  "DIM", "DIMLINEAR", "DIMALIGNED", "DIMRADIUS", "DIMDIAMETER", "DIMANGULAR",
+  "DIMARC", "DIMCONTINUE", "DIMBASELINE", "QDIM", "LEADER", "MLEADER",
+  // History / maintenance / inquiry / settings
+  "UNDO", "U", "REDO", "MREDO", "PURGE", "PU", "AUDIT",
+  "DIST", "DI", "AREA", "AA", "ID", "LIST", "LI",
+  "UNITS", "UN", "LIMITS", "GRID", "SNAP", "ORTHO", "OSNAP", "OS",
+  "QSAVE", "SAVE", "MSPACE", "MS", "PSPACE", "PS", "LAYOUT", "MVIEW", "MV",
+]);
+
+export const BLOCKED_AUTOCAD_COMMANDS: ReadonlySet<string> = new Set([
+  "SHELL", "SH", "STARTAPP", "AI_STARTAPP",
+  "APPLOAD", "AP", "NETLOAD", "ARX", "SCRIPT", "SCR",
+  "VBARUN", "VBAIDE", "VBALOAD", "VBASTMT", "VBAMAN", "VBAUNLOAD",
+  "CUI", "CUILOAD", "CUIUNLOAD", "MENULOAD", "MENUUNLOAD", "MENU",
+  "SYSWINDOWS", "VLISP", "VLIDE",
+  "BROWSER", "GOTOURL", "OPENURL", "INSERTURL",
+  "SETVAR", "REINIT", "SECURELOAD", "TRUSTEDPATHS", "TRUSTEDDOMAINS",
+  "QUIT", "EXIT", "DOS",
+  "WEBLOAD", "SAVEAS", "WBLOCK", "DXFOUT", "OPEN", "PLOT",
+  "LEGACYCODESEARCH", "FILEDIA", "CMDDIA",
+]);
+
+export const ZERO_ARG_AUTOCAD_COMMANDS: ReadonlySet<string> = new Set([
+  "REGEN", "RE", "REGENALL", "REA",
+  "REDRAW", "R", "REDRAWALL",
+  "REDO", "QSAVE",
+  "MSPACE", "MS", "PSPACE", "PS",
+]);
+
+export const SAFE_PROMPT_OPTIONS: ReadonlySet<string> = new Set([
+  "ALL", "EXTENTS", "PREVIOUS", "WINDOW", "CENTER", "OBJECT", "SCALE", "DYNAMIC",
+  "YES", "NO", "Y", "N", "ON", "OFF", "MAKE", "SET", "NEW", "FREEZE", "THAW",
+  "LOCK", "UNLOCK", "CLOSE", "WIDTH", "LENGTH", "DIAMETER", "RADIUS",
+  "2P", "3P", "TTR", "REFERENCE", "MULTIPLE", "THROUGH", "LAST", "CROSSING",
+  "FENCE", "W", "D", "K", "G", "V", "Q",
+]);
+
+function toPsStringList(values: ReadonlySet<string>): string {
+  return [...values].map((v) => `'${v}'`).join(",");
+}
+
 // User strings are JSON data carried as base64, never PowerShell source.
 const AUTOCAD_CORE_FUNCTIONS = String.raw`
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
@@ -188,35 +255,99 @@ function Get-Status($app, $doc, $identity) {
 }
 function Assert-SafeAutoCadCommand($raw) {
   if ([string]::IsNullOrWhiteSpace($raw)) { Fail 'INVALID_ARGUMENT' 'AutoCAD command must not be empty.' }
-  $blocked = @(
-    'SHELL','SH','STARTAPP','AI_STARTAPP','APPLOAD','AP','NETLOAD','ARX','SCRIPT','SCR',
-    'VBARUN','VBAIDE','VBALOAD','VBASTMT','VBAMAN','VBAUNLOAD',
-    'CUI','CUILOAD','CUIUNLOAD','MENULOAD','MENUUNLOAD','MENU','SYSWINDOWS',
-    'VLISP','VLIDE','BROWSER','GOTOURL','OPENURL','INSERTURL',
-    'SETVAR','REINIT','SECURELOAD','TRUSTEDPATHS','TRUSTEDDOMAINS','QUIT','EXIT','DOS'
-  )
-  $sb = New-Object System.Text.StringBuilder
-  $inQuote = $false
-  for ($i = 0; $i -lt $raw.Length; $i++) {
+  $allowed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+  foreach ($c in @(${toPsStringList(ALLOWED_AUTOCAD_COMMANDS)})) { [void]$allowed.Add($c) }
+  $blocked = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+  foreach ($c in @(${toPsStringList(BLOCKED_AUTOCAD_COMMANDS)})) { [void]$blocked.Add($c) }
+  $zeroArg = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+  foreach ($c in @(${toPsStringList(ZERO_ARG_AUTOCAD_COMMANDS)})) { [void]$zeroArg.Add($c) }
+  $safeOpts = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+  foreach ($c in @(${toPsStringList(SAFE_PROMPT_OPTIONS)})) { [void]$safeOpts.Add($c) }
+  if ($env:CAD_MCP_AUTOCAD_EXTRA_COMMANDS) {
+    foreach ($part in ($env:CAD_MCP_AUTOCAD_EXTRA_COMMANDS -split ',')) {
+      $en = ($part.Trim() -replace "^['_.-]+", '').ToUpperInvariant()
+      if ($en -and $en -cmatch '^[A-Z0-9_-]+$' -and -not $blocked.Contains($en)) { [void]$allowed.Add($en) }
+    }
+  }
+  $coordRe = '^[@#]?[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[,<][-+]?(?:\d+(?:\.\d+)?|\.\d+)){0,2}$'
+  $explicitCmdRe = "^(?:'|_[.-]|[.-]_|\.[A-Za-z_]|-[A-Za-z]|_[A-Za-z])"
+  $lines = New-Object 'System.Collections.Generic.List[object]'
+  $cur = New-Object 'System.Collections.Generic.List[object]'
+  $lines.Add($cur)
+  $i = 0
+  while ($i -lt $raw.Length) {
     $ch = $raw[$i]
-    if ($inQuote) {
-      if ($ch -eq [char]13 -or $ch -eq [char]10 -or $ch -eq [char]3 -or $ch -eq [char]27) {
-        Fail 'INVALID_ARGUMENT' 'Control or newline characters are not permitted inside quoted AutoCAD command arguments.'
-      }
-      if ($ch -eq '"') { $inQuote = $false; [void]$sb.Append(' ') }
+    if ($ch -eq [char]13 -or $ch -eq [char]10) {
+      if ($ch -eq [char]13 -and ($i + 1) -lt $raw.Length -and $raw[$i + 1] -eq [char]10) { $i += 1 }
+      $cur = New-Object 'System.Collections.Generic.List[object]'
+      $lines.Add($cur)
+      $i += 1
       continue
     }
-    if ($ch -eq '"') { $inQuote = $true; [void]$sb.Append(' '); continue }
+    if ($ch -eq ' ' -or $ch -eq [char]9) { $i += 1; continue }
+    if ($ch -eq [char]3 -or $ch -eq [char]27 -or $ch -eq ';') {
+      $cur.Add(@{ kind = 'boundary'; raw = '' })
+      $i += 1
+      continue
+    }
     if ($ch -eq '(' -or $ch -eq ')') { Fail 'INVALID_ARGUMENT' 'AutoLISP expressions are not permitted in AutoCAD commands.' }
-    [void]$sb.Append($ch)
+    if ($ch -eq '"') {
+      $start = $i; $i += 1; $closed = $false
+      while ($i -lt $raw.Length) {
+        $qch = $raw[$i]
+        if ($qch -eq [char]13 -or $qch -eq [char]10 -or $qch -eq [char]3 -or $qch -eq [char]27) {
+          Fail 'INVALID_ARGUMENT' 'Control or newline characters are not permitted inside quoted AutoCAD command arguments.'
+        }
+        if ($qch -eq '"') { $i += 1; $closed = $true; break }
+        $i += 1
+      }
+      if (-not $closed) { Fail 'INVALID_ARGUMENT' 'Unterminated double-quoted string in AutoCAD command.' }
+      $cur.Add(@{ kind = 'quoted'; raw = $raw.Substring($start, $i - $start) })
+      continue
+    }
+    $start = $i
+    while ($i -lt $raw.Length) {
+      $uch = $raw[$i]
+      if ($uch -eq ' ' -or $uch -eq [char]9 -or $uch -eq [char]13 -or $uch -eq [char]10 -or $uch -eq [char]3 -or $uch -eq [char]27 -or $uch -eq ';' -or $uch -eq '"') { break }
+      if ($uch -eq '(' -or $uch -eq ')') { Fail 'INVALID_ARGUMENT' 'AutoLISP expressions are not permitted in AutoCAD commands.' }
+      $i += 1
+    }
+    $tokRaw = $raw.Substring($start, $i - $start)
+    $parts = [regex]::Split($tokRaw, '(?i)\^c')
+    for ($p = 0; $p -lt $parts.Length; $p++) {
+      if ($p -gt 0) { $cur.Add(@{ kind = 'boundary'; raw = '' }) }
+      if ($parts[$p].Length -gt 0) { $cur.Add(@{ kind = 'unquoted'; raw = $parts[$p] }) }
+    }
   }
-  if ($inQuote) { Fail 'INVALID_ARGUMENT' 'Unterminated double-quoted string in AutoCAD command.' }
-  $unquoted = [regex]::Replace($sb.ToString(), '(?i)\^c', ' ')
-  foreach ($tok in ($unquoted -split '[\s;\x03\x1b]+')) {
-    if ([string]::IsNullOrEmpty($tok)) { continue }
-    $norm = ($tok -replace "^['_.-]+", '').ToUpperInvariant()
-    if ($blocked -contains $norm) {
-      Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok + "' is blocked for security reasons.")
+  $expectCommand = $true
+  foreach ($tokens in $lines) {
+    if ($tokens.Count -eq 0) { $expectCommand = $true; continue }
+    foreach ($tok in $tokens) {
+      if ($tok.kind -eq 'boundary') { $expectCommand = $true; continue }
+      if ($expectCommand) {
+        if ($tok.kind -ne 'unquoted') { Fail 'INVALID_ARGUMENT' ("Expected an allowlisted AutoCAD command name, got " + $tok.raw + ".") }
+        $norm = ($tok.raw -replace "^['_.-]+", '').ToUpperInvariant()
+        if ($blocked.Contains($norm)) { Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is blocked for security reasons.") }
+        if (-not $norm -or -not $allowed.Contains($norm)) {
+          Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is not permitted by the drafting command allowlist.")
+        }
+        $expectCommand = $zeroArg.Contains($norm)
+        continue
+      }
+      if ($tok.kind -eq 'quoted') { continue }
+      if ($tok.raw -match $coordRe -or $tok.raw -eq '*' -or $tok.raw -eq '@') { continue }
+      $norm = ($tok.raw -replace "^['_.-]+", '').ToUpperInvariant()
+      if ($blocked.Contains($norm)) { Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is blocked for security reasons.") }
+      if ($tok.raw -match $explicitCmdRe) {
+        $isUnderscoreOpt = ($tok.raw -match '^_[A-Za-z]+$') -and $safeOpts.Contains($norm)
+        if (-not $isUnderscoreOpt -and (-not $norm -or -not $allowed.Contains($norm))) {
+          Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is not permitted by the drafting command allowlist.")
+        }
+        continue
+      }
+      if (-not $allowed.Contains($norm) -and -not $safeOpts.Contains($norm)) {
+        Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is not permitted by the drafting command allowlist.")
+      }
     }
   }
 }
