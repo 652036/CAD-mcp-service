@@ -1223,3 +1223,198 @@ test("P2-2: 3MF type='model' welds shared vertices and guarantees 0 non-manifold
   assert.equal(boundaryEdges, 0, `Expected 0 boundary edges in 3MF box, got ${boundaryEdges}`);
   assert.equal(nonManifoldEdges, 0, `Expected every edge shared by exactly 2 triangles, got ${nonManifoldEdges} non-manifold edges`);
 });
+
+test("shapeCache uses O(1) SceneGraph reference checks without re-hashing on cache hits", () => {
+  const session = new CadSession();
+  const sg = session.sceneGraph;
+  const ge = session.geometryEngine;
+
+  const boxId = sg.addEntity({
+    type: "box",
+    coords: [0, 0, 0, 10, 20, 30],
+    properties: { occtBrep: "DBRep_DrawableShape\n" + "1 2 3\n".repeat(100) },
+  });
+  const boxRef = sg.getEntityRef(boxId)! as Entity3D;
+  const mockShape = { kind: "mock-box" };
+
+  let fingerprintCalls = 0;
+  const origCompute = (ge as any).computeEntityShapeFingerprint.bind(ge);
+  (ge as any).computeEntityShapeFingerprint = (...args: unknown[]) => {
+    fingerprintCalls++;
+    return origCompute(...args);
+  };
+
+  // Registering with a SceneGraph-backed entity must not eagerly hash
+  ge.registerShape(boxId, mockShape);
+  assert.equal(fingerprintCalls, 0, "registerShape should not eagerly hash SceneGraph refs");
+
+  // Repeated lookups (with and without explicit SceneGraph ref) must hit in O(1) with 0 hashes
+  for (let i = 0; i < 10; i++) {
+    assert.equal(ge.getCachedShape(boxId), mockShape);
+    assert.equal(ge.getCachedShape(boxId, boxRef), mockShape);
+  }
+  assert.equal(fingerprintCalls, 0, "O(1) reference cache hits must not invoke computeEntityShapeFingerprint");
+
+  // Backing-less registration keeps returning cached shape until invalidated or queried with a concrete entity
+  const orphanShape = { kind: "orphan" };
+  ge.registerShape("orphan-id", orphanShape);
+  assert.equal(ge.getCachedShape("orphan-id"), orphanShape);
+  assert.equal(ge.getCachedShape("orphan-id", { ...boxRef, id: "orphan-id" }), undefined, "missing identity/fingerprint must evict rather than trust current bytes");
+  assert.equal(ge.getCachedShape("orphan-id"), undefined);
+
+  ge.registerShape("orphan-id-2", orphanShape);
+  ge.invalidateShape("orphan-id-2");
+  assert.equal(ge.getCachedShape("orphan-id-2"), undefined);
+});
+
+test("shapeCache validates detached clones lazily, rejects mutated clones, and promotes scene refs", () => {
+  const session = new CadSession();
+  const sg = session.sceneGraph;
+  const ge = session.geometryEngine;
+
+  const boxId = sg.addEntity({
+    type: "box",
+    coords: [0, 0, 0, 10, 10, 10],
+    properties: { occtBrep: "DBRep_DrawableShape\nsynthetic" },
+  });
+  const mockShape = { kind: "box-v1" };
+  ge.registerShape(boxId, mockShape);
+
+  // Detached clone with matching geometry hits via lazy fingerprint
+  const clone = ge.getSolid(boxId)!;
+  assert.equal(ge.getCachedShape(boxId, clone), mockShape);
+
+  // Mutated detached clone misses and evicts
+  clone.coords[0] = 250;
+  assert.equal(ge.getCachedShape(boxId, clone), undefined);
+  assert.equal(ge.getCachedShape(boxId), undefined, "stale entry must be evicted after mismatch");
+
+  // Detached entity passed to registerShape captures registration-time fingerprint and rejects in-place mutation
+  const detached = ge.getSolid(boxId)!;
+  const detachedShape = { kind: "detached-v1" };
+  ge.registerShape(boxId, detachedShape, detached);
+  detached.coords[0] = 777;
+  assert.equal(ge.getCachedShape(boxId, detached), undefined, "in-place mutation of detached registered entity must invalidate cache");
+
+  // Scene ref promotes to O(1) fast path after passing fallback validation against detached registration
+  const matchingDetached = ge.getSolid(boxId)!;
+  const promotedShape = { kind: "promoted-v1" };
+  ge.registerShape(boxId, promotedShape, matchingDetached);
+
+  let fingerprintCalls = 0;
+  const origCompute = (ge as any).computeEntityShapeFingerprint.bind(ge);
+  (ge as any).computeEntityShapeFingerprint = (...args: unknown[]) => {
+    fingerprintCalls++;
+    return origCompute(...args);
+  };
+
+  assert.equal(ge.getCachedShape(boxId), promotedShape);
+  const callsAfterPromotion = fingerprintCalls;
+  assert.ok(callsAfterPromotion > 0, "first lookup after detached registration should validate via fingerprint");
+
+  for (let i = 0; i < 5; i++) {
+    assert.equal(ge.getCachedShape(boxId), promotedShape);
+  }
+  assert.equal(fingerprintCalls, callsAfterPromotion, "promoted scene ref must use O(1) fast path on subsequent hits");
+});
+
+test("shapeCache invalidates when SceneGraph replaces a solid or edits/removes its referenced profileId", () => {
+  const session = new CadSession();
+  const sg = session.sceneGraph;
+  const ge = session.geometryEngine;
+
+  // 1. Solid replacement via SceneGraph.replaceEntity
+  const boxId = sg.addEntity({ type: "box", coords: [0, 0, 0, 10, 10, 10] });
+  const boxShape = { kind: "box-orig" };
+  ge.registerShape(boxId, boxShape);
+  assert.equal(ge.getCachedShape(boxId), boxShape);
+
+  const boxCopy = ge.getSolid(boxId)!;
+  sg.replaceEntity({ ...boxCopy, coords: [50, 0, 0, 10, 10, 10] });
+  assert.equal(ge.getCachedShape(boxId), undefined, "replaceEntity on solid must invalidate cached shape");
+
+  // Solid deletion via SceneGraph.deleteEntity
+  const boxShape2 = { kind: "box-moved" };
+  ge.registerShape(boxId, boxShape2);
+  assert.equal(ge.getCachedShape(boxId), boxShape2);
+  sg.deleteEntity(boxId);
+  assert.equal(ge.getCachedShape(boxId), undefined, "deleteEntity on solid must invalidate cached shape");
+
+  // 2. Referenced profileId edit and removal
+  const profileId = sg.createRectangle([0, 0, 10, 10]);
+  const prismId = sg.addEntity({
+    type: "prism",
+    coords: [0, 0, 10, 10, 20],
+    properties: { profileId, profileType: "rectangle" },
+  });
+  const prismShapeV1 = { kind: "prism-v1" };
+  ge.registerShape(prismId, prismShapeV1);
+  assert.equal(ge.getCachedShape(prismId), prismShapeV1);
+
+  // Edit referenced 2D profile in SceneGraph -> prism cache must invalidate (not trust current profile bytes)
+  const profileCopy = sg.getEntity(profileId)!;
+  sg.replaceEntity({ ...profileCopy, coords: [0, 0, 40, 40] });
+  assert.equal(ge.getCachedShape(prismId), undefined, "editing referenced profileId must invalidate prism shape cache");
+
+  // Re-register with updated profile, then remove referenced profile -> prism cache must invalidate
+  const prismShapeV2 = { kind: "prism-v2" };
+  ge.registerShape(prismId, prismShapeV2);
+  assert.equal(ge.getCachedShape(prismId), prismShapeV2);
+  sg.deleteEntity(profileId);
+  assert.equal(ge.getCachedShape(prismId), undefined, "deleting referenced profileId must invalidate prism shape cache");
+});
+
+test("getSolid preserves defensive-copy isolation and returns undefined for 2D entities", () => {
+  const session = new CadSession();
+  const sg = session.sceneGraph;
+  const ge = session.geometryEngine;
+
+  const circleId = sg.createCircle([0, 0, 15]);
+  assert.equal(ge.getSolid(circleId), undefined, "getSolid must return undefined for 2D entities");
+  assert.equal(ge.getSolid("non-existent-id"), undefined);
+
+  const boxId = sg.addEntity({
+    type: "box",
+    coords: [1, 2, 3, 10, 20, 30],
+    properties: {
+      tag: "original",
+      occtMetrics: {
+        volume: 6000,
+        surfaceArea: 2200,
+        centroid: [6, 12, 18],
+        bbox: { min: [1, 2, 3], max: [11, 22, 33] },
+        topology: {
+          faces: [{ id: "top", normal: [0, 0, 1], center: [6, 12, 33], area: 200, surfaceType: "plane" }],
+          edges: [{ id: "edge_1", start: [1, 2, 3], end: [11, 2, 3], length: 10 }],
+          vertices: [[1, 2, 3]],
+        },
+        mesh: { positions: [1, 2, 3, 4, 5, 6], indices: [0, 1, 0] },
+      },
+    },
+  });
+
+  const solidCopy1 = ge.getSolid(boxId)!;
+  const solidCopy2 = ge.getSolid(boxId)!;
+  const internalRef = sg.getEntityRef(boxId)! as Entity3D;
+
+  assert.notEqual(solidCopy1, internalRef);
+  assert.notEqual(solidCopy1, solidCopy2);
+
+  // Mutate every nested structure on solidCopy1
+  solidCopy1.coords[0] = 9999;
+  solidCopy1.properties!.tag = "mutated";
+  const m1 = solidCopy1.properties!.occtMetrics as any;
+  m1.mesh.positions[0] = -999;
+  m1.topology.faces[0].id = "corrupted";
+  m1.bbox.min[0] = -500;
+
+  // Verify SceneGraph internal ref and fresh getSolid copy are completely unaffected
+  const fresh = ge.getSolid(boxId)!;
+  assert.equal(internalRef.coords[0], 1);
+  assert.equal(fresh.coords[0], 1);
+  assert.equal(fresh.properties!.tag, "original");
+  assert.equal((fresh.properties!.occtMetrics as any).mesh.positions[0], 1);
+  assert.equal((fresh.properties!.occtMetrics as any).topology.faces[0].id, "top");
+  assert.equal((fresh.properties!.occtMetrics as any).bbox.min[0], 1);
+});
+
