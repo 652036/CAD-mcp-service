@@ -128,29 +128,49 @@ function scanlinePolygonArea(points: readonly Point2D[]): number {
       `Self-intersecting polygon vertex count (${n}) exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxSelfIntersectingVertices}).`,
     );
   }
-  const edges: Array<[Point2D, Point2D]> = [];
+  const order = new Int32Array(n);
+  const ax = new Float64Array(n);
+  const ay = new Float64Array(n);
+  const bx = new Float64Array(n);
+  const by = new Float64Array(n);
   const minX = new Float64Array(n);
   const maxX = new Float64Array(n);
   const minY = new Float64Array(n);
   const maxY = new Float64Array(n);
-  const xs: number[] = [];
+  const slope = new Float64Array(n);
+  const nonVertical = new Uint8Array(n);
+  const xs: number[] = new Array<number>(n);
+
   for (let i = 0; i < n; i++) {
+    order[i] = i;
     const a = points[i], b = points[(i + 1) % n];
-    edges.push([a, b]);
-    minX[i] = a.x <= b.x ? a.x : b.x;
-    maxX[i] = a.x <= b.x ? b.x : a.x;
-    minY[i] = a.y <= b.y ? a.y : b.y;
-    maxY[i] = a.y <= b.y ? b.y : a.y;
-    xs.push(a.x);
+    ax[i] = a.x; ay[i] = a.y;
+    bx[i] = b.x; by[i] = b.y;
+    if (a.x <= b.x) { minX[i] = a.x; maxX[i] = b.x; } else { minX[i] = b.x; maxX[i] = a.x; }
+    if (a.y <= b.y) { minY[i] = a.y; maxY[i] = b.y; } else { minY[i] = b.y; maxY[i] = a.y; }
+    const dxEdge = b.x - a.x;
+    if (Math.abs(dxEdge) > EPS) {
+      nonVertical[i] = 1;
+      slope[i] = (b.y - a.y) / dxEdge;
+    }
+    xs[i] = a.x;
   }
+
+  // X-sorted Sweep-and-Prune for pairwise segment intersections
+  order.sort((i, j) => minX[i] - minX[j]);
   let intersectionCount = 0;
-  for (let i = 0; i < n; i++) {
-    const iMinX = minX[i] - EPS, iMaxX = maxX[i] + EPS;
+  for (let p = 0; p < n; p++) {
+    const i = order[p];
+    const iMaxX = maxX[i] + EPS;
     const iMinY = minY[i] - EPS, iMaxY = maxY[i] + EPS;
-    for (let j = i + 2; j < n; j++) {
-      if (i === 0 && j === n - 1) continue;
-      if (maxX[j] < iMinX || minX[j] > iMaxX || maxY[j] < iMinY || minY[j] > iMaxY) continue;
-      const hit = segmentIntersectionPoint(edges[i][0], edges[i][1], edges[j][0], edges[j][1]);
+    const a = points[i], b = points[(i + 1) % n];
+    for (let q = p + 1; q < n; q++) {
+      const j = order[q];
+      if (minX[j] > iMaxX) break; // SAP early exit
+      if (maxY[j] < iMinY || minY[j] > iMaxY) continue;
+      const diff = Math.abs(i - j);
+      if (diff <= 1 || diff === n - 1) continue;
+      const hit = segmentIntersectionPoint(a, b, points[j], points[(j + 1) % n]);
       if (hit) {
         intersectionCount++;
         if (intersectionCount > POLYGON_AREA_LIMITS.maxSelfIntersectingIntersections) {
@@ -162,9 +182,11 @@ function scanlinePolygonArea(points: readonly Point2D[]): number {
       }
     }
   }
+
   xs.sort((a, b) => a - b);
   const uniqueXs: number[] = [];
-  for (const x of xs) {
+  for (let i = 0; i < xs.length; i++) {
+    const x = xs[i];
     if (uniqueXs.length === 0 || x - uniqueXs[uniqueXs.length - 1] > EPS) uniqueXs.push(x);
   }
   if (uniqueXs.length - 1 > POLYGON_AREA_LIMITS.maxScanlineSlabs) {
@@ -172,27 +194,63 @@ function scanlinePolygonArea(points: readonly Point2D[]): number {
       `Self-intersecting polygon slab count (${uniqueXs.length - 1}) exceeds maximum supported limit (${POLYGON_AREA_LIMITS.maxScanlineSlabs}).`,
     );
   }
+
+  // Active-edge sweep over X-sorted edges
+  const active = new Int32Array(n);
+  let activeLen = 0;
+  let edgeCursor = 0;
+  const ys = new Float64Array(n);
   let area = 0;
-  for (let i = 0; i + 1 < uniqueXs.length; i++) {
-    const dx = uniqueXs[i + 1] - uniqueXs[i];
+
+  for (let s = 0; s + 1 < uniqueXs.length; s++) {
+    const dx = uniqueXs[s + 1] - uniqueXs[s];
     if (dx <= EPS) continue;
-    const xm = (uniqueXs[i] + uniqueXs[i + 1]) * 0.5;
-    const ys: number[] = [];
-    for (const [a, b] of edges) {
-      if (Math.abs(b.x - a.x) <= EPS) continue;
-      if (xm > Math.min(a.x, b.x) && xm < Math.max(a.x, b.x)) {
-        ys.push(a.y + ((xm - a.x) / (b.x - a.x)) * (b.y - a.y));
+    const xm = (uniqueXs[s] + uniqueXs[s + 1]) * 0.5;
+
+    while (edgeCursor < n) {
+      const e = order[edgeCursor];
+      if (minX[e] >= xm) break;
+      edgeCursor++;
+      if (nonVertical[e] && maxX[e] > xm) {
+        active[activeLen++] = e;
       }
     }
-    ys.sort((a, b) => a - b);
-    for (let k = 0; k + 1 < ys.length; k += 2) area += (ys[k + 1] - ys[k]) * dx;
+
+    let writeIdx = 0;
+    let ysLen = 0;
+    for (let k = 0; k < activeLen; k++) {
+      const e = active[k];
+      if (maxX[e] <= xm) continue;
+      active[writeIdx++] = e;
+      ys[ysLen++] = ay[e] + (xm - ax[e]) * slope[e];
+    }
+    activeLen = writeIdx;
+
+    if (ysLen < 2) continue;
+    if (ysLen <= 32) {
+      for (let i = 1; i < ysLen; i++) {
+        const v = ys[i];
+        let j = i - 1;
+        while (j >= 0 && ys[j] > v) {
+          ys[j + 1] = ys[j];
+          j--;
+        }
+        ys[j + 1] = v;
+      }
+    } else {
+      ys.subarray(0, ysLen).sort();
+    }
+    for (let k = 0; k + 1 < ysLen; k += 2) {
+      area += (ys[k + 1] - ys[k]) * dx;
+    }
   }
   return area;
 }
 
-function planarArea(points: readonly Point2D[]): number {
+function planarArea(points: readonly Point2D[], selfIntersecting?: boolean): number {
   if (points.length < 3) return 0;
-  return isSelfIntersectingPolygon(points) ? scanlinePolygonArea(points) : shoelaceArea(points);
+  const isSelf = selfIntersecting ?? isSelfIntersectingPolygon(points);
+  return isSelf ? scanlinePolygonArea(points) : shoelaceArea(points);
 }
 
 function getPolygonHoleRings(entity: Entity): Point2D[][] {
@@ -207,15 +265,17 @@ function getPolygonHoleRings(entity: Entity): Point2D[][] {
   return rings;
 }
 
-export function getEntityPlanarArea(entity: Entity): number {
+export function getEntityPlanarArea(entity: Entity, options?: { selfIntersecting?: boolean }): number {
   if (entity.type === "circle") return Math.PI * entity.coords[2] ** 2;
   if (entity.type === "rectangle") return Math.abs(entity.coords[2] * entity.coords[3]);
   if (entity.type === "polygon") {
-    const outer = planarArea(pointsFromCoords(entity.coords));
+    const outer = planarArea(pointsFromCoords(entity.coords), options?.selfIntersecting);
     const holes = getPolygonHoleRings(entity).reduce((s, r) => s + planarArea(r), 0);
     return Math.max(0, outer - holes);
   }
-  if (entity.type === "polyline" && entity.closed) return planarArea(pointsFromCoords(entity.coords));
+  if (entity.type === "polyline" && entity.closed) {
+    return planarArea(pointsFromCoords(entity.coords), options?.selfIntersecting);
+  }
   return 0;
 }
 
@@ -630,19 +690,27 @@ export function computeSectionArea(
   return { area: totalArea, totalArea, cutArea, fillArea, signedArea };
 }
 
+const RING_YBAND_THRESHOLD = 32;
+
 type FlatRing = {
   xs: Float64Array;
   ys: Float64Array;
+  edgeCount: number;
   minX: number;
   minY: number;
   maxX: number;
   maxY: number;
+  bandCount: number;
+  bandMinY: number;
+  invBandH: number;
+  bandOffsets: Int32Array | null;
+  bandEdges: Int32Array | null;
 };
 
 function toFlatRing(coords: readonly number[]): FlatRing {
   const n = coords.length >>> 1;
-  const xs = new Float64Array(n);
-  const ys = new Float64Array(n);
+  const xs = new Float64Array(n + 1);
+  const ys = new Float64Array(n + 1);
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (let i = 0; i < n; i++) {
     const x = coords[i * 2], y = coords[i * 2 + 1];
@@ -650,18 +718,95 @@ function toFlatRing(coords: readonly number[]): FlatRing {
     if (x < minX) minX = x; if (x > maxX) maxX = x;
     if (y < minY) minY = y; if (y > maxY) maxY = y;
   }
-  return { xs, ys, minX, minY, maxX, maxY };
+  if (n > 0) {
+    xs[n] = xs[0];
+    ys[n] = ys[0];
+  }
+
+  let bandCount = 0;
+  let bandMinY = 0;
+  let invBandH = 0;
+  let bandOffsets: Int32Array | null = null;
+  let bandEdges: Int32Array | null = null;
+
+  if (n >= RING_YBAND_THRESHOLD && maxY > minY) {
+    bandCount = Math.min(Math.max(16, n >>> 1), 512);
+    bandMinY = minY - EPS;
+    const spanY = (maxY - minY) + 2 * EPS;
+    invBandH = bandCount / spanY;
+    const maxBand = bandCount - 1;
+    const counts = new Int32Array(bandCount);
+    const edgeB0 = new Int32Array(n);
+    const edgeB1 = new Int32Array(n);
+
+    for (let e = 0; e < n; e++) {
+      const ay = ys[e], by = ys[e + 1];
+      const eyMin = (ay <= by ? ay : by) - EPS;
+      const eyMax = (ay <= by ? by : ay) + EPS;
+      let b0 = Math.floor((eyMin - bandMinY) * invBandH);
+      let b1 = Math.floor((eyMax - bandMinY) * invBandH);
+      if (b0 < 0) b0 = 0; else if (b0 > maxBand) b0 = maxBand;
+      if (b1 < 0) b1 = 0; else if (b1 > maxBand) b1 = maxBand;
+      edgeB0[e] = b0;
+      edgeB1[e] = b1;
+      for (let b = b0; b <= b1; b++) counts[b]++;
+    }
+
+    bandOffsets = new Int32Array(bandCount + 1);
+    let total = 0;
+    for (let b = 0; b < bandCount; b++) {
+      bandOffsets[b] = total;
+      total += counts[b];
+    }
+    bandOffsets[bandCount] = total;
+
+    bandEdges = new Int32Array(total);
+    const cursor = bandOffsets.slice(0, bandCount);
+    for (let e = 0; e < n; e++) {
+      const b0 = edgeB0[e], b1 = edgeB1[e];
+      for (let b = b0; b <= b1; b++) {
+        bandEdges[cursor[b]++] = e;
+      }
+    }
+  }
+
+  return {
+    xs, ys, edgeCount: n, minX, minY, maxX, maxY,
+    bandCount, bandMinY, invBandH, bandOffsets, bandEdges,
+  };
 }
 
 function pointInFlatRing(px: number, py: number, ring: FlatRing, includeBoundary: boolean): boolean {
   if (px < ring.minX - EPS || px > ring.maxX + EPS || py < ring.minY - EPS || py > ring.maxY + EPS) {
     return false;
   }
-  const { xs, ys } = ring;
-  const n = xs.length;
+  const { xs, ys, bandOffsets, bandEdges } = ring;
   let inside = false;
-  for (let i = 0, j = n - 1; i < n; j = i++) {
-    const ax = xs[i], ay = ys[i], bx = xs[j], by = ys[j];
+  if (bandOffsets !== null && bandEdges !== null) {
+    let b = Math.floor((py - ring.bandMinY) * ring.invBandH);
+    if (b < 0) b = 0;
+    else if (b >= ring.bandCount) b = ring.bandCount - 1;
+    const start = bandOffsets[b];
+    const end = bandOffsets[b + 1];
+    for (let k = start; k < end; k++) {
+      const e = bandEdges[k];
+      const ax = xs[e], ay = ys[e], bx = xs[e + 1], by = ys[e + 1];
+      const dx = bx - ax, dy = by - ay;
+      const cross = (py - ay) * dx - (px - ax) * dy;
+      if (Math.abs(cross) <= EPS) {
+        const dot = (px - ax) * dx + (py - ay) * dy;
+        if (dot >= -EPS && dot <= dx * dx + dy * dy + EPS) return includeBoundary;
+      }
+      if ((ay > py) !== (by > py) && px < (dx * (py - ay)) / dy + ax) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+
+  const n = ring.edgeCount;
+  for (let e = 0; e < n; e++) {
+    const ax = xs[e], ay = ys[e], bx = xs[e + 1], by = ys[e + 1];
     const dx = bx - ax, dy = by - ay;
     const cross = (py - ay) * dx - (px - ax) * dy;
     if (Math.abs(cross) <= EPS) {

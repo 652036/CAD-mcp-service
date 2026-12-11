@@ -23,32 +23,76 @@ async function loadInput(args: { content?: string; path?: string; encoding?: "ut
 }
 
 function scaleAndCommit(session: CadSession, raw: readonly NewEntity2D[], unitArg?: string, overrideLayer?: string): string[] {
+  const count = raw.length;
+  if (count === 0) return [];
   const unit: LengthUnit = normalizeLengthUnit(unitArg);
   const explicitUnit = unitArg !== undefined;
-  const entities: NewEntity2D[] = raw.map((entity) => {
+  const isMm = unit === "mm";
+  const hasOverrideLayer = Boolean(overrideLayer && overrideLayer !== "");
+  const entities = new Array<NewEntity2D>(count);
+  const seenIds = new Set<string>();
+  const checkedLayers = new Set<string>();
+  const sg = session.sceneGraph;
+
+  for (let i = 0; i < count; i++) {
+    const entity = raw[i];
+    const id = entity.id;
+    if (id !== undefined) {
+      if (seenIds.has(id)) throw new Error(`Duplicate entity ID in import batch: "${id}"`);
+      if (sg.getEntityRef(id)) throw new Error(`Entity "${id}" already exists`);
+      seenIds.add(id);
+    }
+    const layer = hasOverrideLayer ? overrideLayer : entity.layer;
+    const layerKey = layer ?? "";
+    if (!checkedLayers.has(layerKey)) {
+      assertLayerUnlocked(sg, layer);
+      checkedLayers.add(layerKey);
+    }
+
     const props = entity.properties ? { ...entity.properties } : {};
     if (Array.isArray(props.holes)) {
-      props.holes = (props.holes as unknown[]).map((h) => Array.isArray(h) ? (h as number[]).map((v) => toMillimetres(v, unit)) : h);
+      const rawHoles = props.holes as unknown[];
+      const scaledHoles = new Array(rawHoles.length);
+      for (let h = 0; h < rawHoles.length; h++) {
+        const hole = rawHoles[h];
+        if (Array.isArray(hole)) {
+          if (isMm) {
+            scaledHoles[h] = (hole as number[]).slice();
+          } else {
+            const nums = hole as number[];
+            const out = new Array<number>(nums.length);
+            for (let k = 0; k < nums.length; k++) out[k] = toMillimetres(nums[k], unit);
+            scaledHoles[h] = out;
+          }
+        } else {
+          scaledHoles[h] = hole;
+        }
+      }
+      props.holes = scaledHoles;
     }
     if (explicitUnit) props.sourceUnit = unit;
-    return {
+
+    let coords: number[];
+    if (isMm) {
+      coords = entity.coords.slice();
+    } else {
+      const srcCoords = entity.coords;
+      coords = new Array<number>(srcCoords.length);
+      for (let k = 0; k < srcCoords.length; k++) coords[k] = toMillimetres(srcCoords[k], unit);
+    }
+
+    entities[i] = {
       ...entity,
-      layer: overrideLayer && overrideLayer !== "" ? overrideLayer : entity.layer,
-      coords: entity.coords.map((v) => toMillimetres(v, unit)),
+      layer,
+      coords,
       properties: props,
     };
-  });
-  const seenIds = new Set<string>();
-  for (const e of entities) {
-    if (e.id !== undefined) {
-      if (seenIds.has(e.id)) throw new Error(`Duplicate entity ID in import batch: "${e.id}"`);
-      if (session.sceneGraph.getEntity(e.id)) throw new Error(`Entity "${e.id}" already exists`);
-      seenIds.add(e.id);
-    }
-    assertLayerUnlocked(session.sceneGraph, e.layer);
   }
-  for (const e of entities) if (e.layer) ensureLayerForCreate(session.sceneGraph, e.layer);
-  return entities.map((e) => session.sceneGraph.addEntity(e));
+
+  for (const layerKey of checkedLayers) {
+    if (layerKey) ensureLayerForCreate(sg, layerKey);
+  }
+  return sg.addEntities(entities, { takeOwnership: true });
 }
 
 function transformFlatCoordsLocalToWorld(coords: readonly number[], georef: GeoReferenceMetadata): number[] {

@@ -177,6 +177,48 @@ export class SceneGraph {
     return id;
   }
 
+  /** Batch entity insertion with single CoW ensureOwnEntities/touch and optional ownership transfer. */
+  addEntities(inputs: readonly NewEntity[], options?: { takeOwnership?: boolean }): EntityId[] {
+    const count = inputs.length;
+    if (count === 0) return [];
+    const takeOwnership = options?.takeOwnership === true;
+    const ids = new Array<EntityId>(count);
+    const layerNames = new Array<string>(count);
+    const checkedLayers = new Set<string>();
+    const seenIds = new Set<EntityId>();
+
+    for (let i = 0; i < count; i++) {
+      const input = inputs[i];
+      const rawLayer = !input.layer ? DEFAULT_LAYER : input.layer;
+      if (!checkedLayers.has(rawLayer)) {
+        this.resolveLayerName(rawLayer);
+        this.assertLayerUnlocked(rawLayer);
+        checkedLayers.add(rawLayer);
+      }
+      const id = input.id ?? uuidv4();
+      if (this.entities.has(id) || seenIds.has(id)) {
+        throw new Error(`Entity "${id}" already exists`);
+      }
+      seenIds.add(id);
+      ids[i] = id;
+      layerNames[i] = rawLayer;
+    }
+
+    this.ensureOwnEntities();
+    for (let i = 0; i < count; i++) {
+      const input = inputs[i];
+      const id = ids[i];
+      const layerName = layerNames[i];
+      const entity = takeOwnership
+        ? ({ ...input, id, layer: layerName } as Entity)
+        : cloneEntityFast({ ...input, id, layer: layerName } as Entity);
+      this.entities.set(id, entity);
+      this.indexAdd(layerName, id);
+    }
+    this.touch();
+    return ids;
+  }
+
   private create2d(type: "point" | "line" | "circle" | "arc" | "rectangle" | "polygon", coords: number[], opts?: Entity2dOpts): EntityId {
     return this.addEntity({ type, coords: coords.slice(), layer: opts?.layer ?? DEFAULT_LAYER, properties: opts?.properties } as NewEntity);
   }

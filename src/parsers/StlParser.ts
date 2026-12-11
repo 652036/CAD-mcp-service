@@ -474,7 +474,7 @@ export function exportGltfContent(entities: CadEntityLike[]): string {
   );
 }
 
-/** Fast zero-string-alloc spatial-hash mesh welder with NaN/Infinity guard (INV-15). */
+/** Fast zero-alloc typed-array spatial-hash mesh welder with NaN/Infinity guard (INV-15). */
 export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): TriangleMesh {
   const pos = mesh.positions, idx = mesh.indices;
   const vertCount = Math.floor(pos.length / 3);
@@ -482,14 +482,20 @@ export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): Triangle
 
   const tol = Math.max(tolerance, 1e-9), tolSq = tol * tol;
   const invCell = 1 / (tol * 4);
-  const cellMap = new Map<number, number[]>();
-  const weldedPos: number[] = [];
+  let cellTableSize = 16;
+  const targetCellSize = vertCount * 2;
+  while (cellTableSize < targetCellSize && cellTableSize < 0x40000000) cellTableSize <<= 1;
+  const cellMask = cellTableSize - 1;
+  const cellHead = new Int32Array(cellTableSize).fill(-1);
+  const cellTail = new Int32Array(cellTableSize).fill(-1);
+  const cellNext = new Int32Array(vertCount).fill(-1);
+  const weldedPos = new Float64Array(vertCount * 3);
+  let weldedCount = 0;
   const remap = new Int32Array(vertCount).fill(-1);
-  const hashCell = (gx: number, gy: number, gz: number): number =>
-    (Math.imul(gx, 73856093) ^ Math.imul(gy, 19349663) ^ Math.imul(gz, 83492791)) | 0;
 
   for (let i = 0; i < vertCount; i++) {
-    const rx = pos[i * 3], ry = pos[i * 3 + 1], rz = pos[i * 3 + 2];
+    const i3 = i * 3;
+    const rx = pos[i3], ry = pos[i3 + 1], rz = pos[i3 + 2];
     if (!Number.isFinite(rx) || !Number.isFinite(ry) || !Number.isFinite(rz)) continue;
     const x = snapZero(rx), y = snapZero(ry), z = snapZero(rz);
     const gx0 = Math.floor((x - tol) * invCell), gx1 = Math.floor((x + tol) * invCell);
@@ -497,13 +503,14 @@ export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): Triangle
     const gz0 = Math.floor((z - tol) * invCell), gz1 = Math.floor((z + tol) * invCell);
     let matched = -1;
     outer: for (let gx = gx0; gx <= gx1; gx++) {
+      const hx = Math.imul(gx, 73856093);
       for (let gy = gy0; gy <= gy1; gy++) {
+        const hxy = hx ^ Math.imul(gy, 19349663);
         for (let gz = gz0; gz <= gz1; gz++) {
-          const bucket = cellMap.get(hashCell(gx, gy, gz));
-          if (!bucket) continue;
-          for (let b = 0; b < bucket.length; b++) {
-            const c = bucket[b];
-            const dx = x - weldedPos[c * 3], dy = y - weldedPos[c * 3 + 1], dz = z - weldedPos[c * 3 + 2];
+          const slot = (hxy ^ Math.imul(gz, 83492791)) & cellMask;
+          for (let c = cellHead[slot]; c !== -1; c = cellNext[c]) {
+            const c3 = c * 3;
+            const dx = x - weldedPos[c3], dy = y - weldedPos[c3 + 1], dz = z - weldedPos[c3 + 2];
             if (dx * dx + dy * dy + dz * dz <= tolSq) { matched = c; break outer; }
           }
         }
@@ -512,49 +519,84 @@ export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): Triangle
     if (matched !== -1) {
       remap[i] = matched;
     } else {
-      const nextIdx = weldedPos.length / 3;
-      weldedPos.push(x, y, z);
+      const nextIdx = weldedCount++;
+      const w3 = nextIdx * 3;
+      weldedPos[w3] = x;
+      weldedPos[w3 + 1] = y;
+      weldedPos[w3 + 2] = z;
       remap[i] = nextIdx;
-      const h = hashCell(Math.floor(x * invCell), Math.floor(y * invCell), Math.floor(z * invCell));
-      const bucket = cellMap.get(h);
-      if (bucket) bucket.push(nextIdx);
-      else cellMap.set(h, [nextIdx]);
+      const gx = Math.floor(x * invCell), gy = Math.floor(y * invCell), gz = Math.floor(z * invCell);
+      const slot = (Math.imul(gx, 73856093) ^ Math.imul(gy, 19349663) ^ Math.imul(gz, 83492791)) & cellMask;
+      const tail = cellTail[slot];
+      if (tail === -1) {
+        cellHead[slot] = nextIdx;
+      } else {
+        cellNext[tail] = nextIdx;
+      }
+      cellTail[slot] = nextIdx;
     }
   }
 
-  const rawIndices: number[] = [];
-  const seenTris = new Set<bigint>();
   const triCount = Math.floor(idx.length / 3);
+  let triTableSize = 16;
+  const targetTriSize = triCount * 2;
+  while (triTableSize < targetTriSize && triTableSize < 0x40000000) triTableSize <<= 1;
+  const triMask = triTableSize - 1;
+  const triK0 = new Int32Array(triTableSize).fill(-1);
+  const triK1 = new Int32Array(triTableSize);
+  const triK2 = new Int32Array(triTableSize);
+  const rawIndices = new Int32Array(triCount * 3);
+  let rawIdxCount = 0;
+
   for (let t = 0; t < triCount; t++) {
-    const i0 = idx[t * 3], i1 = idx[t * 3 + 1], i2 = idx[t * 3 + 2];
+    const t3 = t * 3;
+    const i0 = idx[t3], i1 = idx[t3 + 1], i2 = idx[t3 + 2];
     if (i0 < 0 || i0 >= vertCount || i1 < 0 || i1 >= vertCount || i2 < 0 || i2 >= vertCount) continue;
     const a = remap[i0], b = remap[i1], c = remap[i2];
     if (a < 0 || b < 0 || c < 0 || a === b || b === c || a === c) continue;
-    const ax = weldedPos[a * 3], ay = weldedPos[a * 3 + 1], az = weldedPos[a * 3 + 2];
-    const abx = weldedPos[b * 3] - ax, aby = weldedPos[b * 3 + 1] - ay, abz = weldedPos[b * 3 + 2] - az;
-    const acx = weldedPos[c * 3] - ax, acy = weldedPos[c * 3 + 1] - ay, acz = weldedPos[c * 3 + 2] - az;
+    const a3 = a * 3, b3 = b * 3, c3 = c * 3;
+    const ax = weldedPos[a3], ay = weldedPos[a3 + 1], az = weldedPos[a3 + 2];
+    const abx = weldedPos[b3] - ax, aby = weldedPos[b3 + 1] - ay, abz = weldedPos[b3 + 2] - az;
+    const acx = weldedPos[c3] - ax, acy = weldedPos[c3 + 1] - ay, acz = weldedPos[c3 + 2] - az;
     const cx = aby * acz - abz * acy, cy = abz * acx - abx * acz, cz = abx * acy - aby * acx;
     if (cx * cx + cy * cy + cz * cz <= 1e-24) continue;
     let k0: number, k1: number, k2: number;
     if (a < b && a < c) { k0 = a; k1 = b; k2 = c; }
     else if (b < a && b < c) { k0 = b; k1 = c; k2 = a; }
     else { k0 = c; k1 = a; k2 = b; }
-    const triKey = (BigInt(k0) << 42n) | (BigInt(k1) << 21n) | BigInt(k2);
-    if (seenTris.has(triKey)) continue;
-    seenTris.add(triKey);
-    rawIndices.push(a, b, c);
+    let slot = (Math.imul(k0, 73856093) ^ Math.imul(k1, 19349663) ^ Math.imul(k2, 83492791)) & triMask;
+    let dup = false;
+    while (true) {
+      const existing0 = triK0[slot];
+      if (existing0 === -1) {
+        triK0[slot] = k0;
+        triK1[slot] = k1;
+        triK2[slot] = k2;
+        break;
+      }
+      if (existing0 === k0 && triK1[slot] === k1 && triK2[slot] === k2) {
+        dup = true;
+        break;
+      }
+      slot = (slot + 1) & triMask;
+    }
+    if (dup) continue;
+    rawIndices[rawIdxCount++] = a;
+    rawIndices[rawIdxCount++] = b;
+    rawIndices[rawIdxCount++] = c;
   }
 
-  const compactMap = new Int32Array(weldedPos.length / 3).fill(-1);
+  const compactMap = new Int32Array(weldedCount).fill(-1);
   const finalPositions: number[] = [];
-  const finalIndices = new Array<number>(rawIndices.length);
-  for (let i = 0; i < rawIndices.length; i++) {
+  const finalIndices = new Array<number>(rawIdxCount);
+  for (let i = 0; i < rawIdxCount; i++) {
     const oldIdx = rawIndices[i];
     let newIdx = compactMap[oldIdx];
     if (newIdx === -1) {
       newIdx = finalPositions.length / 3;
       compactMap[oldIdx] = newIdx;
-      finalPositions.push(weldedPos[oldIdx * 3], weldedPos[oldIdx * 3 + 1], weldedPos[oldIdx * 3 + 2]);
+      const o3 = oldIdx * 3;
+      finalPositions.push(weldedPos[o3], weldedPos[o3 + 1], weldedPos[o3 + 2]);
     }
     finalIndices[i] = newIdx;
   }
