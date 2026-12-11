@@ -1,4 +1,5 @@
-import { deflateRawSync } from "node:zlib";
+import { promisify } from "node:util";
+import { deflateRaw, deflateRawSync } from "node:zlib";
 import { z } from "zod";
 import type { Entity, Layer } from "../core/types.js";
 import type { SceneGraph } from "../core/SceneGraph.js";
@@ -124,9 +125,17 @@ export function crc32(data: Uint8Array): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-export function buildStoreZip(
-  entries: Array<{ name: string; data: Uint8Array | Buffer }>,
-  compress = false,
+const deflateRawAsync = promisify(deflateRaw);
+
+function toZipRawBuffer(data: Uint8Array | Buffer): Buffer {
+  return Buffer.isBuffer(data)
+    ? data
+    : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+}
+
+function assembleStoreZip(
+  entries: Array<{ name: string; rawBuf: Buffer; payload: Buffer }>,
+  compress: boolean,
 ): Buffer {
   const localParts: Buffer[] = [];
   const centralParts: Buffer[] = [];
@@ -134,10 +143,7 @@ export function buildStoreZip(
   const method = compress ? 8 : 0;
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.name, "utf8");
-    const rawBuf = Buffer.isBuffer(entry.data)
-      ? entry.data
-      : Buffer.from(entry.data.buffer, entry.data.byteOffset, entry.data.byteLength);
-    const payload = compress ? deflateRawSync(rawBuf) : rawBuf;
+    const { rawBuf, payload } = entry;
     const crc = crc32(rawBuf);
 
     const lh = Buffer.alloc(30);
@@ -174,6 +180,37 @@ export function buildStoreZip(
   eocd.writeUInt32LE(centralDir.length, 12);
   eocd.writeUInt32LE(offset, 16);
   return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
+export function buildStoreZip(
+  entries: Array<{ name: string; data: Uint8Array | Buffer }>,
+  compress = false,
+): Buffer {
+  const prepared = entries.map((entry) => {
+    const rawBuf = toZipRawBuffer(entry.data);
+    const payload = compress ? deflateRawSync(rawBuf) : rawBuf;
+    return { name: entry.name, rawBuf, payload };
+  });
+  return assembleStoreZip(prepared, compress);
+}
+
+export async function buildStoreZipAsync(
+  entries: Array<{ name: string; data: Uint8Array | Buffer }>,
+  compress = false,
+): Promise<Buffer> {
+  const prepared = compress
+    ? await Promise.all(
+        entries.map(async (entry) => {
+          const rawBuf = toZipRawBuffer(entry.data);
+          const payload = await deflateRawAsync(rawBuf);
+          return { name: entry.name, rawBuf, payload };
+        }),
+      )
+    : entries.map((entry) => {
+        const rawBuf = toZipRawBuffer(entry.data);
+        return { name: entry.name, rawBuf, payload: rawBuf };
+      });
+  return assembleStoreZip(prepared, compress);
 }
 
 export function toolError(err: unknown): ReturnType<typeof mcpJson> {
