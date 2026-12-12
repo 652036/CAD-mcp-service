@@ -324,7 +324,7 @@ function Assert-SafeAutoCadCommand($raw) {
     }
   }
   $expectCommand = $true
-  $nextArgCanBeZoomScale = $false
+  $zoomPrompt = $null
   foreach ($tokens in $lines) {
     if ($tokens.Count -eq 0) { $expectCommand = $true; continue }
     foreach ($tok in $tokens) {
@@ -337,13 +337,17 @@ function Assert-SafeAutoCadCommand($raw) {
           Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is not permitted by the drafting command allowlist.")
         }
         $expectCommand = $zeroArg.Contains($norm)
-        $nextArgCanBeZoomScale = $norm -eq 'ZOOM' -or $norm -eq 'Z'
+        $zoomPrompt = if ($norm -eq 'ZOOM' -or $norm -eq 'Z') { 'option' } else { $null }
         continue
       }
-      $allowZoomScale = $nextArgCanBeZoomScale
-      $nextArgCanBeZoomScale = $false
+      $previousPrompt = $zoomPrompt
+      $zoomPrompt = $null
       if ($tok.kind -eq 'quoted') { continue }
-      if ($tok.raw -match $coordRe -or $tok.raw -eq '*' -or $tok.raw -eq '@' -or ($allowZoomScale -and $tok.raw -match $zoomScaleRe)) { continue }
+      if ($previousPrompt -eq 'option' -and $tok.raw -match '^_?S(?:CALE)?$') {
+        $zoomPrompt = 'scale'
+        continue
+      }
+      if ($tok.raw -match $coordRe -or $tok.raw -eq '*' -or $tok.raw -eq '@' -or ($previousPrompt -and $tok.raw -match $zoomScaleRe)) { continue }
       $norm = ($tok.raw -replace "^['_.-]+", '').ToUpperInvariant()
       if ($blocked.Contains($norm)) { Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is blocked for security reasons.") }
       if ($tok.raw -match $explicitCmdRe) {
@@ -351,12 +355,10 @@ function Assert-SafeAutoCadCommand($raw) {
         if (-not $isUnderscoreOpt -and (-not $norm -or -not $allowed.Contains($norm))) {
           Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is not permitted by the drafting command allowlist.")
         }
-        $nextArgCanBeZoomScale = -not $isUnderscoreOpt -and ($norm -eq 'ZOOM' -or $norm -eq 'Z')
-        continue
-      }
-      if (-not $allowed.Contains($norm) -and -not $safeOpts.Contains($norm)) {
+      } elseif (-not $allowed.Contains($norm) -and -not $safeOpts.Contains($norm)) {
         Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is not permitted by the drafting command allowlist.")
       }
+      if ($norm -eq 'ZOOM' -or $norm -eq 'Z') { $zoomPrompt = 'option' }
     }
   }
 }

@@ -446,6 +446,10 @@ test("AutoCadComBridge rejects space-chained non-allowlisted commands while pres
     "_.LINE 0,0 2x",
     "_.ZOOM _E .5XP",
     "_.ZOOM 2x .5XP",
+    "_.ZOOM _Scale _Scale 2x",
+    "_.ZOOM _Scale 2x .5XP",
+    "_.SCALE 2x",
+    "_.ZOOM _Scale;2x",
   ];
 
   for (const payload of spaceChainedRejects) {
@@ -488,6 +492,10 @@ test("AutoCadComBridge rejects space-chained non-allowlisted commands while pres
     "_.REGEN _.ZOOM _E",
     "_.ZOOM 2x",
     "Z .5XP",
+    "_.ZOOM _Scale 2x",
+    "Z _S .5XP",
+    "ZOOM SCALE 0.75x",
+    "ZOOM _E Z 2x",
     "_.LINE 0,0 '_.ZOOM 2x 10,10",
     "_-PURGE _ALL * _N\n_.AUDIT _Y\n",
   ];

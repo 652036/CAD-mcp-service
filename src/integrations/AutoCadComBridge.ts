@@ -487,7 +487,7 @@ export function validateAutoCadCommand(command: string): void {
     !BLOCKED_AUTOCAD_COMMANDS.has(cmd) && (ALLOWED_AUTOCAD_COMMANDS.has(cmd) || extraAllowed.has(cmd));
 
   let expectCommand = true;
-  let nextArgCanBeZoomScale = false;
+  let zoomPrompt: "option" | "scale" | undefined;
   for (const tokens of lines) {
     if (tokens.length === 0) {
       // Blank line terminates an active multi-step command
@@ -512,15 +512,20 @@ export function validateAutoCadCommand(command: string): void {
           throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is not permitted by the drafting command allowlist.`);
         }
         expectCommand = ZERO_ARG_AUTOCAD_COMMANDS.has(norm);
-        nextArgCanBeZoomScale = norm === "ZOOM" || norm === "Z";
+        zoomPrompt = norm === "ZOOM" || norm === "Z" ? "option" : undefined;
         continue;
       }
 
-      const allowZoomScale = nextArgCanBeZoomScale;
-      nextArgCanBeZoomScale = false;
+      const prompt = zoomPrompt;
+      zoomPrompt = undefined;
       if (tok.kind === "quoted") continue;
+      // ZOOM accepts the factor directly or after a single Scale option.
+      if (prompt === "option" && /^_?S(?:CALE)?$/i.test(tok.raw)) {
+        zoomPrompt = "scale";
+        continue;
+      }
       if (COORD_OR_NUMBER_RE.test(tok.raw) || SAFE_WILDCARD_TOKENS.has(tok.raw) ||
-          (allowZoomScale && AUTOCAD_ZOOM_SCALE_RE.test(tok.raw))) continue;
+          (prompt && AUTOCAD_ZOOM_SCALE_RE.test(tok.raw))) continue;
 
       const norm = normalizeCommandToken(tok.raw);
       if (BLOCKED_AUTOCAD_COMMANDS.has(norm)) {
@@ -531,12 +536,10 @@ export function validateAutoCadCommand(command: string): void {
         if (!isUnderscorePromptOption && (!norm || !isAllowed(norm))) {
           throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is not permitted by the drafting command allowlist.`);
         }
-        nextArgCanBeZoomScale = !isUnderscorePromptOption && (norm === "ZOOM" || norm === "Z");
-        continue;
-      }
-      if (!isAllowed(norm) && !SAFE_PROMPT_OPTIONS.has(norm)) {
+      } else if (!isAllowed(norm) && !SAFE_PROMPT_OPTIONS.has(norm)) {
         throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is not permitted by the drafting command allowlist.`);
       }
+      if (norm === "ZOOM" || norm === "Z") zoomPrompt = "option";
     }
   }
 }
