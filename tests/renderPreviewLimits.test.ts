@@ -4,8 +4,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import sharp from "sharp";
 import {
+  assertPreviewSvgSize,
   MAX_PREVIEW_DIMENSION,
   MAX_PREVIEW_PIXELS,
+  MAX_PREVIEW_SVG_BYTES,
   PREVIEW_LIMITS,
   Renderer,
 } from "../src/core/Renderer.js";
@@ -162,6 +164,97 @@ test("render_preview MCP tool accepts valid dimensions and rejects oversized dim
         `Expected render_preview with ${JSON.stringify(args)} to fail with an error`,
       );
     }
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("assertPreviewSvgSize enforces MAX_PREVIEW_SVG_BYTES using UTF-8 byte length", () => {
+  const prefix = '<svg xmlns="http://www.w3.org/2000/svg">';
+  const suffix = "</svg>";
+  const overhead = Buffer.byteLength(prefix + suffix, "utf8");
+
+  const exactLimitSvg = prefix + "a".repeat(MAX_PREVIEW_SVG_BYTES - overhead) + suffix;
+  assert.equal(Buffer.byteLength(exactLimitSvg, "utf8"), MAX_PREVIEW_SVG_BYTES);
+  assert.doesNotThrow(() => assertPreviewSvgSize(exactLimitSvg));
+
+  const overLimitAsciiSvg = prefix + "a".repeat(MAX_PREVIEW_SVG_BYTES - overhead + 1) + suffix;
+  assert.equal(Buffer.byteLength(overLimitAsciiSvg, "utf8"), MAX_PREVIEW_SVG_BYTES + 1);
+  assert.throws(
+    () => assertPreviewSvgSize(overLimitAsciiSvg),
+    /MAX_PREVIEW_SVG_BYTES|4 MiB/,
+  );
+
+  // Multibyte CJK characters (3 UTF-8 bytes each): .length is under 4 MiB, UTF-8 byte length exceeds 4 MiB
+  const cjkCount = Math.floor((MAX_PREVIEW_SVG_BYTES - overhead) / 3) + 1;
+  const multibyteSvg = prefix + "中".repeat(cjkCount) + suffix;
+  assert.ok(multibyteSvg.length < MAX_PREVIEW_SVG_BYTES);
+  assert.ok(Buffer.byteLength(multibyteSvg, "utf8") > MAX_PREVIEW_SVG_BYTES);
+  assert.throws(
+    () => assertPreviewSvgSize(multibyteSvg),
+    /MAX_PREVIEW_SVG_BYTES|4 MiB/,
+  );
+});
+
+test("Renderer.renderImagePreview rejects SVGs exceeding MAX_PREVIEW_SVG_BYTES without falling back to SVG", async (t) => {
+  const renderer = new Renderer();
+  const oversizedSvg = '<svg xmlns="http://www.w3.org/2000/svg">' + " ".repeat(MAX_PREVIEW_SVG_BYTES) + "</svg>";
+  t.mock.method(renderer, "renderSvg", () => oversizedSvg);
+
+  await assert.rejects(
+    () => renderer.renderImagePreview(SAMPLE_ENTITIES, 256, 256, { includeSvg: false }),
+    /MAX_PREVIEW_SVG_BYTES|4 MiB/,
+  );
+  await assert.rejects(
+    () => renderer.renderImagePreview(SAMPLE_ENTITIES, 256, 256, { includeSvg: true }),
+    /MAX_PREVIEW_SVG_BYTES|4 MiB/,
+  );
+});
+
+test("render_preview tool and cad://preview/current reject SVGs exceeding MAX_PREVIEW_SVG_BYTES", async (t) => {
+  const ctx = await createConnectedClient();
+  try {
+    await ctx.client.callTool({
+      name: "draw_line",
+      arguments: { start: { x: 0, y: 0 }, end: { x: 100, y: 50 } },
+    });
+
+    // Valid scene under 4 MiB succeeds for both render_preview and cad://preview/current
+    const okPreview = await ctx.client.callTool({
+      name: "render_preview",
+      arguments: { width: 256, height: 256, include_svg: false },
+    });
+    assert.notEqual(okPreview.isError, true);
+    const okPayload = JSON.parse(
+      (okPreview.content as Array<{ type: string; text: string }>)[0].text,
+    );
+    assert.equal(okPayload.success, true);
+    assert.equal(okPayload.data.mimeType, "image/png");
+
+    const okResource = await ctx.client.readResource({ uri: "cad://preview/current" });
+    const okResourceContent = okResource.contents[0] as { mimeType?: string; text: string };
+    assert.equal(okResourceContent.mimeType, "image/svg+xml");
+    assert.match(okResourceContent.text, /<svg\b/);
+
+    // Oversized SVG (> 4 MiB) is rejected by both render_preview and cad://preview/current
+    const oversizedSvg = '<svg xmlns="http://www.w3.org/2000/svg">' + " ".repeat(MAX_PREVIEW_SVG_BYTES) + "</svg>";
+    t.mock.method(Renderer.prototype, "renderSvg", () => oversizedSvg);
+
+    const previewRes = await ctx.client.callTool({
+      name: "render_preview",
+      arguments: { width: 256, height: 256, include_svg: false },
+    });
+    assert.equal(previewRes.isError, true);
+    const previewErrPayload = JSON.parse(
+      (previewRes.content as Array<{ type: string; text: string }>)[0].text,
+    );
+    assert.equal(previewErrPayload.success, false);
+    assert.match(previewErrPayload.error, /MAX_PREVIEW_SVG_BYTES|4 MiB/);
+
+    await assert.rejects(
+      () => ctx.client.readResource({ uri: "cad://preview/current" }),
+      /MAX_PREVIEW_SVG_BYTES|4 MiB/,
+    );
   } finally {
     await ctx.close();
   }

@@ -515,7 +515,7 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
       };
     });
 
-  reg("generate_svg", "Generate SVG for visible selected entities or the full visible scene, with optional viewport clipping. Returns UTF-8 by default. Use `encoding` to select \"base64\" or \"both\".",
+  reg("generate_svg", "Generate SVG for visible selected entities or the full visible scene, with optional viewport clipping. Returns UTF-8 by default. Use `encoding` to select \"base64\" or \"both\". Inline responses are capped at 8 MiB; for larger SVGs, use `export_svg` with `path` or filter `entity_ids`.",
     {
       entity_ids: z.array(z.string()).optional().describe("Optional subset of entity IDs to include in the SVG."),
       viewport: z.string().optional().describe("Optional viewport entity ID, viewport name, or clipping rectangle."),

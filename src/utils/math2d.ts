@@ -76,8 +76,55 @@ export function offsetSegment(start: Point2D, end: Point2D, distanceMm: number):
 }
 
 function segmentsProperlyIntersect(a1: Point2D, a2: Point2D, b1: Point2D, b2: Point2D): boolean {
-  const hit = segmentIntersection(a1, a2, b1, b2);
-  return hit !== null && hit.t > 1e-7 && hit.t < 1 - 1e-7 && hit.u > 1e-7 && hit.u < 1 - 1e-7;
+  const rx = a2.x - a1.x;
+  const ry = a2.y - a1.y;
+  const sx = b2.x - b1.x;
+  const sy = b2.y - b1.y;
+  const rxs = rx * sy - ry * sx;
+  if (Math.abs(rxs) <= EPSILON) return false;
+  const qpx = b1.x - a1.x;
+  const qpy = b1.y - a1.y;
+  const t = (qpx * sy - qpy * sx) / rxs;
+  if (!(t > 1e-7 && t < 1 - 1e-7)) return false;
+  const u = (qpx * ry - qpy * rx) / rxs;
+  return u > 1e-7 && u < 1 - 1e-7;
+}
+
+function hasProperSelfIntersection(out: readonly Point2D[]): boolean {
+  const n = out.length;
+  if (n < 4) return false;
+  const order = new Int32Array(n);
+  const minX = new Float64Array(n);
+  const maxX = new Float64Array(n);
+  const minY = new Float64Array(n);
+  const maxY = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    order[i] = i;
+    const a = out[i];
+    const b = out[(i + 1) % n];
+    if (a.x <= b.x) { minX[i] = a.x; maxX[i] = b.x; } else { minX[i] = b.x; maxX[i] = a.x; }
+    if (a.y <= b.y) { minY[i] = a.y; maxY[i] = b.y; } else { minY[i] = b.y; maxY[i] = a.y; }
+  }
+  order.sort((i, j) => minX[i] - minX[j]);
+  for (let p = 0; p < n; p++) {
+    const i = order[p];
+    const iMaxX = maxX[i] + EPSILON;
+    const iMinY = minY[i] - EPSILON;
+    const iMaxY = maxY[i] + EPSILON;
+    const a1 = out[i];
+    const a2 = out[(i + 1) % n];
+    for (let q = p + 1; q < n; q++) {
+      const j = order[q];
+      if (minX[j] > iMaxX) break;
+      if (maxY[j] < iMinY || minY[j] > iMaxY) continue;
+      const diff = Math.abs(i - j);
+      if (diff <= 1 || diff === n - 1) continue;
+      if (segmentsProperlyIntersect(a1, a2, out[j], out[(j + 1) % n])) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function offsetPolylinePoints(points: readonly Point2D[], distanceMm: number, closed: boolean): Point2D[] {
@@ -107,13 +154,8 @@ export function offsetPolylinePoints(points: readonly Point2D[], distanceMm: num
     const newEdge = sub(out[(i + 1) % out.length], out[i]);
     if (dot(origEdge, newEdge) <= EPSILON) throw new Error("Offset collapses or inverts closed polygon");
   }
-  for (let i = 0; i < out.length; i++) {
-    for (let j = i + 2; j < out.length; j++) {
-      if (i === 0 && j === out.length - 1) continue;
-      if (segmentsProperlyIntersect(out[i], out[(i + 1) % out.length], out[j], out[(j + 1) % out.length])) {
-        throw new Error("Offset causes closed polygon self-intersection");
-      }
-    }
+  if (hasProperSelfIntersection(out)) {
+    throw new Error("Offset causes closed polygon self-intersection");
   }
   return out;
 }
@@ -187,6 +229,80 @@ export function ellipsePerimeter(rx: number, ry: number): number {
   return 4 * (h / 3) * sum;
 }
 
+function uniformClampedKnot(i: number, p: number, n: number, interior: number): number {
+  return i <= p ? 0 : i >= n ? 1 : (i - p) / interior;
+}
+
+function buildUniformClampedKnots(n: number, p: number): Float64Array {
+  const m = n + p + 1;
+  const interior = n - p;
+  const knots = new Float64Array(m);
+  for (let i = p + 1; i < n; i++) knots[i] = (i - p) / interior;
+  for (let i = n; i < m; i++) knots[i] = 1;
+  return knots;
+}
+
+function findKnotSpan(knots: Float64Array, n: number, p: number, u: number): number {
+  if (Number.isNaN(u)) return p;
+  let lo = p;
+  let hi = n - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (u < knots[mid]) {
+      hi = mid - 1;
+    } else if (u >= knots[mid + 1]) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return p;
+}
+
+function findUniformClampedKnotSpan(n: number, p: number, interior: number, u: number): number {
+  if (Number.isNaN(u)) return p;
+  let lo = p;
+  let hi = n - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (u < uniformClampedKnot(mid, p, n, interior)) {
+      hi = mid - 1;
+    } else if (u >= uniformClampedKnot(mid + 1, p, n, interior)) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return p;
+}
+
+function evalDeBoorWithKnots(
+  controlPoints: readonly Point2D[],
+  knots: Float64Array,
+  n: number,
+  p: number,
+  u: number,
+  dx: Float64Array,
+  dy: Float64Array,
+): void {
+  const k = findKnotSpan(knots, n, p, u);
+  for (let j = 0; j <= p; j++) {
+    const pt = controlPoints[k - p + j];
+    dx[j] = pt.x;
+    dy[j] = pt.y;
+  }
+  for (let r = 1; r <= p; r++) {
+    for (let j = p; j >= r; j--) {
+      const left = knots[j + k - p];
+      const denom = knots[j + 1 + k - r] - left;
+      const alpha = denom <= EPSILON ? 0 : (u - left) / denom;
+      const oneMinusAlpha = 1 - alpha;
+      dx[j] = oneMinusAlpha * dx[j - 1] + alpha * dx[j];
+      dy[j] = oneMinusAlpha * dy[j - 1] + alpha * dy[j];
+    }
+  }
+}
+
 export function evaluateBSpline(controlPoints: readonly Point2D[], degree: number, t: number): Point2D {
   const n = controlPoints.length;
   if (n === 0) return { x: 0, y: 0 };
@@ -196,36 +312,67 @@ export function evaluateBSpline(controlPoints: readonly Point2D[], degree: numbe
   if (u >= 1) return { ...controlPoints[n - 1] };
 
   const p = Math.max(1, Math.min(Math.floor(degree), n - 1));
-  const m = n + p + 1;
   const interior = n - p;
-  const knots = Array.from({ length: m }, (_, i) => (i <= p ? 0 : i >= m - 1 - p ? 1 : (i - p) / interior));
-
-  let k = p;
-  for (let i = p; i < n; i++) {
-    if (u >= knots[i] && u < knots[i + 1]) { k = i; break; }
+  const k = findUniformClampedKnotSpan(n, p, interior, u);
+  const dx = new Float64Array(p + 1);
+  const dy = new Float64Array(p + 1);
+  for (let j = 0; j <= p; j++) {
+    const pt = controlPoints[k - p + j];
+    dx[j] = pt.x;
+    dy[j] = pt.y;
   }
-  const d = Array.from({ length: p + 1 }, (_, j) => ({ ...controlPoints[k - p + j] }));
   for (let r = 1; r <= p; r++) {
     for (let j = p; j >= r; j--) {
-      const denom = knots[j + 1 + k - r] - knots[j + k - p];
-      const alpha = denom <= EPSILON ? 0 : (u - knots[j + k - p]) / denom;
-      d[j] = { x: (1 - alpha) * d[j - 1].x + alpha * d[j].x, y: (1 - alpha) * d[j - 1].y + alpha * d[j].y };
+      const left = uniformClampedKnot(j + k - p, p, n, interior);
+      const denom = uniformClampedKnot(j + 1 + k - r, p, n, interior) - left;
+      const alpha = denom <= EPSILON ? 0 : (u - left) / denom;
+      const oneMinusAlpha = 1 - alpha;
+      dx[j] = oneMinusAlpha * dx[j - 1] + alpha * dx[j];
+      dy[j] = oneMinusAlpha * dy[j - 1] + alpha * dy[j];
     }
   }
-  return d[p];
+  return { x: dx[p], y: dy[p] };
 }
 
 export function sampleBSpline(controlPoints: readonly Point2D[], degree: number, samples = 128): Point2D[] {
-  if (controlPoints.length === 0) return [];
-  if (controlPoints.length === 1) return [{ ...controlPoints[0] }];
-  const steps = Math.max(8, samples);
-  return Array.from({ length: steps + 1 }, (_, i) => evaluateBSpline(controlPoints, degree, i / steps));
+  const n = controlPoints.length;
+  if (n === 0) return [];
+  if (n === 1) return [{ ...controlPoints[0] }];
+  const steps = Math.max(8, Math.floor(samples));
+  const p = Math.max(1, Math.min(Math.floor(degree), n - 1));
+  const knots = buildUniformClampedKnots(n, p);
+  const dx = new Float64Array(p + 1);
+  const dy = new Float64Array(p + 1);
+  const pts = new Array<Point2D>(steps + 1);
+  pts[0] = { ...controlPoints[0] };
+  for (let i = 1; i < steps; i++) {
+    evalDeBoorWithKnots(controlPoints, knots, n, p, i / steps, dx, dy);
+    pts[i] = { x: dx[p], y: dy[p] };
+  }
+  pts[steps] = { ...controlPoints[n - 1] };
+  return pts;
 }
 
 export function splineArcLength(controlPoints: readonly Point2D[], degree: number, samples = 256): number {
-  if (controlPoints.length < 2) return 0;
-  const pts = sampleBSpline(controlPoints, degree, samples);
+  const n = controlPoints.length;
+  if (n < 2) return 0;
+  const steps = Math.max(8, Math.floor(samples));
+  const p = Math.max(1, Math.min(Math.floor(degree), n - 1));
+  const knots = buildUniformClampedKnots(n, p);
+  const dx = new Float64Array(p + 1);
+  const dy = new Float64Array(p + 1);
+  let prevX = controlPoints[0].x;
+  let prevY = controlPoints[0].y;
   let len = 0;
-  for (let i = 1; i < pts.length; i++) len += distance(pts[i - 1], pts[i]);
+  for (let i = 1; i < steps; i++) {
+    evalDeBoorWithKnots(controlPoints, knots, n, p, i / steps, dx, dy);
+    const curX = dx[p];
+    const curY = dy[p];
+    len += Math.hypot(curX - prevX, curY - prevY);
+    prevX = curX;
+    prevY = curY;
+  }
+  const last = controlPoints[n - 1];
+  len += Math.hypot(last.x - prevX, last.y - prevY);
   return len;
 }
