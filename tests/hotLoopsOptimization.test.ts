@@ -858,6 +858,16 @@ test("fractional B-spline sample counts preserve the original parameter grid", (
   assert.ok(Math.abs(splineArcLength(pts, 1, count) - 8) <= 1e-12);
 });
 
+test("fractional B-spline grids include an endpoint when the array length rounds up", () => {
+  const points = [{ x: 0, y: 0 }, { x: 16, y: 0 }];
+  const steps = 16 - 2 ** -49;
+  const expected = Array.from({ length: steps + 1 }, (_, i) => referenceEvaluateBSpline(points, 1, i / steps));
+
+  assert.equal(expected.length, 17);
+  assertPointsClose(sampleBSpline(points, 1, steps), expected);
+  assert.equal(splineArcLength(points, 1, steps), 16);
+});
+
 test("evaluateBSpline, sampleBSpline, and splineArcLength match brute-force reference within 1e-12", () => {
   const datasets: Array<{ name: string; pts: Point2D[]; degrees: number[] }> = [
     {

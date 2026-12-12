@@ -335,8 +335,8 @@ export function evaluateBSpline(controlPoints: readonly Point2D[], degree: numbe
 }
 
 function getBSplineSampleCount(steps: number): number {
-  // Match Array.from's former length conversion without allocating its intermediate array.
-  const count = Math.floor(steps) + 1;
+  // Convert after addition, just as Array.from did. The sum can round to an integer.
+  const count = Math.floor(steps + 1);
   if (count > 0xffffffff) throw new RangeError("Invalid array length");
   return Number.isNaN(count) ? 0 : count;
 }
@@ -354,11 +354,14 @@ export function sampleBSpline(controlPoints: readonly Point2D[], degree: number,
   const dy = new Float64Array(p + 1);
   const pts = new Array<Point2D>(count);
   pts[0] = { ...controlPoints[0] };
-  for (let i = 1; i < steps; i++) {
+  const lastIndex = count - 1;
+  const reachesEnd = lastIndex / steps >= 1;
+  const interiorEnd = reachesEnd ? lastIndex : count;
+  for (let i = 1; i < interiorEnd; i++) {
     evalDeBoorWithKnots(controlPoints, knots, n, p, i / steps, dx, dy);
     pts[i] = { x: dx[p], y: dy[p] };
   }
-  if (Number.isInteger(steps)) pts[count - 1] = { ...controlPoints[n - 1] };
+  if (reachesEnd) pts[lastIndex] = { ...controlPoints[n - 1] };
   return pts;
 }
 
@@ -366,7 +369,8 @@ export function splineArcLength(controlPoints: readonly Point2D[], degree: numbe
   const n = controlPoints.length;
   if (n < 2) return 0;
   const steps = Math.max(8, samples);
-  if (getBSplineSampleCount(steps) === 0) return 0;
+  const count = getBSplineSampleCount(steps);
+  if (count === 0) return 0;
   const p = Math.max(1, Math.min(Math.floor(degree), n - 1));
   const knots = buildUniformClampedKnots(n, p);
   const dx = new Float64Array(p + 1);
@@ -374,7 +378,10 @@ export function splineArcLength(controlPoints: readonly Point2D[], degree: numbe
   let prevX = controlPoints[0].x;
   let prevY = controlPoints[0].y;
   let len = 0;
-  for (let i = 1; i < steps; i++) {
+  const lastIndex = count - 1;
+  const reachesEnd = lastIndex / steps >= 1;
+  const interiorEnd = reachesEnd ? lastIndex : count;
+  for (let i = 1; i < interiorEnd; i++) {
     evalDeBoorWithKnots(controlPoints, knots, n, p, i / steps, dx, dy);
     const curX = dx[p];
     const curY = dy[p];
@@ -382,7 +389,7 @@ export function splineArcLength(controlPoints: readonly Point2D[], degree: numbe
     prevX = curX;
     prevY = curY;
   }
-  if (Number.isInteger(steps)) {
+  if (reachesEnd) {
     const last = controlPoints[n - 1];
     len += Math.hypot(last.x - prevX, last.y - prevY);
   }
