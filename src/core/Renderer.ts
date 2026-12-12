@@ -202,15 +202,28 @@ const toSvgPreview = (svg: string) => ({
 
 export interface RenderImagePreviewOptions extends RendererOptions {
   includeSvg?: boolean;
+  maxPngBytes?: number;
 }
 
 export const MAX_PREVIEW_SVG_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const MAX_PREVIEW_PNG_BYTES = 8 * 1024 * 1024; // 8 MiB
 
 export function assertPreviewSvgSize(svg: string): void {
   const byteLength = Buffer.byteLength(svg, "utf8");
   if (byteLength > MAX_PREVIEW_SVG_BYTES) {
     throw new Error(
       `SVG preview size (${byteLength} bytes) exceeds MAX_PREVIEW_SVG_BYTES (${MAX_PREVIEW_SVG_BYTES} bytes, 4 MiB). Filter \`entity_ids\` or use \`render_preview_svg\` with \`path\` for a disk-only export.`,
+    );
+  }
+}
+
+export function assertPreviewPngSize(
+  png: Buffer | Uint8Array,
+  maxBytes: number = MAX_PREVIEW_PNG_BYTES,
+): void {
+  if (png.byteLength > maxBytes) {
+    throw new Error(
+      `PNG preview size (${png.byteLength} bytes) exceeds inline limit of ${maxBytes} bytes (MAX_PREVIEW_PNG_BYTES). Pass \`path\` and omit the include_content option for a disk-only export, or reduce preview dimensions.`,
     );
   }
 }
@@ -226,12 +239,12 @@ export class Renderer {
     return toSvgPreview(this.renderSvg(entities, options));
   }
 
-  async renderImagePreview(
+  async renderImagePreviewBuffer(
     entities: readonly Entity[],
     width = 512,
     height = 512,
     options?: RenderImagePreviewOptions,
-  ): Promise<{ mimeType: string; imageBase64: string; svg?: string }> {
+  ): Promise<{ mimeType: string; buffer: Buffer; svg?: string }> {
     validatePreviewDimensions(width, height);
     const svg = this.renderSvg(entities, options);
     assertPreviewSvgSize(svg);
@@ -248,10 +261,25 @@ export class Renderer {
         .png()
         .toBuffer();
       return options?.includeSvg === true
-        ? { mimeType: "image/png", imageBase64: png.toString("base64"), svg }
-        : { mimeType: "image/png", imageBase64: png.toString("base64") };
+        ? { mimeType: "image/png", buffer: png, svg }
+        : { mimeType: "image/png", buffer: png };
     } catch {
-      return toSvgPreview(svg);
+      return { mimeType: "image/svg+xml", buffer: Buffer.from(svg, "utf8"), svg };
     }
+  }
+
+  async renderImagePreview(
+    entities: readonly Entity[],
+    width = 512,
+    height = 512,
+    options?: RenderImagePreviewOptions,
+  ): Promise<{ mimeType: string; imageBase64: string; svg?: string }> {
+    const rendered = await this.renderImagePreviewBuffer(entities, width, height, options);
+    if (rendered.mimeType === "image/png") {
+      assertPreviewPngSize(rendered.buffer, options?.maxPngBytes ?? MAX_PREVIEW_PNG_BYTES);
+    }
+    return rendered.svg !== undefined
+      ? { mimeType: rendered.mimeType, imageBase64: rendered.buffer.toString("base64"), svg: rendered.svg }
+      : { mimeType: rendered.mimeType, imageBase64: rendered.buffer.toString("base64") };
   }
 }

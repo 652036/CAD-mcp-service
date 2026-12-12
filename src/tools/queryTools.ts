@@ -4,9 +4,11 @@ import type { Entity, Entity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
 import {
   createJsonValueSchema,
+  createPaginationSchema,
   DEFAULT_LAYER,
   hasUnsafePropertyKeyDeep,
   isUnsafePropertyKey,
+  paginateItems,
   sanitizeJsonValue,
   toolError,
 } from "../utils/common.js";
@@ -123,36 +125,61 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
   server.registerTool(
     "find_entities_by_layer",
     {
-      description: "Return entities assigned to a specific layer name. Hidden layers are excluded unless include_hidden is true.",
+      description: "Return entities assigned to a specific layer name with pagination (default 200, max 1000). Hidden layers are excluded unless include_hidden is true.",
       inputSchema: {
         layer_name: reqId("Exact layer name to query."),
         include_hidden: z.boolean().optional().describe("Include entities even if the layer is currently hidden (defaults to false)."),
+        ...createPaginationSchema(),
       },
     },
-    async ({ layer_name, include_hidden }) => {
-      const entities = sceneGraph.listEntitiesByLayer(layer_name, include_hidden === true);
-      return mcpJson({ success: true, entity_ids: entities.map((e) => e.id), data: { entities, count: entities.length, layer_name } });
+    async ({ layer_name, include_hidden, limit, offset }) => {
+      const matched = sceneGraph.listEntitiesByLayer(layer_name, include_hidden === true);
+      const page = paginateItems(matched, { limit, offset });
+      return mcpJson({
+        success: true,
+        entity_ids: page.items.map((e) => e.id),
+        data: {
+          entities: page.items,
+          count: page.count,
+          total_count: page.total_count,
+          offset: page.offset,
+          limit: page.limit,
+          has_more: page.has_more,
+          layer_name,
+        },
+      });
     },
   );
 
   server.registerTool(
     "find_entities_in_region",
     {
-      description: "Find entities whose bounding boxes intersect the given region. Hidden layers are excluded unless include_hidden is true.",
+      description: "Find entities whose bounding boxes intersect the given region with pagination (default 200, max 1000). Hidden layers are excluded unless include_hidden is true.",
       inputSchema: {
         x1: z.number().describe("First corner X coordinate of the search box in mm."),
         y1: z.number().describe("First corner Y coordinate of the search box in mm."),
         x2: z.number().describe("Opposite corner X coordinate of the search box in mm."),
         y2: z.number().describe("Opposite corner Y coordinate of the search box in mm."),
         include_hidden: z.boolean().optional().describe("Include entities on hidden layers (defaults to false)."),
+        ...createPaginationSchema(),
       },
     },
-    async ({ x1, y1, x2, y2, include_hidden }) => {
+    async ({ x1, y1, x2, y2, include_hidden, limit, offset }) => {
       const [minX, maxX, minY, maxY] = [Math.min(x1, x2), Math.max(x1, x2), Math.min(y1, y2), Math.max(y1, y2)];
-      const entities = sceneGraph.findEntitiesInRegion(minX, minY, maxX, maxY, include_hidden === true);
+      const matched = sceneGraph.findEntitiesInRegion(minX, minY, maxX, maxY, include_hidden === true);
+      const page = paginateItems(matched, { limit, offset });
       return mcpJson({
-        success: true, entity_ids: entities.map((e) => e.id),
-        data: { entities, count: entities.length, region: { minX, minY, maxX, maxY } },
+        success: true,
+        entity_ids: page.items.map((e) => e.id),
+        data: {
+          entities: page.items,
+          count: page.count,
+          total_count: page.total_count,
+          offset: page.offset,
+          limit: page.limit,
+          has_more: page.has_more,
+          region: { minX, minY, maxX, maxY },
+        },
       });
     },
   );
@@ -160,21 +187,33 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
   server.registerTool(
     "find_entities_by_property",
     {
-      description: "Find entities by direct field or property-bag value using exact matching. Hidden layers are excluded unless include_hidden is true.",
+      description: "Find entities by direct field or property-bag value using exact matching with pagination (default 200, max 1000). Hidden layers are excluded unless include_hidden is true.",
       inputSchema: {
         property: reqId("Direct entity field name or custom property-bag key to match."),
         value: createJsonValueSchema("Exact JSON value to match against the property (string, number, boolean, null, array, or object)."),
         include_hidden: z.boolean().optional().describe("Include entities on hidden layers (defaults to false)."),
+        ...createPaginationSchema(),
       },
     },
-    async ({ property, value, include_hidden }) => {
+    async ({ property, value, include_hidden, limit, offset }) => {
       const includeHidden = include_hidden === true;
-      const entities = sceneGraph.listEntities().filter(
+      const matched = sceneGraph.listEntities().filter(
         (e) => (includeHidden || isVisible(e)) && valuesMatch(getEntityProp(e, property), value),
       );
+      const page = paginateItems(matched, { limit, offset });
       return mcpJson({
-        success: true, entity_ids: entities.map((e) => e.id),
-        data: { entities, count: entities.length, property, value },
+        success: true,
+        entity_ids: page.items.map((e) => e.id),
+        data: {
+          entities: page.items,
+          count: page.count,
+          total_count: page.total_count,
+          offset: page.offset,
+          limit: page.limit,
+          has_more: page.has_more,
+          property,
+          value,
+        },
       });
     },
   );

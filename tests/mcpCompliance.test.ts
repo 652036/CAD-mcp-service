@@ -29,12 +29,47 @@ test("tools/list exposes all 225 tools with 100% described properties, zero unty
     const topLevelRefs: string[] = [];
     const untypedSchemas: string[] = [];
 
+    const checkNestedDescriptions = (schema: Record<string, unknown>, pathPrefix: string) => {
+      if (schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)) {
+        for (const [childName, childSchema] of Object.entries(schema.properties as Record<string, Record<string, unknown>>)) {
+          if (!childSchema || typeof childSchema !== "object") continue;
+          const childPath = `${pathPrefix}.${childName}`;
+          if (typeof childSchema.description !== "string" || childSchema.description.trim().length === 0) {
+            missingDescriptions.push(childPath);
+          }
+          checkNestedDescriptions(childSchema, childPath);
+        }
+      }
+      if (schema.items && typeof schema.items === "object") {
+        if (Array.isArray(schema.items)) {
+          schema.items.forEach((item, idx) => {
+            if (item && typeof item === "object") {
+              checkNestedDescriptions(item as Record<string, unknown>, `${pathPrefix}[${idx}]`);
+            }
+          });
+        } else {
+          checkNestedDescriptions(schema.items as Record<string, unknown>, `${pathPrefix}[]`);
+        }
+      }
+      for (const unionKey of ["anyOf", "oneOf"] as const) {
+        const branches = schema[unionKey];
+        if (Array.isArray(branches)) {
+          branches.forEach((branch, idx) => {
+            if (branch && typeof branch === "object") {
+              checkNestedDescriptions(branch as Record<string, unknown>, `${pathPrefix}.${unionKey}[${idx}]`);
+            }
+          });
+        }
+      }
+    };
+
     for (const tool of tools) {
       const props = (tool.inputSchema?.properties ?? {}) as Record<string, Record<string, unknown>>;
       for (const [propName, schema] of Object.entries(props)) {
         if (typeof schema.description !== "string" || schema.description.trim().length === 0) {
           missingDescriptions.push(`${tool.name}.${propName}`);
         }
+        checkNestedDescriptions(schema, `${tool.name}.${propName}`);
         if ("$ref" in schema) {
           topLevelRefs.push(`${tool.name}.${propName} -> ${String(schema.$ref)}`);
         }
