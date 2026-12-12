@@ -162,6 +162,16 @@ test("buildAutoCadWorkerScript compiles Add-Type once outside loop, caches ProgI
   }
 });
 
+test("cached AutoCAD window ownership is verified before tolerating a busy COM handle", () => {
+  const script = buildAutoCadWorkerScript();
+  const appResolver = script.slice(script.indexOf("function Resolve-BoundAppFromCache"), script.indexOf("function Resolve-BoundDocFromCache"));
+  const ownerCheck = appResolver.indexOf("GetWindowThreadProcessId([IntPtr]$cachedId.rawWindowHandle");
+  const startTimeCheck = appResolver.indexOf("$owner.StartTime.ToUniversalTime()");
+  const busyComProbe = appResolver.indexOf("$cachedApp.HWND");
+  assert.ok(ownerCheck >= 0 && startTimeCheck > ownerCheck && busyComProbe > startTimeCheck);
+  assert.match(appResolver, /\$ownerId -eq 0 -or \[int\]\$ownerId -ne \[int\]\$target\.processId/);
+});
+
 test("regression: 10 sequential calls reuse a single persistent worker process and preserve FIFO binding order", async () => {
   const launcher = createMockWorkerLauncher({ mode: "normal" });
   const bridge = new AutoCadComBridge(undefined, {
@@ -526,6 +536,7 @@ $script:mockApp1 = [pscustomobject]@{ Caption = 'AutoCAD 2025'; Version = '25.0'
 $script:mockApp1 | Add-Member -MemberType ScriptProperty -Name HWND -Value {
   $st = Get-MockState
   if ($st.closed) { throw 'RPC_E_DISCONNECTED: AutoCAD closed' }
+  if ($st.busyProbe) { throw 'Call was rejected by callee. (Exception from HRESULT: 0x80010001 (RPC_E_CALL_REJECTED))' }
   return $script:mockHwnd1
 }
 $script:mockApp1 | Add-Member -MemberType ScriptProperty -Name Visible -Value {
@@ -562,12 +573,12 @@ function Get-AutoCadApps {
   $list = New-Object System.Collections.Generic.List[object]
   $list.Add(@{
     app = $script:mockApp1
-    identity = @{ windowHandle = (Format-Hwnd $script:mockHwnd1); processId = $PID; processStartTime = $startIso }
+    identity = @{ windowHandle = (Format-Hwnd $script:mockHwnd1); rawWindowHandle = $script:mockHwnd1; processId = $PID; processStartTime = $startIso }
   })
   if ($st.secondWindow) {
     $list.Add(@{
       app = $script:mockApp2
-      identity = @{ windowHandle = (Format-Hwnd $script:mockHwnd2); processId = $PID; processStartTime = $startIso }
+      identity = @{ windowHandle = (Format-Hwnd $script:mockHwnd2); rawWindowHandle = $script:mockHwnd2; processId = $PID; processStartTime = $startIso }
     })
   }
   return ,$list
@@ -674,4 +685,3 @@ function Get-AutoCadApps {
     await rm(stateDir, { recursive: true, force: true });
   }
 });
-

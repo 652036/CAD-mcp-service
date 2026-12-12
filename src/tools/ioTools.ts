@@ -683,19 +683,20 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
       try {
         const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
         const text = await encoder(collectEntities(session, args.entity_ids));
+        const payload = buildTextExportPayload(text, {
+          textField: "content",
+          base64Field: "base64",
+          path: safePath,
+          encoding: args.encoding,
+          includeContent: args.include_content,
+        });
         if (safePath) {
           await mkdir(path.dirname(safePath), { recursive: true });
           await writeFile(safePath, text, "utf8");
         }
         return mcpJson({
           success: true,
-          data: buildTextExportPayload(text, {
-            textField: "content",
-            base64Field: "base64",
-            path: safePath,
-            encoding: args.encoding,
-            includeContent: args.include_content,
-          }),
+          data: payload,
         });
       } catch (err) { return toolError(err); }
     });

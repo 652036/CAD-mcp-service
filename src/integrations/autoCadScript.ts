@@ -121,7 +121,7 @@ function Get-WindowIdentity($app, $h64 = $null, $fmt = $null) {
   if ($ownerId -eq 0) { Fail 'TARGET_WINDOW_NOT_FOUND' ('AutoCAD window handle ' + $fmt + ' has no accessible owning process in the current desktop session (window closed or on another desktop).') }
   $owner = Get-Process -Id $ownerId -ErrorAction Stop
   if ($owner.HasExited) { Fail 'TARGET_WINDOW_NOT_FOUND' 'AutoCAD owning process has exited.' }
-  return @{ windowHandle = $fmt; processId = [int]$ownerId; processStartTime = $owner.StartTime.ToUniversalTime().ToString('o') }
+  return @{ windowHandle = $fmt; rawWindowHandle = $h64; processId = [int]$ownerId; processStartTime = $owner.StartTime.ToUniversalTime().ToString('o') }
 }
 $script:cachedAutoCadProgIds = $null
 function Get-RegisteredAutoCadProgIds([switch]$ForceRefresh) {
@@ -264,7 +264,10 @@ function Resolve-BoundAppFromCache($target) {
     Clear-BoundComCache; return $null
   }
   try {
-    $owner = Get-Process -Id ([int]$target.processId) -ErrorAction Stop
+    [uint32]$ownerId = 0
+    [void][CadMcpWindow]::GetWindowThreadProcessId([IntPtr]$cachedId.rawWindowHandle, [ref]$ownerId)
+    if ($ownerId -eq 0 -or [int]$ownerId -ne [int]$target.processId) { Clear-BoundComCache; return $null }
+    $owner = Get-Process -Id $ownerId -ErrorAction Stop
     if ($owner.HasExited -or $owner.StartTime.ToUniversalTime().ToString('o') -cne $target.processStartTime) {
       Clear-BoundComCache; return $null
     }
@@ -277,9 +280,6 @@ function Resolve-BoundAppFromCache($target) {
     if ($null -eq $rawHwnd) { Clear-BoundComCache; return $null }
     $h64 = [Int64]$rawHwnd
     if ($h64 -eq 0 -or (Format-Hwnd $h64) -ne $target.windowHandle) { Clear-BoundComCache; return $null }
-    [uint32]$ownerId = 0
-    [void][CadMcpWindow]::GetWindowThreadProcessId([IntPtr]$h64, [ref]$ownerId)
-    if ($ownerId -eq 0 -or [int]$ownerId -ne [int]$target.processId) { Clear-BoundComCache; return $null }
     try { $null = $cachedApp.Visible } catch {
       if (!(Test-ComBusyError $_)) { Clear-BoundComCache; return $null }
     }

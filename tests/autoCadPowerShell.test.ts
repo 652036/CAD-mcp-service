@@ -370,4 +370,3 @@ public static class DedupeRotRegistrar {
     await rm(directory, { recursive: true, force: true });
   }
 });
-
