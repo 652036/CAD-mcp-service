@@ -443,6 +443,9 @@ test("AutoCadComBridge rejects space-chained non-allowlisted commands while pres
     "PSPACE FILEDIA",
     "_.REGEN LEGACYCODESEARCH",
     "_.REDRAW CMDDIA",
+    "_.LINE 0,0 2x",
+    "_.ZOOM _E .5XP",
+    "_.ZOOM 2x .5XP",
   ];
 
   for (const payload of spaceChainedRejects) {
@@ -483,6 +486,9 @@ test("AutoCadComBridge rejects space-chained non-allowlisted commands while pres
     "_.CIRCLE @ 10",
     "_.CIRCLE _2P 0,0 10,0",
     "_.REGEN _.ZOOM _E",
+    "_.ZOOM 2x",
+    "Z .5XP",
+    "_.LINE 0,0 '_.ZOOM 2x 10,10",
     "_-PURGE _ALL * _N\n_.AUDIT _Y\n",
   ];
   for (const cmd of validPayloads) {

@@ -61,6 +61,9 @@ export const SAFE_PROMPT_OPTIONS: ReadonlySet<string> = new Set([
   "FENCE", "W", "D", "K", "G", "V", "Q",
 ]);
 
+// ZOOM accepts a numeric scale relative to the current view (x) or paper space (xp).
+export const AUTOCAD_ZOOM_SCALE_RE = /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)xp?$/i;
+
 function toPsStringList(values: ReadonlySet<string>): string {
   return [...values].map((v) => `'${v}'`).join(",");
 }
@@ -270,6 +273,7 @@ function Assert-SafeAutoCadCommand($raw) {
     }
   }
   $coordRe = '^[@#]?[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[,<][-+]?(?:\d+(?:\.\d+)?|\.\d+)){0,2}$'
+  $zoomScaleRe = '${AUTOCAD_ZOOM_SCALE_RE.source}'
   $explicitCmdRe = "^(?:'|_[.-]|[.-]_|\.[A-Za-z_]|-[A-Za-z]|_[A-Za-z])"
   $lines = New-Object 'System.Collections.Generic.List[object]'
   $cur = New-Object 'System.Collections.Generic.List[object]'
@@ -320,6 +324,7 @@ function Assert-SafeAutoCadCommand($raw) {
     }
   }
   $expectCommand = $true
+  $nextArgCanBeZoomScale = $false
   foreach ($tokens in $lines) {
     if ($tokens.Count -eq 0) { $expectCommand = $true; continue }
     foreach ($tok in $tokens) {
@@ -332,10 +337,13 @@ function Assert-SafeAutoCadCommand($raw) {
           Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is not permitted by the drafting command allowlist.")
         }
         $expectCommand = $zeroArg.Contains($norm)
+        $nextArgCanBeZoomScale = $norm -eq 'ZOOM' -or $norm -eq 'Z'
         continue
       }
+      $allowZoomScale = $nextArgCanBeZoomScale
+      $nextArgCanBeZoomScale = $false
       if ($tok.kind -eq 'quoted') { continue }
-      if ($tok.raw -match $coordRe -or $tok.raw -eq '*' -or $tok.raw -eq '@') { continue }
+      if ($tok.raw -match $coordRe -or $tok.raw -eq '*' -or $tok.raw -eq '@' -or ($allowZoomScale -and $tok.raw -match $zoomScaleRe)) { continue }
       $norm = ($tok.raw -replace "^['_.-]+", '').ToUpperInvariant()
       if ($blocked.Contains($norm)) { Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is blocked for security reasons.") }
       if ($tok.raw -match $explicitCmdRe) {
@@ -343,6 +351,7 @@ function Assert-SafeAutoCadCommand($raw) {
         if (-not $isUnderscoreOpt -and (-not $norm -or -not $allowed.Contains($norm))) {
           Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is not permitted by the drafting command allowlist.")
         }
+        $nextArgCanBeZoomScale = -not $isUnderscoreOpt -and ($norm -eq 'ZOOM' -or $norm -eq 'Z')
         continue
       }
       if (-not $allowed.Contains($norm) -and -not $safeOpts.Contains($norm)) {

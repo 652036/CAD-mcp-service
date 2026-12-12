@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   ALLOWED_AUTOCAD_COMMANDS,
+  AUTOCAD_ZOOM_SCALE_RE,
   BLOCKED_AUTOCAD_COMMANDS,
   SAFE_PROMPT_OPTIONS,
   ZERO_ARG_AUTOCAD_COMMANDS,
@@ -486,6 +487,7 @@ export function validateAutoCadCommand(command: string): void {
     !BLOCKED_AUTOCAD_COMMANDS.has(cmd) && (ALLOWED_AUTOCAD_COMMANDS.has(cmd) || extraAllowed.has(cmd));
 
   let expectCommand = true;
+  let nextArgCanBeZoomScale = false;
   for (const tokens of lines) {
     if (tokens.length === 0) {
       // Blank line terminates an active multi-step command
@@ -510,11 +512,15 @@ export function validateAutoCadCommand(command: string): void {
           throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is not permitted by the drafting command allowlist.`);
         }
         expectCommand = ZERO_ARG_AUTOCAD_COMMANDS.has(norm);
+        nextArgCanBeZoomScale = norm === "ZOOM" || norm === "Z";
         continue;
       }
 
+      const allowZoomScale = nextArgCanBeZoomScale;
+      nextArgCanBeZoomScale = false;
       if (tok.kind === "quoted") continue;
-      if (COORD_OR_NUMBER_RE.test(tok.raw) || SAFE_WILDCARD_TOKENS.has(tok.raw)) continue;
+      if (COORD_OR_NUMBER_RE.test(tok.raw) || SAFE_WILDCARD_TOKENS.has(tok.raw) ||
+          (allowZoomScale && AUTOCAD_ZOOM_SCALE_RE.test(tok.raw))) continue;
 
       const norm = normalizeCommandToken(tok.raw);
       if (BLOCKED_AUTOCAD_COMMANDS.has(norm)) {
@@ -525,6 +531,7 @@ export function validateAutoCadCommand(command: string): void {
         if (!isUnderscorePromptOption && (!norm || !isAllowed(norm))) {
           throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is not permitted by the drafting command allowlist.`);
         }
+        nextArgCanBeZoomScale = !isUnderscorePromptOption && (norm === "ZOOM" || norm === "Z");
         continue;
       }
       if (!isAllowed(norm) && !SAFE_PROMPT_OPTIONS.has(norm)) {
