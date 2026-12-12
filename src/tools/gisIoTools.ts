@@ -198,6 +198,13 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
       const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
       const report = exportEntitiesToGeoJsonWithReport(select2dEntities(session, args.entity_ids));
       const content = JSON.stringify(report.featureCollection, null, 2);
+      const payload = buildTextExportPayload(content, {
+        textField: "content",
+        base64Field: "base64",
+        path: safePath,
+        encoding: args.encoding,
+        includeContent: args.include_content,
+      });
       if (safePath) {
         await mkdir(dirname(safePath), { recursive: true });
         await writeFile(safePath, content, "utf8");
@@ -205,13 +212,7 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
       return {
         entity_ids: report.exportedIds,
         data: {
-          ...buildTextExportPayload(content, {
-            textField: "content",
-            base64Field: "base64",
-            path: safePath,
-            encoding: args.encoding,
-            includeContent: args.include_content,
-          }),
+          ...payload,
           exported_count: report.exportedIds.length, skipped_ids: report.skippedIds, skipped_count: report.skippedIds.length,
         },
       };
