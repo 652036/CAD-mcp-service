@@ -139,14 +139,37 @@ test("buildAutoCadWorkerScript compiles Add-Type once outside loop, caches ProgI
 
   assert.ok(workerScript.includes("$script:cachedAutoCadProgIds"), "worker must cache Registry ProgIDs");
   assert.ok(workerScript.includes("Get-RegisteredAutoCadProgIds -ForceRefresh"), "worker must refresh Registry cache on zero apps");
+  assert.ok(workerScript.includes("$script:boundAppCache = $null"), "worker must initialize script-scoped boundAppCache");
+  assert.ok(workerScript.includes("$script:boundDocCache = $null"), "worker must initialize script-scoped boundDocCache");
+  assert.ok(workerScript.indexOf("$script:boundAppCache = $null") < loopIdx, "boundAppCache must be initialized before the request loop");
+  assert.ok(workerScript.indexOf("$script:boundDocCache = $null") < loopIdx, "boundDocCache must be initialized before the request loop");
   assert.ok(workerScript.includes("*>$null"), "worker must redirect extraneous PowerShell output away from stdout");
   assert.ok(workerScript.includes("[Console]::Out.WriteLine($script:responseJson)"), "worker must write protocol frame to Console.Out");
   assert.ok(workerScript.includes("[Console]::Out.Flush()"), "worker must flush stdout immediately");
-  assert.ok(oneShotScript.includes("  $apps = Get-AutoCadApps"), "one-shot script keeps compatibility marker");
+  assert.equal(oneShotScript.split("  $apps = Get-AutoCadApps").length, 2, "one-shot script keeps single compatibility marker");
+  assert.equal(workerScript.split("  $apps = Get-AutoCadApps").length, 2, "worker script keeps single compatibility marker");
   for (const script of [workerScript, oneShotScript]) {
     assert.ok(script.includes("function Assert-SafeAutoCadCommand($raw)"));
     assert.ok(script.includes("Assert-SafeAutoCadCommand $txt"));
+    assert.ok(script.includes("function Resolve-BoundAppFromCache($target)"));
+    assert.ok(script.includes("function Resolve-BoundDocFromCache($windowHandle, $target)"));
+    assert.ok(script.includes("function Test-DocumentParamMatchesBound($app, $doc, $docParam)"));
+    assert.ok(script.includes("if ($null -ne $target -and $request.action -ne 'documents')"));
+    const seenIdx = script.indexOf("if ($seen.ContainsKey($fmt)) { return }");
+    const getWinIdCallIdx = script.indexOf("$id = Get-WindowIdentity $cand $h64 $fmt");
+    const visibleProbeIdx = script.indexOf("try { $null = $cand.Visible }");
+    assert.ok(seenIdx > 0 && getWinIdCallIdx > seenIdx && visibleProbeIdx > getWinIdCallIdx, "Find-AutoCadAppsWithRegistry must deduplicate by HWND before Get-WindowIdentity and Visible probe");
   }
+});
+
+test("cached AutoCAD window ownership is verified before tolerating a busy COM handle", () => {
+  const script = buildAutoCadWorkerScript();
+  const appResolver = script.slice(script.indexOf("function Resolve-BoundAppFromCache"), script.indexOf("function Resolve-BoundDocFromCache"));
+  const ownerCheck = appResolver.indexOf("GetWindowThreadProcessId([IntPtr]$cachedId.rawWindowHandle");
+  const startTimeCheck = appResolver.indexOf("$owner.StartTime.ToUniversalTime()");
+  const busyComProbe = appResolver.indexOf("$cachedApp.HWND");
+  assert.ok(ownerCheck >= 0 && startTimeCheck > ownerCheck && busyComProbe > startTimeCheck);
+  assert.match(appResolver, /\$ownerId -eq 0 -or \[int\]\$ownerId -ne \[int\]\$target\.processId/);
 });
 
 test("regression: 10 sequential calls reuse a single persistent worker process and preserve FIFO binding order", async () => {
@@ -413,120 +436,252 @@ test("Windows PowerShell STA worker executes 10 sequential requests with 1 spawn
   }
 });
 
-test("buildAutoCadWorkerScript includes bound COM handle cache, O(1) validators, early HWND dedup, and preserves exact discovery marker", () => {
-  const workerScript = buildAutoCadWorkerScript();
-  const oneShotScript = buildAutoCadScript({ action: "status", params: {}, target: null });
+test("Windows PowerShell STA worker caches bound COM handles with zero steady-state discovery, handles invalidation, busy probes, and bypasses", windowsOnly, async () => {
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const stateDir = await mkdtemp(path.join(tmpdir(), "cad-mcp-cache-state-"));
+  const stateFile = path.join(stateDir, "state.json");
+  const writeState = async (state: Record<string, unknown>) => {
+    await writeFile(stateFile, JSON.stringify(state), "utf8");
+  };
+  await writeState({
+    closed: false,
+    restarted: false,
+    docClosed: false,
+    docRenamed: false,
+    activeDoc: "first",
+    busyProbe: false,
+    secondWindow: false,
+    singleDoc: false,
+  });
 
-  for (const script of [workerScript, oneShotScript]) {
-    assert.equal(
-      script.split("  $apps = Get-AutoCadApps").length,
-      2,
-      "exact two-space discovery marker must appear exactly once",
-    );
-    assert.ok(script.includes("$script:boundAppCache = $null"));
-    assert.ok(script.includes("$script:boundDocCache = $null"));
-    assert.ok(script.includes("function Clear-BoundAutoCadCache"));
-    assert.ok(script.includes("function Test-CachedAutoCadApp($cache, $target)"));
-    assert.ok(script.includes("function Test-CachedAutoCadDoc($docCache, $windowHandle, $target)"));
-    assert.ok(script.includes("function Test-DocParamMatchesUnambiguously($acad, $doc, $docParam)"));
-    // Early HWND dedup before Get-WindowIdentity / $cand.Visible
-    const tryAddIdx = script.indexOf("$tryAdd = {");
-    const earlyFmtIdx = script.indexOf("$earlyFmt = Format-Hwnd $h64", tryAddIdx);
-    const getWinIdIdx = script.indexOf("$id = Get-WindowIdentity $cand", tryAddIdx);
-    assert.ok(tryAddIdx > 0 && earlyFmtIdx > tryAddIdx && getWinIdIdx > earlyFmtIdx,
-      "Find-AutoCadAppsWithRegistry must deduplicate HWND before Get-WindowIdentity");
-    // Preserve active-document live guard for command
-    assert.ok(script.includes("(Format-Hwnd $acad.ActiveDocument.HWND) -ne (Format-Hwnd $doc.HWND)"));
-  }
-});
-
-test("Windows PowerShell worker caches bound COM handles (zero Get-AutoCadApps/Find-Document on steady-state calls) and invalidates safely", windowsOnly, async () => {
-  const cacheHarness = String.raw`
-  if (-not $script:testInit) {
-    $script:testInit = $true
-    $script:getAppsCount = 0
-    $script:findDocCount = 0
-    $script:mockStartTime = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
-    $script:mockAppAlive = $true
-    $script:mockDocClosed = $false
-    $script:mockDocRenamed = $false
-    $script:mockActiveSecond = $false
-    $script:mockMultiApp = $false
-    $script:mockFirstDoc = [pscustomobject]@{
-      Name = 'first.dwg'; FullName = 'C:\cad\first.dwg'; HWND = 90001
-      Active = $true; ReadOnly = $false; Saved = $true
-      ActiveLayer = [pscustomobject]@{ Name = '0' }
-      Layers = @([pscustomobject]@{ Name = '0'; Freeze = $false; LayerOn = $true; Lock = $false; Color = 7 })
-      ModelSpace = @([pscustomobject]@{ Handle = '1A'; ObjectName = 'AcDbLine'; Layer = '0' })
-    }
-    $script:mockFirstDoc | Add-Member -MemberType ScriptMethod -Name GetVariable -Value { param($n) if ($n -eq 'CLAYER') { return '0' }; return 0 }
-    $script:mockFirstDoc | Add-Member -MemberType ScriptMethod -Name SendCommand -Value { param($c) }
-    $script:mockSecondDoc = [pscustomobject]@{
-      Name = 'second.dwg'; FullName = 'C:\cad\second.dwg'; HWND = 90002
-      Active = $false; ReadOnly = $false; Saved = $true
-      ActiveLayer = [pscustomobject]@{ Name = '0' }; Layers = @(); ModelSpace = @()
-    }
-    $script:mockApp = [pscustomobject]@{
-      HWND = 70001; Visible = $true; Caption = 'Fake AutoCAD'; Version = '25.0'
-      Documents = @($script:mockFirstDoc, $script:mockSecondDoc)
-      ActiveDocument = $script:mockFirstDoc
-    }
-    $script:mockApp | Add-Member -MemberType ScriptMethod -Name GetAcadState -Value { return [pscustomobject]@{ IsQuiescent = $true } }
-    function Test-CachedAutoCadApp($cache, $target) {
-      if (-not $script:mockAppAlive) { return $false }
-      return ($null -ne $cache -and $null -ne $target -and $cache.identity.windowHandle -eq $target.windowHandle -and $cache.identity.processId -eq $target.processId -and $cache.identity.processStartTime -ceq $target.processStartTime)
-    }
-    $script:origFindDoc = (Get-Item function:Find-Document).ScriptBlock
-    function Find-Document($app, $name, $target) {
-      $script:findDocCount += 1
-      return (& $script:origFindDoc $app $name $target)
+  const workerHarness = String.raw`
+Add-Type -AssemblyName System.Windows.Forms
+$script:mockForm1 = New-Object System.Windows.Forms.Form
+$script:mockForm1.ShowInTaskbar = $false
+$script:mockForm1.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+$script:mockHwnd1 = $script:mockForm1.Handle.ToInt64()
+$script:mockForm2 = New-Object System.Windows.Forms.Form
+$script:mockForm2.ShowInTaskbar = $false
+$script:mockForm2.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+$script:mockHwnd2 = $script:mockForm2.Handle.ToInt64()
+$script:realProc = Microsoft.PowerShell.Management\Get-Process -Id $PID
+$script:origStartTime = $script:realProc.StartTime
+$script:origStartIso = $script:origStartTime.ToUniversalTime().ToString('o')
+$script:restartedStartTime = $script:origStartTime.AddMinutes(5)
+$script:restartedStartIso = $script:restartedStartTime.ToUniversalTime().ToString('o')
+$script:getAppsCalls = 0
+$script:findDocCalls = 0
+$script:origFindDocument = (Get-Command Find-Document).ScriptBlock
+function Get-MockState {
+  return (Get-Content -Raw -Path $env:CAD_TEST_STATE_FILE | ConvertFrom-Json)
+}
+function Get-Process {
+  param([int]$Id, [string[]]$Name, [string]$ErrorAction)
+  $st = Get-MockState
+  if ($Id -eq $PID) {
+    if ($st.closed) { throw 'Cannot find a process with the process identifier.' }
+    if ($st.restarted) {
+      return [pscustomobject]@{ Id = $PID; HasExited = $false; StartTime = $script:restartedStartTime }
     }
   }
-  $script:getAppsCount += 1
-  if (-not $script:mockAppAlive) {
-    Fail 'NO_RUNNING_AUTOCAD' 'AutoCAD closed'
+  Microsoft.PowerShell.Management\Get-Process @PSBoundParameters
+}
+function Find-Document($app, $name, $target) {
+  $script:findDocCalls += 1
+  return (& $script:origFindDocument $app $name $target)
+}
+$script:mockLayer = [pscustomobject]@{ Name = '0'; Freeze = $false; LayerOn = $true; Lock = $false; Color = 7 }
+$script:mockEntity = [pscustomobject]@{ Handle = 'A1'; ObjectName = 'AcDbLine'; Layer = '0' }
+$script:mockDoc1 = [pscustomobject]@{
+  Active = $true; ReadOnly = $false; Saved = $true
+  ActiveLayer = [pscustomobject]@{ Name = '0' }; Layers = @($script:mockLayer); ModelSpace = @($script:mockEntity)
+}
+$script:mockDoc1 | Add-Member -MemberType ScriptProperty -Name Name -Value {
+  $st = Get-MockState
+  if ($st.docClosed) { throw 'RPC_E_DISCONNECTED: document closed' }
+  if ($st.docRenamed) { return 'renamed.dwg' }
+  return 'first.dwg'
+}
+$script:mockDoc1 | Add-Member -MemberType ScriptProperty -Name FullName -Value {
+  $st = Get-MockState
+  if ($st.docClosed) { throw 'RPC_E_DISCONNECTED: document closed' }
+  if ($st.docRenamed) { return 'C:\cad\renamed.dwg' }
+  return 'C:\cad\first.dwg'
+}
+$script:mockDoc1 | Add-Member -MemberType ScriptProperty -Name HWND -Value {
+  $st = Get-MockState
+  if ($st.docClosed) { throw 'RPC_E_DISCONNECTED: document closed' }
+  return 90001
+}
+$script:mockDoc2 = [pscustomobject]@{
+  Name = 'second.dwg'; FullName = 'C:\cad\second.dwg'; HWND = 90002
+  Active = $false; ReadOnly = $false; Saved = $true
+  ActiveLayer = [pscustomobject]@{ Name = '0' }; Layers = @(); ModelSpace = @()
+}
+foreach ($d in @($script:mockDoc1, $script:mockDoc2)) {
+  $d | Add-Member -MemberType ScriptMethod -Name Activate -Value { }
+  $d | Add-Member -MemberType ScriptMethod -Name SendCommand -Value { param($cmd) }
+  $d | Add-Member -MemberType ScriptMethod -Name GetVariable -Value {
+    param($n)
+    $st = Get-MockState
+    if ($st.busyProbe) { throw 'Call was rejected by callee. (Exception from HRESULT: 0x80010001 (RPC_E_CALL_REJECTED))' }
+    if ($n -eq 'TEST_GET_APPS_CALLS') { return $script:getAppsCalls }
+    if ($n -eq 'TEST_FIND_DOC_CALLS') { return $script:findDocCalls }
+    if ($n -eq 'CLAYER') { return '0' }
+    return 0
   }
-  $apps = @(@{
-    app = $script:mockApp
-    identity = @{ windowHandle = '70001'; processId = $PID; processStartTime = $script:mockStartTime }
+}
+$script:mockApp1 = [pscustomobject]@{ Caption = 'AutoCAD 2025'; Version = '25.0' }
+$script:mockApp1 | Add-Member -MemberType ScriptProperty -Name HWND -Value {
+  $st = Get-MockState
+  if ($st.closed) { throw 'RPC_E_DISCONNECTED: AutoCAD closed' }
+  if ($st.busyProbe) { throw 'Call was rejected by callee. (Exception from HRESULT: 0x80010001 (RPC_E_CALL_REJECTED))' }
+  return $script:mockHwnd1
+}
+$script:mockApp1 | Add-Member -MemberType ScriptProperty -Name Visible -Value {
+  $st = Get-MockState
+  if ($st.busyProbe) { throw 'Call was rejected by callee. (Exception from HRESULT: 0x80010001 (RPC_E_CALL_REJECTED))' }
+  return $true
+} -SecondValue { param($v) }
+$script:mockApp1 | Add-Member -MemberType ScriptProperty -Name Documents -Value {
+  $st = Get-MockState
+  if ($st.docClosed) { return @($script:mockDoc2) }
+  if ($st.singleDoc) { return @($script:mockDoc1) }
+  return @($script:mockDoc1, $script:mockDoc2)
+}
+$script:mockApp1 | Add-Member -MemberType ScriptProperty -Name ActiveDocument -Value {
+  $st = Get-MockState
+  if ($st.docClosed -or $st.activeDoc -eq 'second') { return $script:mockDoc2 }
+  return $script:mockDoc1
+}
+$script:mockApp1 | Add-Member -MemberType ScriptMethod -Name GetAcadState -Value {
+  $st = Get-MockState
+  if ($st.busyProbe) { throw 'Call was rejected by callee. (Exception from HRESULT: 0x80010001 (RPC_E_CALL_REJECTED))' }
+  return [pscustomobject]@{ IsQuiescent = $true }
+}
+$script:mockApp2 = [pscustomobject]@{
+  HWND = $script:mockHwnd2; Visible = $true; Caption = 'AutoCAD 2025 #2'; Version = '25.0'
+  Documents = @($script:mockDoc2); ActiveDocument = $script:mockDoc2
+}
+$script:mockApp2 | Add-Member -MemberType ScriptMethod -Name GetAcadState -Value { return [pscustomobject]@{ IsQuiescent = $true } }
+function Get-AutoCadApps {
+  $script:getAppsCalls += 1
+  $st = Get-MockState
+  if ($st.closed) { Fail 'NO_RUNNING_AUTOCAD' 'Open desktop AutoCAD and a drawing first.' }
+  $startIso = if ($st.restarted) { $script:restartedStartIso } else { $script:origStartIso }
+  $list = New-Object System.Collections.Generic.List[object]
+  $list.Add(@{
+    app = $script:mockApp1
+    identity = @{ windowHandle = (Format-Hwnd $script:mockHwnd1); rawWindowHandle = $script:mockHwnd1; processId = $PID; processStartTime = $startIso }
   })
-  if ($script:mockMultiApp) {
-    $apps += @{
-      app = $script:mockApp
-      identity = @{ windowHandle = '70002'; processId = $PID; processStartTime = $script:mockStartTime }
-    }
+  if ($st.secondWindow) {
+    $list.Add(@{
+      app = $script:mockApp2
+      identity = @{ windowHandle = (Format-Hwnd $script:mockHwnd2); rawWindowHandle = $script:mockHwnd2; processId = $PID; processStartTime = $startIso }
+    })
   }
+  return ,$list
+}
 `;
 
   const bridge = new AutoCadComBridge(undefined, {
     idleTimeoutMs: 0,
     scriptBuilder: () => {
       const base = buildAutoCadWorkerScript();
-      return base.replace("  $apps = Get-AutoCadApps", cacheHarness);
+      const loopMarker = "while ($null -ne ($line = [Console]::In.ReadLine())) {";
+      return base.replace(loopMarker, workerHarness + "\n" + loopMarker);
     },
-    spawnProcess: (scriptFile) =>
-      spawn(
-        "powershell.exe",
-        ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-File", scriptFile],
-        { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
-      ),
+    spawnProcess: (scriptFile) => spawn(
+      "powershell.exe",
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-File", scriptFile],
+      { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CAD_TEST_STATE_FILE: stateFile } },
+    ),
   });
 
   try {
-    const attached = await bridge.attach();
+    // 1. Initial attach populates worker-scoped cache (1 Get-AutoCadApps, 1 Find-Document)
+    const attached = await bridge.attach({ document: "first.dwg", activate: false });
+    assert.equal(attached.bound, true);
     assert.equal(attached.documentName, "first.dwg");
+
+    const afterAttach = await bridge.getVariables(["TEST_GET_APPS_CALLS", "TEST_FIND_DOC_CALLS"]);
+    assert.equal(afterAttach.TEST_GET_APPS_CALLS, 1);
+    assert.equal(afterAttach.TEST_FIND_DOC_CALLS, 1);
+
+    // 2. Repeated bound calls across status, layers, entities, variables, command invoke Get-AutoCadApps & Find-Document 0 times
     const status = await bridge.getStatus();
-    assert.equal(status.bound, true);
+    assert.equal(status.documentName, "first.dwg");
+    assert.equal(status.activeDocumentName, "first.dwg");
+
     const layers = await bridge.listLayers(10);
     assert.equal(layers.length, 1);
-    const entities = await bridge.listEntities({ limit: 10 });
+
+    const entities = await bridge.listModelSpaceEntities({ limit: 10 });
     assert.equal(entities.length, 1);
-    const vars = await bridge.getVariables(["CLAYER", "CMDACTIVE"]);
-    assert.equal(vars.CLAYER, "0");
-    // Explicit documents listing bypasses bound cache
+
+    const cmdFullPath = await bridge.sendCommand("_.REGEN", { document: "C:/cad/first.dwg", waitForIdle: false });
+    assert.equal(cmdFullPath.state, "submitted");
+
+    await writeState({ closed: false, restarted: false, docClosed: false, docRenamed: false, activeDoc: "first", busyProbe: false, secondWindow: false, singleDoc: true });
+    const cmdSingleDoc = await bridge.sendCommand("_.REGEN", { document: "first.dwg", waitForIdle: false });
+    assert.equal(cmdSingleDoc.state, "submitted");
+
+    const steadyStats = await bridge.getVariables(["TEST_GET_APPS_CALLS", "TEST_FIND_DOC_CALLS"]);
+    assert.equal(steadyStats.TEST_GET_APPS_CALLS, 1, "steady-state bound calls must not invoke Get-AutoCadApps");
+    assert.equal(steadyStats.TEST_FIND_DOC_CALLS, 1, "steady-state bound calls must not invoke Find-Document");
+
+    // 3. COM busy error during probe must NOT discard valid cache and must preserve graceful status / AUTOCAD_BUSY
+    await writeState({ closed: false, restarted: false, docClosed: false, docRenamed: false, activeDoc: "first", busyProbe: true, secondWindow: false, singleDoc: false });
+    const busyStatus = await bridge.getStatus();
+    assert.equal(busyStatus.connected, true);
+    assert.equal(busyStatus.isQuiescent, false);
+    await assert.rejects(bridge.sendCommand("_.REGEN", { waitForIdle: false }), /AUTOCAD_BUSY/);
+
+    await writeState({ closed: false, restarted: false, docClosed: false, docRenamed: false, activeDoc: "first", busyProbe: false, secondWindow: false, singleDoc: false });
+    const postBusyStats = await bridge.getVariables(["TEST_GET_APPS_CALLS", "TEST_FIND_DOC_CALLS"]);
+    assert.equal(postBusyStats.TEST_GET_APPS_CALLS, 1, "COM busy probe must not invalidate cached app handle");
+    assert.equal(postBusyStats.TEST_FIND_DOC_CALLS, 1, "COM busy probe must not invalidate cached doc handle");
+
+    // 4. Switched active drawing: read tools still target bound doc via cache, command returns TARGET_NOT_ACTIVE
+    await writeState({ closed: false, restarted: false, docClosed: false, docRenamed: false, activeDoc: "second", busyProbe: false, secondWindow: false, singleDoc: false });
+    const switchedStatus = await bridge.getStatus();
+    assert.equal(switchedStatus.documentName, "first.dwg");
+    assert.equal(switchedStatus.activeDocumentName, "second.dwg");
+    await assert.rejects(bridge.sendCommand("_.REGEN", { waitForIdle: false }), /TARGET_NOT_ACTIVE/);
+    const postSwitchStats = await bridge.getVariables(["TEST_GET_APPS_CALLS", "TEST_FIND_DOC_CALLS"]);
+    assert.equal(postSwitchStats.TEST_GET_APPS_CALLS, 1);
+    assert.equal(postSwitchStats.TEST_FIND_DOC_CALLS, 1);
+
+    // 5. Renamed drawing (SaveAs) -> invalidates doc cache -> TARGET_DOCUMENT_NOT_FOUND
+    await writeState({ closed: false, restarted: false, docClosed: false, docRenamed: true, activeDoc: "first", busyProbe: false, secondWindow: false, singleDoc: false });
+    await assert.rejects(bridge.listLayers(10), /TARGET_DOCUMENT_NOT_FOUND/);
+
+    // 6. Closed drawing -> invalidates doc cache -> TARGET_DOCUMENT_NOT_FOUND
+    await writeState({ closed: false, restarted: false, docClosed: false, docRenamed: false, activeDoc: "first", busyProbe: false, secondWindow: false, singleDoc: false });
+    await bridge.listLayers(10); // re-warm doc cache
+    await writeState({ closed: false, restarted: false, docClosed: true, docRenamed: false, activeDoc: "first", busyProbe: false, secondWindow: false, singleDoc: false });
+    await assert.rejects(bridge.listLayers(10), /TARGET_DOCUMENT_NOT_FOUND/);
+
+    // 7. AutoCAD restarted with new processStartTime -> invalidates app cache -> TARGET_WINDOW_NOT_FOUND
+    await writeState({ closed: false, restarted: false, docClosed: false, docRenamed: false, activeDoc: "first", busyProbe: false, secondWindow: false, singleDoc: false });
+    await bridge.listLayers(10);
+    await writeState({ closed: false, restarted: true, docClosed: false, docRenamed: false, activeDoc: "first", busyProbe: false, secondWindow: false, singleDoc: false });
+    await assert.rejects(bridge.getStatus(), /TARGET_WINDOW_NOT_FOUND/);
+
+    // 8. AutoCAD closed -> invalidates app cache -> NO_RUNNING_AUTOCAD
+    await writeState({ closed: false, restarted: false, docClosed: false, docRenamed: false, activeDoc: "first", busyProbe: false, secondWindow: false, singleDoc: false });
+    await bridge.getStatus();
+    await writeState({ closed: true, restarted: false, docClosed: false, docRenamed: false, activeDoc: "first", busyProbe: false, secondWindow: false, singleDoc: false });
+    await assert.rejects(bridge.getStatus(), /NO_RUNNING_AUTOCAD/);
+
+    // 9. listDocuments and unbound attach always bypass bound cache and detect AMBIGUOUS_AUTOCAD
+    await writeState({ closed: false, restarted: false, docClosed: false, docRenamed: false, activeDoc: "first", busyProbe: false, secondWindow: true, singleDoc: false });
     const docs = await bridge.listDocuments();
-    assert.equal(docs.documents.length, 2);
+    assert.equal(docs.applications.length, 2, "listDocuments must bypass bound cache and return fresh discovery");
+    await assert.rejects(bridge.attach({ activate: false }), /AMBIGUOUS_AUTOCAD/);
   } finally {
     await bridge.dispose();
+    await rm(stateDir, { recursive: true, force: true });
   }
 });

@@ -106,19 +106,23 @@ export function buildTextExportPayload<
   if (shouldInclude) {
     const encoding: ExportEncoding = options.encoding ?? "utf8";
     const base64ByteLength = Math.ceil(byteLength / 3) * 4;
-    const inlineBytes = encoding === "utf8"
-      ? byteLength
-      : encoding === "base64"
-        ? base64ByteLength
-        : byteLength + base64ByteLength;
+    const inlineBytes =
+      encoding === "utf8"
+        ? byteLength
+        : encoding === "base64"
+          ? base64ByteLength
+          : byteLength + base64ByteLength;
+
     if (inlineBytes > maxInlineBytes) {
-      const encodingDetail = encoding === "utf8"
-        ? ""
-        : ` with encoding "${encoding}" from ${byteLength} UTF-8 bytes`;
+      const sizeDetail =
+        encoding === "utf8"
+          ? `${byteLength} bytes`
+          : `${inlineBytes} inline bytes for encoding "${encoding}", ${byteLength} UTF-8 bytes`;
       throw new Error(
-        `Text export payload (${inlineBytes} bytes${encodingDetail}) exceeds inline limit of ${maxInlineBytes} bytes. Pass \`path\` and omit the include_content option for a disk-only export, or filter \`entity_ids\`.`,
+        `Text export payload (${sizeDetail}) exceeds inline limit of ${maxInlineBytes} bytes. Pass \`path\` and omit the include_content option for a disk-only export, or filter \`entity_ids\`.`,
       );
     }
+
     if (encoding === "utf8" || encoding === "both") {
       payload[textField] = text;
     }

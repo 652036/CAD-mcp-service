@@ -18,11 +18,17 @@ import { registerTerrainAnalysisTools } from "../src/tools/terrainAnalysisTools.
 import { snapZero } from "../src/utils/common.js";
 import {
   distance,
+  dot,
   evaluateBSpline,
+  lineIntersection,
   offsetPolylinePoints,
+  offsetSegment,
   sampleBSpline,
   segmentIntersection,
+  signedPolygonArea,
   splineArcLength,
+  sub,
+  type Line2D,
   type Point2D,
 } from "../src/utils/math2d.js";
 import {
@@ -587,7 +593,48 @@ test("getEntityPlanarArea and measure_polygon_area_stats match reference on simp
   });
 });
 
+/** Brute-force O(N^2) reference for offsetPolylinePoints matching the original implementation. */
+function referenceOffsetPolylinePoints(points: readonly Point2D[], distanceMm: number, closed: boolean): Point2D[] {
+  const EPSILON = 1e-9;
+  if (points.length < 2) throw new Error("At least two points are required");
+  const segments: Line2D[] = [];
+  const segCount = closed ? points.length : points.length - 1;
+  for (let i = 0; i < segCount; i++) {
+    const [start, end] = [points[i], points[(i + 1) % points.length]];
+    if (distance(start, end) <= EPSILON) throw new Error("Offset does not support zero-length segments");
+    segments.push(offsetSegment(start, end, distanceMm));
+  }
+  if (!closed) {
+    const out: Point2D[] = [segments[0].a];
+    for (let i = 1; i < segments.length; i++) out.push(lineIntersection(segments[i - 1], segments[i]) ?? segments[i].a);
+    out.push(segments[segments.length - 1].b);
+    return out;
+  }
+  const out = segments.map((cur, i) => lineIntersection(segments[(i - 1 + segments.length) % segments.length], cur) ?? cur.a);
+  const [origArea, newArea] = [signedPolygonArea(points), signedPolygonArea(out)];
+  if (Math.abs(origArea) > EPSILON && (Math.abs(newArea) <= EPSILON || newArea * origArea <= 0)) {
+    throw new Error("Offset collapses or inverts closed polygon");
+  }
+  for (let i = 0; i < points.length; i++) {
+    const origEdge = sub(points[(i + 1) % points.length], points[i]);
+    const newEdge = sub(out[(i + 1) % out.length], out[i]);
+    if (dot(origEdge, newEdge) <= EPSILON) throw new Error("Offset collapses or inverts closed polygon");
+  }
+  for (let i = 0; i < out.length; i++) {
+    for (let j = i + 2; j < out.length; j++) {
+      if (i === 0 && j === out.length - 1) continue;
+      const hit = segmentIntersection(out[i], out[(i + 1) % out.length], out[j], out[(j + 1) % out.length]);
+      if (hit !== null && hit.t > 1e-7 && hit.t < 1 - 1e-7 && hit.u > 1e-7 && hit.u < 1 - 1e-7) {
+        throw new Error("Offset causes closed polygon self-intersection");
+      }
+    }
+  }
+  return out;
+}
+
+/** Brute-force reference for evaluateBSpline matching the original O(N) knot array implementation. */
 function referenceEvaluateBSpline(controlPoints: readonly Point2D[], degree: number, t: number): Point2D {
+  const EPSILON = 1e-9;
   const n = controlPoints.length;
   if (n === 0) return { x: 0, y: 0 };
   if (n === 1) return { ...controlPoints[0] };
@@ -606,163 +653,333 @@ function referenceEvaluateBSpline(controlPoints: readonly Point2D[], degree: num
   for (let r = 1; r <= p; r++) {
     for (let j = p; j >= r; j--) {
       const denom = knots[j + 1 + k - r] - knots[j + k - p];
-      const alpha = denom <= 1e-9 ? 0 : (u - knots[j + k - p]) / denom;
+      const alpha = denom <= EPSILON ? 0 : (u - knots[j + k - p]) / denom;
       d[j] = { x: (1 - alpha) * d[j - 1].x + alpha * d[j].x, y: (1 - alpha) * d[j - 1].y + alpha * d[j].y };
     }
   }
   return d[p];
 }
 
-function referenceHasProperSelfIntersection(pts: readonly Point2D[]): boolean {
-  for (let i = 0; i < pts.length; i++) {
-    for (let j = i + 2; j < pts.length; j++) {
-      if (i === 0 && j === pts.length - 1) continue;
-      const hit = segmentIntersection(pts[i], pts[(i + 1) % pts.length], pts[j], pts[(j + 1) % pts.length]);
-      if (hit !== null && hit.t > 1e-7 && hit.t < 1 - 1e-7 && hit.u > 1e-7 && hit.u < 1 - 1e-7) {
-        return true;
-      }
-    }
+function assertPointsClose(actual: readonly Point2D[], expected: readonly Point2D[], tol = 1e-12, label = "points"): void {
+  assert.equal(actual.length, expected.length, `${label}: length mismatch`);
+  for (let i = 0; i < actual.length; i++) {
+    assert.ok(
+      Math.abs(actual[i].x - expected[i].x) <= tol && Math.abs(actual[i].y - expected[i].y) <= tol,
+      `${label}[${i}]: actual=(${actual[i].x},${actual[i].y}) expected=(${expected[i].x},${expected[i].y})`,
+    );
   }
-  return false;
 }
 
-test("offsetPolylinePoints SAP self-intersection check matches brute-force on convex, concave, near-touching, and 2000-vertex polygons", () => {
-  // 1. Simple square outward/inward offset matches exact expected coordinates
-  const sq: Point2D[] = [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }];
-  const inward = offsetPolylinePoints(sq, 10, true);
-  assert.equal(inward.length, 4);
-  assert.ok(Math.abs(inward[0].x - 10) < 1e-12 && Math.abs(inward[0].y - 10) < 1e-12);
-  assert.equal(referenceHasProperSelfIntersection(inward), false);
+test("offsetPolylinePoints matches brute-force reference on convex, concave, collinear, near-touching, and self-intersecting polygons", () => {
+  // 1. Convex & star polygons (inward and outward)
+  const star: Point2D[] = [];
+  for (let i = 0; i < 64; i++) {
+    const a = (i / 64) * Math.PI * 2;
+    const r = 100 + 15 * Math.sin(a * 5);
+    star.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
+  }
+  assertPointsClose(offsetPolylinePoints(star, 4, true), referenceOffsetPolylinePoints(star, 4, true), 1e-12, "star-inward");
+  assertPointsClose(offsetPolylinePoints(star, -4, true), referenceOffsetPolylinePoints(star, -4, true), 1e-12, "star-outward");
 
-  // 2. Concave U-shape that self-intersects when offset too far inward
-  const uShape: Point2D[] = [
-    { x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 70, y: 100 },
-    { x: 70, y: 20 }, { x: 30, y: 20 }, { x: 30, y: 100 }, { x: 0, y: 100 },
+  // 2. Collinear edges on a closed polygon (subdivided rectangle)
+  const collinearRect: Point2D[] = [
+    { x: 0, y: 0 }, { x: 5, y: 0 }, { x: 10, y: 0 },
+    { x: 10, y: 5 }, { x: 10, y: 10 },
+    { x: 5, y: 10 }, { x: 0, y: 10 },
+    { x: 0, y: 5 },
   ];
-  // Small inward offset succeeds
-  const uSmall = offsetPolylinePoints(uShape, 5, true);
-  assert.equal(uSmall.length, uShape.length);
-  assert.equal(referenceHasProperSelfIntersection(uSmall), false);
-  // Large outward offset causes inner channel walls to cross (self-intersection)
-  assert.throws(
-    () => offsetPolylinePoints(uShape, -25, true),
-    /self-intersection|collapses/i,
+  assertPointsClose(
+    offsetPolylinePoints(collinearRect, 1, true),
+    referenceOffsetPolylinePoints(collinearRect, 1, true),
+    1e-12,
+    "collinear-rect",
   );
 
-  // 3. 2,000-vertex regular polygon scales near O(N log N) and finishes quickly
-  const n = 2000;
-  const circlePoly: Point2D[] = Array.from({ length: n }, (_, i) => {
-    const a = (i / n) * Math.PI * 2;
-    return { x: Math.cos(a) * 1000, y: Math.sin(a) * 1000 };
-  });
-  const t0 = performance.now();
-  const offset2000 = offsetPolylinePoints(circlePoly, -5, true);
-  const elapsedMs = performance.now() - t0;
-  assert.equal(offset2000.length, n);
-  assert.ok(elapsedMs < 150, `2000-vertex offset took too long (${elapsedMs.toFixed(2)}ms)`);
-});
+  // 3. Near-touching / exact vertex-touching offset (must NOT falsely reject since no strict interior crossing)
+  // Two lobes pinched to a narrow neck of width 2: exact miter distance to meet at (0,0) is 1 / hypot(1, 0.4)
+  const pinched: Point2D[] = [
+    { x: -10, y: -5 }, { x: 0, y: -1 }, { x: 10, y: -5 },
+    { x: 10, y: 5 }, { x: 0, y: 1 }, { x: -10, y: 5 },
+  ];
+  const exactTouchDist = 1 / Math.hypot(1, 0.4);
+  const refPinch = referenceOffsetPolylinePoints(pinched, exactTouchDist - 1e-6, true);
+  const actPinch = offsetPolylinePoints(pinched, exactTouchDist - 1e-6, true);
+  assertPointsClose(actPinch, refPinch, 1e-12, "near-touching");
 
-test("evaluateBSpline, sampleBSpline, and splineArcLength match reference within 1e-12 and run fast on 2000 control points", () => {
-  const controlPts: Point2D[] = Array.from({ length: 64 }, (_, i) => ({
-    x: i * 3.5 + Math.sin(i * 0.4) * 5,
-    y: Math.cos(i * 0.25) * 20 + i * 0.5,
-  }));
-
-  for (const deg of [1, 2, 3, 5]) {
-    for (const u of [0, 0.001, 0.137, 0.5, 0.789, 0.999, 1]) {
-      const actual = evaluateBSpline(controlPts, deg, u);
-      const expected = referenceEvaluateBSpline(controlPts, deg, u);
-      assert.ok(Math.abs(actual.x - expected.x) < 1e-12, `x mismatch at deg=${deg}, u=${u}`);
-      assert.ok(Math.abs(actual.y - expected.y) < 1e-12, `y mismatch at deg=${deg}, u=${u}`);
-    }
-    const sampled = sampleBSpline(controlPts, deg, 64);
-    assert.equal(sampled.length, 65);
-    let refLen = 0;
-    for (let i = 0; i <= 64; i++) {
-      const exp = referenceEvaluateBSpline(controlPts, deg, i / 64);
-      assert.ok(Math.abs(sampled[i].x - exp.x) < 1e-12);
-      assert.ok(Math.abs(sampled[i].y - exp.y) < 1e-12);
-      if (i > 0) refLen += distance(sampled[i - 1], sampled[i]);
-    }
-    const fastLen = splineArcLength(controlPts, deg, 64);
-    assert.ok(Math.abs(fastLen - refLen) < 1e-12, `arcLength mismatch: ${fastLen} vs ${refLen}`);
+  // Exact neck touch at offset distance where vertices touch (no strict interior crossing)
+  let refThrew = false;
+  let refExact: Point2D[] = [];
+  try {
+    refExact = referenceOffsetPolylinePoints(pinched, exactTouchDist, true);
+  } catch {
+    refThrew = true;
+  }
+  if (refThrew) {
+    assert.throws(() => offsetPolylinePoints(pinched, exactTouchDist, true), /Offset/);
+  } else {
+    assertPointsClose(offsetPolylinePoints(pinched, exactTouchDist, true), refExact, 1e-12, "exact-touch");
   }
 
-  // 2,000-control-point scaling check
-  const densePts: Point2D[] = Array.from({ length: 2000 }, (_, i) => ({
-    x: i * 1.25,
-    y: Math.sin(i * 0.05) * 50,
-  }));
-  const t0 = performance.now();
-  const len2000 = splineArcLength(densePts, 3, 256);
-  const elapsedMs = performance.now() - t0;
-  assert.ok(len2000 > 2000, "spline arc length should exceed chord length");
-  assert.ok(elapsedMs < 50, `2000-point splineArcLength took too long (${elapsedMs.toFixed(2)}ms)`);
+  // 4. Strict interior self-intersection (inward offset beyond neck width causes non-adjacent edges to cross)
+  assert.throws(
+    () => referenceOffsetPolylinePoints(pinched, 1.5, true),
+    /Offset causes closed polygon self-intersection/,
+  );
+  assert.throws(
+    () => offsetPolylinePoints(pinched, 1.5, true),
+    /Offset causes closed polygon self-intersection/,
+  );
+
+  // 5. Open polyline equivalence
+  const openPoly: Point2D[] = [
+    { x: 0, y: 0 }, { x: 10, y: 0 }, { x: 20, y: 0 }, { x: 20, y: 10 }, { x: 10, y: 15 },
+  ];
+  assertPointsClose(
+    offsetPolylinePoints(openPoly, 2.5, false),
+    referenceOffsetPolylinePoints(openPoly, 2.5, false),
+    1e-12,
+    "open-polyline",
+  );
 });
 
-test("trim with hoisted AABBs and extend with infinite-line rays produce exact hits across segments, circles, arcs, and dense polylines", async () => {
+test("trim and extend match exact geometry across line, polyline, rectangle, circle, arc, and near-endpoint EPS cases", async () => {
   await withMcpClient(registerAdvanced2dTools, async (client, session) => {
-    // 1. Trim a line against a circle and an arc
-    const lineId = session.sceneGraph.addEntity({ type: "line", coords: [0, 0, 100, 0], layer: "0" });
-    const circleId = session.sceneGraph.addEntity({ type: "circle", coords: [50, 0, 10], layer: "0" });
-    const trimLineRes = await client.callTool({
-      name: "trim",
-      arguments: { entity_id: lineId, cutting_entities: [circleId] },
-    });
-    const trimLinePayload = JSON.parse((trimLineRes.content as Array<{ text: string }>)[0].text);
-    assert.equal(trimLinePayload.success, true);
-    assert.ok(Math.abs(trimLinePayload.data.intersection.x - 60) < 1e-9);
-    assert.ok(Math.abs(trimLinePayload.data.intersection.y - 0) < 1e-9);
+    const callTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await client.callTool({ name, arguments: args });
+      const text = (res.content as Array<{ text: string }>)[0].text;
+      return { isError: res.isError, payload: JSON.parse(text) };
+    };
 
-    // 2. Extend a line along infinite ray to a distant boundary (must NOT be AABB-pruned!)
-    const shortLineId = session.sceneGraph.addEntity({ type: "line", coords: [0, 0, 10, 0], layer: "0" });
-    const farCutterId = session.sceneGraph.addEntity({ type: "line", coords: [500, -50, 500, 50], layer: "0" });
-    const extendRes = await client.callTool({
-      name: "extend",
-      arguments: { entity_id: shortLineId, boundary_entities: [farCutterId] },
+    // 1. Trim polyline against circle cutter:
+    // Circle at (25,0) r=5 hits only at vertices x=20 (t=0) and x=30 (t=1), so no interior hit in (EPS, 1-EPS)
+    const circleCutter = session.sceneGraph.addEntity({ type: "circle", coords: [25, 0, 5], layer: "0" });
+    const poly1 = session.sceneGraph.addEntity({
+      type: "polyline",
+      coords: [0, 0, 10, 0, 20, 0, 30, 0, 40, 0],
+      closed: false,
+      layer: "0",
     });
-    const extendPayload = JSON.parse((extendRes.content as Array<{ text: string }>)[0].text);
-    assert.equal(extendPayload.success, true);
-    assert.ok(Math.abs(extendPayload.data.intersection.x - 500) < 1e-9);
-    assert.ok(Math.abs(extendPayload.data.intersection.y - 0) < 1e-9);
+    const r1 = await callTool("trim", { entity_id: poly1, cutting_entities: [circleCutter] });
+    assert.equal(r1.payload.success, false);
+    // With radius 4: hits at x=21 and x=29 on segment (20,0)-(30,0), last hit is (29,0)
+    const circleCutter2 = session.sceneGraph.addEntity({ type: "circle", coords: [25, 0, 4], layer: "0" });
+    const poly2 = session.sceneGraph.addEntity({
+      type: "polyline",
+      coords: [0, 0, 10, 0, 20, 0, 30, 0, 40, 0],
+      closed: false,
+      layer: "0",
+    });
+    const r2 = await callTool("trim", { entity_id: poly2, cutting_entities: [circleCutter2] });
+    assert.equal(r2.isError, undefined);
+    assert.equal(r2.payload.success, true);
+    assert.ok(Math.abs(r2.payload.data.intersection.x - 29) <= 1e-12);
+    assert.ok(Math.abs(r2.payload.data.intersection.y - 0) <= 1e-12);
 
-    // 3. Extend an open polyline along its ray to a distant circle
-    const openPolyId = session.sceneGraph.addEntity({
-      type: "polyline", coords: [0, 100, 10, 100, 20, 100], closed: false, layer: "0",
+    // 2. Trim polyline against arc cutter (only upper semicircle)
+    const arcCutter = session.sceneGraph.addEntity({
+      type: "arc",
+      coords: [25, 0, 4, 0, Math.PI],
+      layer: "0",
     });
-    const farCircleId = session.sceneGraph.addEntity({ type: "circle", coords: [300, 100, 20], layer: "0" });
-    const extPolyRes = await client.callTool({
-      name: "extend",
-      arguments: { entity_id: openPolyId, boundary_entities: [farCircleId] },
+    const polyArc = session.sceneGraph.addEntity({
+      type: "polyline",
+      coords: [0, 2, 20, 2, 30, 2, 50, 2],
+      closed: false,
+      layer: "0",
     });
-    const extPolyPayload = JSON.parse((extPolyRes.content as Array<{ text: string }>)[0].text);
-    assert.equal(extPolyPayload.success, true);
-    assert.ok(Math.abs(extPolyPayload.data.intersection.x - 280) < 1e-9);
+    const rArc = await callTool("trim", { entity_id: polyArc, cutting_entities: [arcCutter] });
+    assert.equal(rArc.payload.success, true);
+    const expectedX = 25 + Math.sqrt(16 - 4);
+    assert.ok(Math.abs(rArc.payload.data.intersection.x - expectedX) <= 1e-12);
+    assert.ok(Math.abs(rArc.payload.data.intersection.y - 2) <= 1e-12);
 
-    // 4. Trim a 1,000-segment polyline against a 500-segment polygon cutter (hits near segment 0)
-    const polyCoords: number[] = [];
-    for (let i = 0; i <= 1000; i++) polyCoords.push(i * 10, 0);
-    const densePolyId = session.sceneGraph.addEntity({
-      type: "polyline", coords: polyCoords, closed: false, layer: "0",
-    });
-    const cutterCoords: number[] = [];
-    for (let i = 0; i < 500; i++) {
-      const a = (i / 500) * Math.PI * 2;
-      cutterCoords.push(5 + Math.cos(a) * 3, Math.sin(a) * 3);
-    }
-    const denseCutterId = session.sceneGraph.addEntity({
-      type: "polygon", coords: cutterCoords, layer: "0",
-    });
+    // 3. Trim rectangle against polygon cutter
+    const rectId = session.sceneGraph.addEntity({ type: "rectangle", coords: [0, 0, 20, 10], layer: "0" });
+    const cutterLine = session.sceneGraph.addEntity({ type: "line", coords: [-5, 4, 25, 4], layer: "0" });
+    const rRect = await callTool("trim", { entity_id: rectId, cutting_entities: [cutterLine] });
+    assert.equal(rRect.payload.success, true);
+    // Rectangle vertices: (0,0)-(20,0)-(20,10)-(0,10)-(0,0). Last segment is (0,10)-(0,0), hit at (0,4).
+    assert.ok(Math.abs(rRect.payload.data.intersection.x - 0) <= 1e-12);
+    assert.ok(Math.abs(rRect.payload.data.intersection.y - 4) <= 1e-12);
 
-    const t0 = performance.now();
-    const denseTrimRes = await client.callTool({
-      name: "trim",
-      arguments: { entity_id: densePolyId, cutting_entities: [denseCutterId] },
+    // 4. Near-endpoint u in [-EPS, 1 + EPS] padded AABB edge case:
+    // Cutter segment ends at y = -5e-7 (so u = 1 + 5e-7 on a length-1 segment, inside u <= 1 + EPS = 1 + 1e-6)
+    const nearCutter = session.sceneGraph.addEntity({ type: "line", coords: [5, -1, 5, -5e-7], layer: "0" });
+    const targetLine = session.sceneGraph.addEntity({ type: "line", coords: [0, 0, 10, 0], layer: "0" });
+    const rNear = await callTool("trim", { entity_id: targetLine, cutting_entities: [nearCutter] });
+    assert.equal(rNear.payload.success, true, "Padded AABB must not miss u in [-EPS, 1 + EPS] hit");
+    assert.ok(Math.abs(rNear.payload.data.intersection.x - 5) <= 1e-12);
+    assert.ok(Math.abs(rNear.payload.data.intersection.y - 0) <= 1e-12);
+
+    // 5. Extend line and open polyline toward distant boundaries (must NOT be finite-AABB pruned)
+    const farBoundary = session.sceneGraph.addEntity({ type: "line", coords: [1000, -50, 1000, 50], layer: "0" });
+    const shortLine = session.sceneGraph.addEntity({ type: "line", coords: [0, 0, 10, 0], layer: "0" });
+    const rExtLine = await callTool("extend", { entity_id: shortLine, boundary_entities: [farBoundary] });
+    assert.equal(rExtLine.payload.success, true);
+    assert.ok(Math.abs(rExtLine.payload.data.intersection.x - 1000) <= 1e-12);
+    assert.ok(Math.abs(rExtLine.payload.data.intersection.y - 0) <= 1e-12);
+
+    const bwdBoundary = session.sceneGraph.addEntity({ type: "circle", coords: [-500, 0, 10], layer: "0" });
+    const openPoly = session.sceneGraph.addEntity({
+      type: "polyline",
+      coords: [0, 0, 10, 0, 10, 5],
+      closed: false,
+      layer: "0",
     });
-    const elapsedMs = performance.now() - t0;
-    const denseTrimPayload = JSON.parse((denseTrimRes.content as Array<{ text: string }>)[0].text);
-    assert.equal(denseTrimPayload.success, true);
-    assert.ok(Math.abs(denseTrimPayload.data.intersection.x - 8) < 1e-3);
-    assert.ok(elapsedMs < 100, `1000x500 polyline trim took too long (${elapsedMs.toFixed(2)}ms)`);
+    const rExtPoly = await callTool("extend", { entity_id: openPoly, boundary_entities: [bwdBoundary] });
+    assert.equal(rExtPoly.payload.success, true);
+    // Forward segment (10,0)-(10,5) misses circle at (-500,0); backward segment (0,0)-(10,0) hits circle at (-490, 0)
+    assert.ok(Math.abs(rExtPoly.payload.data.intersection.x - (-490)) <= 1e-12);
+    assert.ok(Math.abs(rExtPoly.payload.data.intersection.y - 0) <= 1e-12);
   });
+});
+
+test("evaluateBSpline, sampleBSpline, and splineArcLength match brute-force reference within 1e-12", () => {
+  const datasets: Array<{ name: string; pts: Point2D[]; degrees: number[] }> = [
+    {
+      name: "small-4",
+      pts: [{ x: 0, y: 0 }, { x: 10, y: 20 }, { x: 30, y: -10 }, { x: 40, y: 5 }],
+      degrees: [1, 2, 3],
+    },
+    {
+      name: "medium-25",
+      pts: Array.from({ length: 25 }, (_, i) => ({ x: i * 4.5, y: Math.sin(i * 0.4) * 30 + Math.cos(i * 0.17) * 10 })),
+      degrees: [1, 2, 3, 4],
+    },
+    {
+      name: "dense-200",
+      pts: Array.from({ length: 200 }, (_, i) => ({ x: i * 2, y: Math.sin(i * 0.1) * 50 })),
+      degrees: [3],
+    },
+  ];
+
+  for (const ds of datasets) {
+    for (const deg of ds.degrees) {
+      const testTs = [-0.25, 0, 1e-12, 0.1, 0.25, 0.5, 1 / 3, 0.75, 1 - 1e-12, 1, 1.5];
+      for (const t of testTs) {
+        const act = evaluateBSpline(ds.pts, deg, t);
+        const exp = referenceEvaluateBSpline(ds.pts, deg, t);
+        assert.ok(
+          Math.abs(act.x - exp.x) <= 1e-12 && Math.abs(act.y - exp.y) <= 1e-12,
+          `evaluateBSpline mismatch on ${ds.name} deg=${deg} t=${t}`,
+        );
+      }
+
+      const samples = 64;
+      const actSamples = sampleBSpline(ds.pts, deg, samples);
+      const expSamples = Array.from({ length: samples + 1 }, (_, i) => referenceEvaluateBSpline(ds.pts, deg, i / samples));
+      assertPointsClose(actSamples, expSamples, 1e-12, `sampleBSpline-${ds.name}-deg${deg}`);
+
+      const actLen = splineArcLength(ds.pts, deg, 128);
+      const refPts = Array.from({ length: 129 }, (_, i) => referenceEvaluateBSpline(ds.pts, deg, i / 128));
+      let expLen = 0;
+      for (let i = 1; i < refPts.length; i++) expLen += distance(refPts[i - 1], refPts[i]);
+      assert.ok(
+        Math.abs(actLen - expLen) <= 1e-12,
+        `splineArcLength mismatch on ${ds.name} deg=${deg}: actual=${actLen}, expected=${expLen}`,
+      );
+    }
+  }
+});
+
+test("regression guards: offsetPolylinePoints sub-quadratic scaling, trim single-extraction, splineArcLength single-knot allocation", async () => {
+  // 1. offsetPolylinePoints: 2,000-vertex closed polygon must complete well under O(N^2) runtime
+  const poly2000: Point2D[] = [];
+  for (let i = 0; i < 2000; i++) {
+    const a = (i / 2000) * Math.PI * 2;
+    const r = 1000 + 30 * Math.sin(a * 7);
+    poly2000.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
+  }
+  offsetPolylinePoints(poly2000, 5, true); // warmup
+  const t0 = performance.now();
+  const out2000 = offsetPolylinePoints(poly2000, 5, true);
+  const offsetMs = performance.now() - t0;
+  assert.equal(out2000.length, 2000);
+  assert.ok(offsetMs < 80, `offsetPolylinePoints(2000) took ${offsetMs.toFixed(2)} ms (expected < 80 ms, O(N^2) regression?)`);
+
+  // 2. trim: cutter primitives must be extracted once per call, not once per target segment
+  await withMcpClient(registerAdvanced2dTools, async (client, session) => {
+    const cutterCoords: number[] = [];
+    for (let i = 0; i < 60; i++) {
+      const a = (i / 60) * Math.PI * 2;
+      cutterCoords.push(5 + Math.cos(a) * 12, Math.sin(a) * 12);
+    }
+    const cutterId = session.sceneGraph.addEntity({ type: "polygon", coords: cutterCoords, layer: "0" });
+    const polyCoords: number[] = [];
+    for (let i = 0; i <= 200; i++) polyCoords.push(i * 10, (i % 2) * 4);
+    const targetId = session.sceneGraph.addEntity({ type: "polyline", coords: polyCoords, closed: false, layer: "0" });
+
+    let cutterCoordsReads = 0;
+    const origGetEntity = session.sceneGraph.getEntity.bind(session.sceneGraph);
+    session.sceneGraph.getEntity = ((id: string) => {
+      const ent = origGetEntity(id);
+      if (ent && id === cutterId) {
+        const rawCoords = ent.coords;
+        Object.defineProperty(ent, "coords", {
+          get() {
+            cutterCoordsReads += 1;
+            return rawCoords;
+          },
+          enumerable: true,
+          configurable: true,
+        });
+      }
+      return ent;
+    }) as typeof session.sceneGraph.getEntity;
+
+    const res = await client.callTool({
+      name: "trim",
+      arguments: { entity_id: targetId, cutting_entities: [cutterId] },
+    });
+    assert.equal(res.isError, undefined);
+    const payload = JSON.parse((res.content as Array<{ text: string }>)[0].text);
+    assert.equal(payload.success, true);
+    assert.equal(
+      cutterCoordsReads,
+      1,
+      `Expected cutter coords to be extracted once per trim call, got ${cutterCoordsReads} reads`,
+    );
+  });
+
+  // 3. splineArcLength / sampleBSpline / evaluateBSpline: no per-sample knot array rebuilds
+  const splinePts: Point2D[] = Array.from({ length: 500 }, (_, i) => ({ x: i * 5, y: Math.sin(i * 0.1) * 20 }));
+  const OrigFloat64Array = globalThis.Float64Array;
+  const origArrayFrom = Array.from;
+  let largeFloat64Allocations = 0;
+  let arrayFromCalls = 0;
+
+  globalThis.Float64Array = new Proxy(OrigFloat64Array, {
+    construct(target, args, newTarget) {
+      if (typeof args[0] === "number" && args[0] >= splinePts.length) {
+        largeFloat64Allocations += 1;
+      }
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+  Array.from = ((...args: Parameters<typeof Array.from>) => {
+    arrayFromCalls += 1;
+    return origArrayFrom.apply(Array, args as never);
+  }) as typeof Array.from;
+
+  try {
+    const len = splineArcLength(splinePts, 3, 256);
+    assert.ok(len > 0);
+    assert.equal(arrayFromCalls, 0, "splineArcLength must not allocate knot arrays via Array.from");
+    assert.equal(largeFloat64Allocations, 1, `splineArcLength must build knot Float64Array once, got ${largeFloat64Allocations}`);
+
+    largeFloat64Allocations = 0;
+    const sampled = sampleBSpline(splinePts, 3, 128);
+    assert.equal(sampled.length, 129);
+    assert.equal(arrayFromCalls, 0, "sampleBSpline must not allocate knot arrays via Array.from");
+    assert.equal(largeFloat64Allocations, 1, `sampleBSpline must build knot Float64Array once, got ${largeFloat64Allocations}`);
+
+    largeFloat64Allocations = 0;
+    const pt = evaluateBSpline(splinePts, 3, 0.37);
+    assert.ok(Number.isFinite(pt.x) && Number.isFinite(pt.y));
+    assert.equal(arrayFromCalls, 0, "evaluateBSpline must not allocate knot arrays via Array.from");
+    assert.equal(largeFloat64Allocations, 0, `evaluateBSpline must use O(1) closed-form knots without O(N) allocations, got ${largeFloat64Allocations}`);
+  } finally {
+    globalThis.Float64Array = OrigFloat64Array;
+    Array.from = origArrayFrom;
+  }
 });

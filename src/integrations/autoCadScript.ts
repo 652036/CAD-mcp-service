@@ -109,16 +109,19 @@ function Normalize-DocPath($p) {
   if ($s.IndexOf('\') -ge 0 -or $s.IndexOf(':') -ge 0) { try { return [System.IO.Path]::GetFullPath($s) } catch { return $s } }
   return $s
 }
-function Get-WindowIdentity($app) {
+function Get-WindowIdentity($app, $h64 = $null, $fmt = $null) {
   if ($null -eq $app) { Fail 'INVALID_WINDOW_HANDLE' 'AutoCAD COM instance is null.' }
-  $rawHwnd = $app.HWND; if ($null -eq $rawHwnd) { Fail 'INVALID_WINDOW_HANDLE' 'AutoCAD COM instance returned a null HWND.' }
-  $h64 = [Int64]$rawHwnd; if ($h64 -eq 0) { Fail 'INVALID_WINDOW_HANDLE' 'AutoCAD COM instance has HWND 0 (no active window).' }
-  $fmt = Format-Hwnd $h64; [uint32]$ownerId = 0
+  if ($null -eq $h64) {
+    $rawHwnd = $app.HWND; if ($null -eq $rawHwnd) { Fail 'INVALID_WINDOW_HANDLE' 'AutoCAD COM instance returned a null HWND.' }
+    $h64 = [Int64]$rawHwnd; if ($h64 -eq 0) { Fail 'INVALID_WINDOW_HANDLE' 'AutoCAD COM instance has HWND 0 (no active window).' }
+  }
+  if ($null -eq $fmt) { $fmt = Format-Hwnd $h64 }
+  [uint32]$ownerId = 0
   [void][CadMcpWindow]::GetWindowThreadProcessId([IntPtr]$h64, [ref]$ownerId)
   if ($ownerId -eq 0) { Fail 'TARGET_WINDOW_NOT_FOUND' ('AutoCAD window handle ' + $fmt + ' has no accessible owning process in the current desktop session (window closed or on another desktop).') }
   $owner = Get-Process -Id $ownerId -ErrorAction Stop
   if ($owner.HasExited) { Fail 'TARGET_WINDOW_NOT_FOUND' 'AutoCAD owning process has exited.' }
-  return @{ windowHandle = $fmt; processId = [int]$ownerId; processStartTime = $owner.StartTime.ToUniversalTime().ToString('o') }
+  return @{ windowHandle = $fmt; rawWindowHandle = $h64; processId = [int]$ownerId; processStartTime = $owner.StartTime.ToUniversalTime().ToString('o') }
 }
 $script:cachedAutoCadProgIds = $null
 function Get-RegisteredAutoCadProgIds([switch]$ForceRefresh) {
@@ -161,16 +164,14 @@ function Find-AutoCadAppsWithRegistry($reg) {
     if ($null -eq $cand) { return }; $script:rotFoundCount += 1
     try {
       $rawHwnd = $cand.HWND
-      if ($null -ne $rawHwnd) {
-        $h64 = [Int64]$rawHwnd
-        if ($h64 -ne 0) {
-          $earlyFmt = Format-Hwnd $h64
-          if ($earlyFmt -and $seen.ContainsKey($earlyFmt)) { return }
-        }
-      }
-      $id = Get-WindowIdentity $cand
+      if ($null -eq $rawHwnd) { Fail 'INVALID_WINDOW_HANDLE' 'AutoCAD COM instance returned a null HWND.' }
+      $h64 = [Int64]$rawHwnd
+      if ($h64 -eq 0) { Fail 'INVALID_WINDOW_HANDLE' 'AutoCAD COM instance has HWND 0 (no active window).' }
+      $fmt = Format-Hwnd $h64
+      if ($seen.ContainsKey($fmt)) { return }
+      $id = Get-WindowIdentity $cand $h64 $fmt
       try { $null = $cand.Visible } catch { if (!(Test-ComBusyError $_)) { throw } }
-      if (!$seen.ContainsKey($id.windowHandle)) { $seen[$id.windowHandle] = $true; $apps.Add(@{ app = $cand; identity = $id }) }
+      $seen[$id.windowHandle] = $true; $apps.Add(@{ app = $cand; identity = $id })
     } catch { & $recErr $l $_.Exception.Message }
   }
   $script:rotFoundCount = 0
@@ -239,68 +240,86 @@ function Find-Document($app, $name, $target) {
   if ($matches.Count -ne 1) { Fail 'TARGET_DOCUMENT_NOT_FOUND' 'The requested drawing is closed, renamed, or ambiguous. List documents and attach again; no other drawing was selected.' }
   return $matches[0]
 }
-$script:boundAppCache = $null
-$script:boundDocCache = $null
-function Clear-BoundAutoCadCache {
+function Clear-BoundComCache {
   $script:boundAppCache = $null
   $script:boundDocCache = $null
 }
-function Test-CachedAutoCadApp($cache, $target) {
-  if ($null -eq $cache -or $null -eq $target -or $null -eq $cache.app -or $null -eq $cache.identity) { return $false }
-  if ($cache.identity.windowHandle -ne $target.windowHandle -or $cache.identity.processId -ne $target.processId -or $cache.identity.processStartTime -cne $target.processStartTime) {
-    return $false
-  }
-  $cachedApp = $cache.app
-  try {
-    $rawHwnd = $cachedApp.HWND
-    if ($null -eq $rawHwnd) { return $false }
-    $h64 = [Int64]$rawHwnd
-    if ($h64 -eq 0) { return $false }
-    if ((Format-Hwnd $h64) -ne $target.windowHandle) { return $false }
-    [uint32]$ownerId = 0
-    [void][CadMcpWindow]::GetWindowThreadProcessId([IntPtr]$h64, [ref]$ownerId)
-    if ($ownerId -eq 0 -or [int]$ownerId -ne [int]$target.processId) { return $false }
-    $owner = Get-Process -Id $ownerId -ErrorAction Stop
-    if ($owner.HasExited) { return $false }
-    if ($owner.StartTime.ToUniversalTime().ToString('o') -cne $target.processStartTime) { return $false }
-    try { $null = $cachedApp.Visible } catch { if (!(Test-ComBusyError $_)) { return $false } }
-    return $true
-  } catch {
-    if (Test-ComBusyError $_) { return $true }
-    return $false
+function Update-BoundComCache($app, $identity, $doc) {
+  if ($null -eq $app -or $null -eq $identity) { return }
+  $script:boundAppCache = @{ app = $app; identity = $identity }
+  if ($null -ne $doc) {
+    $script:boundDocCache = @{ windowHandle = $identity.windowHandle; doc = $doc }
+  } elseif ($null -ne $script:boundDocCache -and $script:boundDocCache.windowHandle -ne $identity.windowHandle) {
+    $script:boundDocCache = $null
   }
 }
-function Test-CachedAutoCadDoc($docCache, $windowHandle, $target) {
-  if ($null -eq $docCache -or $null -eq $target -or $null -eq $docCache.doc) { return $false }
-  if ($docCache.windowHandle -ne $windowHandle) { return $false }
-  if (-not $target.documentWindowHandle -and -not $target.documentPath) { return $false }
-  $d = $docCache.doc
+function Resolve-BoundAppFromCache($target) {
+  if ($null -eq $target -or $null -eq $script:boundAppCache) { return $null }
+  $cachedApp = $script:boundAppCache.app
+  $cachedId = $script:boundAppCache.identity
+  if ($null -eq $cachedApp -or $null -eq $cachedId) { Clear-BoundComCache; return $null }
+  if ($cachedId.windowHandle -ne $target.windowHandle -or
+      [int]$cachedId.processId -ne [int]$target.processId -or
+      $cachedId.processStartTime -cne $target.processStartTime) {
+    Clear-BoundComCache; return $null
+  }
   try {
-    $liveName = [string]$d.Name
-    $liveFull = Normalize-DocPath ([string]$d.FullName)
-    $liveHwnd = Format-Hwnd $d.HWND
-    if ($target.documentWindowHandle) {
-      $th = Format-Hwnd $target.documentWindowHandle
-      if ($null -eq $th) { $th = [string]$target.documentWindowHandle }
-      if ($liveHwnd -ne $th) { return $false }
+    [uint32]$ownerId = 0
+    [void][CadMcpWindow]::GetWindowThreadProcessId([IntPtr]$cachedId.rawWindowHandle, [ref]$ownerId)
+    if ($ownerId -eq 0 -or [int]$ownerId -ne [int]$target.processId) { Clear-BoundComCache; return $null }
+    $owner = Get-Process -Id $ownerId -ErrorAction Stop
+    if ($owner.HasExited -or $owner.StartTime.ToUniversalTime().ToString('o') -cne $target.processStartTime) {
+      Clear-BoundComCache; return $null
     }
-    if ($target.documentPath) {
-      if ($liveFull -ne (Normalize-DocPath $target.documentPath)) { return $false }
-    } elseif ($liveName -ne [string]$target.documentName) {
-      return $false
+  } catch { Clear-BoundComCache; return $null }
+  $rawHwnd = $null; $hwndBusy = $false
+  try { $rawHwnd = $cachedApp.HWND } catch {
+    if (Test-ComBusyError $_) { $hwndBusy = $true } else { Clear-BoundComCache; return $null }
+  }
+  if (-not $hwndBusy) {
+    if ($null -eq $rawHwnd) { Clear-BoundComCache; return $null }
+    $h64 = [Int64]$rawHwnd
+    if ($h64 -eq 0 -or (Format-Hwnd $h64) -ne $target.windowHandle) { Clear-BoundComCache; return $null }
+    try { $null = $cachedApp.Visible } catch {
+      if (!(Test-ComBusyError $_)) { Clear-BoundComCache; return $null }
     }
-    return $true
+  }
+  return @{ app = $cachedApp; identity = $cachedId }
+}
+function Resolve-BoundDocFromCache($windowHandle, $target) {
+  if ($null -eq $target -or $null -eq $script:boundDocCache) { return $null }
+  if ($script:boundDocCache.windowHandle -ne $windowHandle) { $script:boundDocCache = $null; return $null }
+  $cachedDoc = $script:boundDocCache.doc
+  if ($null -eq $cachedDoc) { $script:boundDocCache = $null; return $null }
+  $normT = if ($target.documentPath) { Normalize-DocPath $target.documentPath } else { '' }
+  $targetDocHwnd = if ($target.documentWindowHandle) {
+    $th = Format-Hwnd $target.documentWindowHandle
+    if ($null -eq $th) { [string]$target.documentWindowHandle } else { $th }
+  } else { $null }
+  if (-not $targetDocHwnd -and -not $normT) { return $null }
+  try {
+    $docName = [string]$cachedDoc.Name
+    $docFull = Normalize-DocPath ([string]$cachedDoc.FullName)
+    $docHwnd = Format-Hwnd $cachedDoc.HWND
   } catch {
     if (Test-ComBusyError $_) { throw }
-    return $false
+    $script:boundDocCache = $null; return $null
   }
+  if ($targetDocHwnd -and $docHwnd -ne $targetDocHwnd) { $script:boundDocCache = $null; return $null }
+  if ($normT) {
+    if ($docFull -ne $normT) { $script:boundDocCache = $null; return $null }
+  } elseif ($docName -ne [string]$target.documentName) {
+    $script:boundDocCache = $null; return $null
+  }
+  if ($target.documentName -and $docName -ne [string]$target.documentName) { $script:boundDocCache = $null; return $null }
+  return $cachedDoc
 }
-function Test-DocParamMatchesUnambiguously($acad, $doc, $docParam) {
-  if ([string]::IsNullOrWhiteSpace($docParam) -or $null -eq $doc) { return $false }
+function Test-DocumentParamMatchesBound($app, $doc, $docParam) {
   $normQ = Normalize-DocPath $docParam
-  $liveFull = Normalize-DocPath ([string]$doc.FullName)
-  if ($liveFull -and $liveFull -eq $normQ) { return $true }
-  if ([string]$doc.Name -eq [string]$docParam -and [int]$acad.Documents.Count -eq 1) { return $true }
+  $docFull = Normalize-DocPath ([string]$doc.FullName)
+  $isPathQuery = ($normQ.IndexOf('\') -ge 0 -or $normQ.IndexOf(':') -ge 0)
+  if ($isPathQuery -and $docFull -and $docFull -eq $normQ) { return $true }
+  if (-not $isPathQuery -and [string]$doc.Name -eq [string]$docParam -and [int]$app.Documents.Count -eq 1) { return $true }
   return $false
 }
 function Get-Status($app, $doc, $identity) {
@@ -486,11 +505,10 @@ public static class CadMcpWindow {
 
 const AUTOCAD_REQUEST_DISPATCH_BODY = String.raw`  $params = $request.params; $target = $request.target
   $acad = $null; $identity = $null; $usedAppCache = $false
-  if ($null -ne $target -and $request.action -ne 'documents' -and $null -ne $script:boundAppCache) {
-    if (Test-CachedAutoCadApp $script:boundAppCache $target) {
-      $acad = $script:boundAppCache.app; $identity = $script:boundAppCache.identity; $usedAppCache = $true
-    } else {
-      Clear-BoundAutoCadCache
+  if ($null -ne $target -and $request.action -ne 'documents') {
+    $cachedEntry = Resolve-BoundAppFromCache $target
+    if ($null -ne $cachedEntry) {
+      $acad = $cachedEntry.app; $identity = $cachedEntry.identity; $usedAppCache = $true
     }
   }
   if (-not $usedAppCache) {
@@ -518,17 +536,15 @@ const AUTOCAD_REQUEST_DISPATCH_BODY = String.raw`  $params = $request.params; $t
     $doc = $null
     try {
       if ($null -ne $target -and $request.action -notin @('attach', 'activate')) {
-        if ($null -ne $script:boundDocCache -and (Test-CachedAutoCadDoc $script:boundDocCache $identity.windowHandle $target)) {
-          $doc = $script:boundDocCache.doc
-        } else {
-          $script:boundDocCache = $null
-          $doc = Find-Document $acad $null $target
-        }
-        if ($params.document -and !(Test-DocParamMatchesUnambiguously $acad $doc $params.document)) {
-          $reqDoc = $null; try { $reqDoc = Find-Document $acad $params.document $null } catch { if (Test-ComBusyError $_) { throw } }
-          if ($null -eq $reqDoc -or !(Test-SameDocument $doc $reqDoc)) {
-            $lbl = if ($doc.FullName) { [string]$doc.FullName } else { [string]$doc.Name }
-            Fail 'TARGET_DOCUMENT_MISMATCH' ("Requested document '" + [string]$params.document + "' does not match the bound drawing '" + $lbl + "'. Call autocad_activate_document or autocad_attach explicitly to switch drawings.")
+        $doc = Resolve-BoundDocFromCache $identity.windowHandle $target
+        if ($null -eq $doc) { $doc = Find-Document $acad $null $target }
+        if ($params.document) {
+          if (!(Test-DocumentParamMatchesBound $acad $doc $params.document)) {
+            $reqDoc = $null; try { $reqDoc = Find-Document $acad $params.document $null } catch { if (Test-ComBusyError $_) { throw } }
+            if ($null -eq $reqDoc -or !(Test-SameDocument $doc $reqDoc)) {
+              $lbl = if ($doc.FullName) { [string]$doc.FullName } else { [string]$doc.Name }
+              Fail 'TARGET_DOCUMENT_MISMATCH' ("Requested document '" + [string]$params.document + "' does not match the bound drawing '" + $lbl + "'. Call autocad_activate_document or autocad_attach explicitly to switch drawings.")
+            }
           }
         }
       } elseif ($params.document) { $doc = Find-Document $acad $params.document $null }
@@ -536,10 +552,7 @@ const AUTOCAD_REQUEST_DISPATCH_BODY = String.raw`  $params = $request.params; $t
       elseif ($acad.Documents.Count -gt 0) { $doc = $acad.ActiveDocument }
     } catch { if ($request.action -eq 'status' -and (Test-ComBusyError $_)) { $doc = $null } else { throw } }
     if ($null -eq $doc -and $request.action -ne 'status') { Fail 'NO_DOCUMENT' 'AutoCAD is connected but has no open drawing. Open a drawing, then attach.' }
-    if ($null -ne $target -and $request.action -notin @('attach', 'activate')) {
-      $script:boundAppCache = @{ app = $acad; identity = $identity }
-      if ($null -ne $doc) { $script:boundDocCache = @{ doc = $doc; windowHandle = $identity.windowHandle } }
-    }
+    if ($null -ne $target -and $request.action -notin @('attach', 'activate')) { Update-BoundComCache $acad $identity $doc }
     switch ($request.action) {
       'status' { $result = Get-Status $acad $doc $identity }
       { $_ -in 'attach', 'activate' } {
@@ -549,8 +562,7 @@ const AUTOCAD_REQUEST_DISPATCH_BODY = String.raw`  $params = $request.params; $t
           if (!$canAct) { Fail 'AUTOCAD_BUSY' 'Finish the current command or modal dialog before switching drawings.' }
           $acad.Visible = $true; $doc.Activate()
         }
-        $script:boundAppCache = @{ app = $acad; identity = $identity }
-        $script:boundDocCache = if ($null -ne $doc) { @{ doc = $doc; windowHandle = $identity.windowHandle } } else { $null }
+        Update-BoundComCache $acad $identity $doc
         $result = Get-Status $acad $doc $identity
       }
       'layers' {
@@ -658,6 +670,8 @@ export function buildAutoCadWorkerScript(): string {
     `  [Console]::Error.WriteLine($_.Exception.Message)\n` +
     `  exit 1\n` +
     `}\n` +
+    `$script:boundAppCache = $null\n` +
+    `$script:boundDocCache = $null\n` +
     `while ($null -ne ($line = [Console]::In.ReadLine())) {\n` +
     `  $trimmed = $line.Trim()\n` +
     `  if ([string]::IsNullOrEmpty($trimmed)) { continue }\n` +

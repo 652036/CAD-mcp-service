@@ -7,6 +7,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import shpwrite from "shp-write";
 import { MAX_PREVIEW_SVG_BYTES, Renderer } from "../src/core/Renderer.js";
 import { createCadMcpServer } from "../src/server/CadMcpServer.js";
 import { runConverter } from "../src/tools/ioTools.js";
@@ -31,6 +32,25 @@ async function withConnectedClient<T>(fn: (client: Client) => Promise<T>): Promi
 function parseToolResult(res: Awaited<ReturnType<Client["callTool"]>>) {
   const text = (res.content as Array<{ text: string }>)[0].text;
   return { isError: res.isError, payload: JSON.parse(text) as Record<string, any> };
+}
+
+function writeShapefileFixture(
+  rows: Array<Record<string, unknown>>,
+  geometryType: string,
+  geometries: unknown[],
+): Promise<{ shp: Buffer; dbf: Buffer }> {
+  return new Promise((resolve, reject) => {
+    shpwrite.write(rows, geometryType, geometries, (err, res) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      resolve({
+        shp: Buffer.from(res.shp.buffer, res.shp.byteOffset, res.shp.byteLength),
+        dbf: Buffer.from(res.dbf.buffer, res.dbf.byteOffset, res.dbf.byteLength),
+      });
+    });
+  });
 }
 
 test("cold get_project_info returns in < 20 ms without initializing OCCT WASM", async () => {
@@ -152,6 +172,133 @@ test("readFileBounded and import tools reject oversized files", async () => {
       assert.equal(openRes.isError, true);
       assert.equal(openRes.payload.success, false);
       assert.match(openRes.payload.error, /exceeds maximum allowed read limit/i);
+    });
+  } finally {
+    if (prevRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevRoot;
+    if (prevMax === undefined) delete process.env.CAD_MCP_MAX_READ_BYTES;
+    else process.env.CAD_MCP_MAX_READ_BYTES = prevMax;
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("import_shapefile enforces CAD_MCP_MAX_READ_BYTES across .shp, .dbf, and combined size", async () => {
+  const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-shp-bounded-read-")));
+  const prevRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  const prevMax = process.env.CAD_MCP_MAX_READ_BYTES;
+  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
+  process.env.CAD_MCP_MAX_READ_BYTES = "256";
+  try {
+    // 1. Oversized .shp (10 points -> 380 bytes > 256) with .dbf
+    const tenPts = await writeShapefileFixture(
+      Array.from({ length: 10 }, (_, i) => ({ name: `P${i}` })),
+      "POINT",
+      Array.from({ length: 10 }, (_, i) => [i, i]),
+    );
+    assert.ok(tenPts.shp.byteLength > 256, `Expected oversized .shp > 256 bytes, got ${tenPts.shp.byteLength}`);
+    const overShp = path.join(tmpDir, "oversized_shp.shp");
+    await writeFile(overShp, tenPts.shp);
+    await writeFile(path.join(tmpDir, "oversized_shp.dbf"), tenPts.dbf);
+
+    // 2. Oversized .dbf (.shp = 128 bytes <= 256, .dbf > 256 bytes)
+    const overDbfFixture = await writeShapefileFixture(
+      [{ note: "B".repeat(220) }],
+      "POINT",
+      [[1, 2]],
+    );
+    assert.ok(overDbfFixture.shp.byteLength <= 256);
+    assert.ok(overDbfFixture.dbf.byteLength > 256, `Expected oversized .dbf > 256 bytes, got ${overDbfFixture.dbf.byteLength}`);
+    const overDbf = path.join(tmpDir, "oversized_dbf.shp");
+    await writeFile(overDbf, overDbfFixture.shp);
+    await writeFile(path.join(tmpDir, "oversized_dbf.dbf"), overDbfFixture.dbf);
+
+    // 3. Combined .shp + .dbf > 256 while each file is individually <= 256
+    const combinedFixture = await writeShapefileFixture(
+      [{ id: 1 }, { id: 2 }],
+      "POINT",
+      [[3, 4], [5, 6]],
+    );
+    assert.ok(combinedFixture.shp.byteLength <= 256, `Expected .shp <= 256, got ${combinedFixture.shp.byteLength}`);
+    assert.ok(combinedFixture.dbf.byteLength <= 256, `Expected .dbf <= 256, got ${combinedFixture.dbf.byteLength}`);
+    assert.ok(
+      combinedFixture.shp.byteLength + combinedFixture.dbf.byteLength > 256,
+      `Expected combined .shp + .dbf > 256 bytes, got ${combinedFixture.shp.byteLength + combinedFixture.dbf.byteLength}`,
+    );
+    const combinedShp = path.join(tmpDir, "combined_over.shp");
+    await writeFile(combinedShp, combinedFixture.shp);
+    await writeFile(path.join(tmpDir, "combined_over.dbf"), combinedFixture.dbf);
+
+    // 4. Small .shp + .dbf within 256 bytes total
+    const smallFixture = await writeShapefileFixture(
+      [{ id: 7 }],
+      "POINT",
+      [[10, 20]],
+    );
+    assert.ok(
+      smallFixture.shp.byteLength + smallFixture.dbf.byteLength <= 256,
+      `Expected small .shp + .dbf <= 256 bytes, got ${smallFixture.shp.byteLength + smallFixture.dbf.byteLength}`,
+    );
+    const smallShp = path.join(tmpDir, "within_limit.shp");
+    await writeFile(smallShp, smallFixture.shp);
+    await writeFile(path.join(tmpDir, "within_limit.dbf"), smallFixture.dbf);
+
+    // 5. Geometry-only .shp (no .dbf) within limit
+    const geomOnlyShp = path.join(tmpDir, "geom_only.shp");
+    await writeFile(geomOnlyShp, smallFixture.shp);
+
+    await withConnectedClient(async (client) => {
+      const overShpRes = parseToolResult(await client.callTool({
+        name: "import_shapefile",
+        arguments: { shp_path: overShp },
+      }));
+      assert.equal(overShpRes.isError, true);
+      assert.equal(overShpRes.payload.success, false);
+      assert.match(overShpRes.payload.error, /exceeds maximum allowed read limit of 256 bytes/i);
+
+      const overDbfRes = parseToolResult(await client.callTool({
+        name: "import_shapefile",
+        arguments: { shp_path: overDbf },
+      }));
+      assert.equal(overDbfRes.isError, true);
+      assert.equal(overDbfRes.payload.success, false);
+      assert.match(overDbfRes.payload.error, /exceeds maximum allowed read limit of 256 bytes/i);
+
+      const combinedRes = parseToolResult(await client.callTool({
+        name: "import_shapefile",
+        arguments: { shp_path: combinedShp },
+      }));
+      assert.equal(combinedRes.isError, true);
+      assert.equal(combinedRes.payload.success, false);
+      assert.match(combinedRes.payload.error, /exceeds maximum allowed read limit of 256 bytes/i);
+
+      const okRes = parseToolResult(await client.callTool({
+        name: "import_shapefile",
+        arguments: { shp_path: smallShp },
+      }));
+      assert.equal(okRes.isError, undefined, okRes.payload.error);
+      assert.equal(okRes.payload.success, true);
+      assert.equal(okRes.payload.data.imported, 1);
+
+      // Exact-limit check: when limit == .shp size, geometry-only succeeds and paired .shp + .dbf rejects
+      process.env.CAD_MCP_MAX_READ_BYTES = String(smallFixture.shp.byteLength);
+      const exactGeomOnly = parseToolResult(await client.callTool({
+        name: "import_shapefile",
+        arguments: { shp_path: geomOnlyShp },
+      }));
+      assert.equal(exactGeomOnly.isError, undefined, exactGeomOnly.payload.error);
+      assert.equal(exactGeomOnly.payload.success, true);
+      assert.equal(exactGeomOnly.payload.data.imported, 1);
+
+      const exactPaired = parseToolResult(await client.callTool({
+        name: "import_shapefile",
+        arguments: { shp_path: smallShp },
+      }));
+      assert.equal(exactPaired.isError, true);
+      assert.equal(exactPaired.payload.success, false);
+      assert.match(
+        exactPaired.payload.error,
+        new RegExp(`exceeds maximum allowed read limit of ${smallFixture.shp.byteLength} bytes`, "i"),
+      );
     });
   } finally {
     if (prevRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
@@ -326,137 +473,6 @@ test("oversized inline SVG export does not overwrite the destination and can be 
   } finally {
     if (prevRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
     else process.env.CAD_MCP_WORKSPACE_ROOT = prevRoot;
-    await rm(tmpDir, { recursive: true, force: true });
-  }
-});
-
-function buildPointShpBuffer(pointCount: number): Buffer {
-  const byteLength = 100 + pointCount * 28;
-  const buf = Buffer.alloc(byteLength, 0);
-  buf.writeInt32BE(9994, 0); // file code
-  buf.writeInt32BE(byteLength / 2, 24); // file length in 16-bit words
-  buf.writeInt32LE(1000, 28); // version
-  buf.writeInt32LE(1, 32); // shape type: Point
-  // bounding box
-  buf.writeDoubleLE(0, 36);
-  buf.writeDoubleLE(0, 44);
-  buf.writeDoubleLE(Math.max(1, pointCount), 52);
-  buf.writeDoubleLE(Math.max(1, pointCount), 60);
-  for (let i = 0; i < pointCount; i++) {
-    const off = 100 + i * 28;
-    buf.writeInt32BE(i + 1, off); // record number (1-based)
-    buf.writeInt32BE(10, off + 4); // content length in 16-bit words (20 bytes)
-    buf.writeInt32LE(1, off + 8); // Point
-    buf.writeDoubleLE(i * 10, off + 12); // X
-    buf.writeDoubleLE(i * 5, off + 20); // Y
-  }
-  return buf;
-}
-
-function buildSimpleDbfBuffer(rowCount: number): Buffer {
-  const headerLen = 32 + 32 + 1; // 65 bytes
-  const recordLen = 1 + 10; // 11 bytes
-  const buf = Buffer.alloc(headerLen + rowCount * recordLen + 1, 0);
-  buf[0] = 0x03;
-  buf[1] = 126;
-  buf[2] = 1;
-  buf[3] = 1;
-  buf.writeUInt32LE(rowCount, 4);
-  buf.writeUInt16LE(headerLen, 8);
-  buf.writeUInt16LE(recordLen, 10);
-  Buffer.from("FID", "ascii").copy(buf, 32);
-  buf[32 + 11] = "N".charCodeAt(0);
-  buf[32 + 16] = 10;
-  buf[headerLen - 1] = 0x0d;
-  for (let i = 0; i < rowCount; i++) {
-    const off = headerLen + i * recordLen;
-    buf[off] = 0x20;
-    buf.fill(0x20, off + 1, off + recordLen);
-    const val = String(i + 1);
-    Buffer.from(val, "ascii").copy(buf, off + recordLen - val.length);
-  }
-  buf[buf.length - 1] = 0x1a;
-  return buf;
-}
-
-test("import_shapefile enforces CAD_MCP_MAX_READ_BYTES on .shp, .dbf, and combined pair", async () => {
-  const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-shp-bounds-")));
-  const prevRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
-  const prevMax = process.env.CAD_MCP_MAX_READ_BYTES;
-  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
-  process.env.CAD_MCP_MAX_READ_BYTES = "256";
-  try {
-    // 1. Valid pair within 256 bytes: 1-point .shp (128B) + 1-row .dbf (77B) = 205B
-    const validShp = path.join(tmpDir, "valid.shp");
-    const validDbf = path.join(tmpDir, "valid.dbf");
-    await writeFile(validShp, buildPointShpBuffer(1));
-    await writeFile(validDbf, buildSimpleDbfBuffer(1));
-
-    // 2. Geometry-only .shp within 256 bytes (128B, no .dbf)
-    const geomOnlyShp = path.join(tmpDir, "geom_only.shp");
-    await writeFile(geomOnlyShp, buildPointShpBuffer(1));
-
-    // 3. Oversized .shp (10 points = 380B > 256B)
-    const bigShp = path.join(tmpDir, "big_shp.shp");
-    await writeFile(bigShp, buildPointShpBuffer(10));
-    await writeFile(path.join(tmpDir, "big_shp.dbf"), buildSimpleDbfBuffer(10));
-
-    // 4. Oversized .dbf (20 rows = 286B > 256B) with small .shp (128B)
-    const bigDbfShp = path.join(tmpDir, "big_dbf.shp");
-    await writeFile(bigDbfShp, buildPointShpBuffer(1));
-    await writeFile(path.join(tmpDir, "big_dbf.dbf"), buildSimpleDbfBuffer(20));
-
-    // 5. Individually <= 256B, combined > 256B: 2-point .shp (156B) + 10-row .dbf (176B) = 332B
-    const combinedShp = path.join(tmpDir, "combined.shp");
-    await writeFile(combinedShp, buildPointShpBuffer(2));
-    await writeFile(path.join(tmpDir, "combined.dbf"), buildSimpleDbfBuffer(10));
-
-    await withConnectedClient(async (client) => {
-      const okPair = parseToolResult(await client.callTool({
-        name: "import_shapefile",
-        arguments: { shp_path: validShp },
-      }));
-      assert.equal(okPair.isError, undefined);
-      assert.equal(okPair.payload.success, true);
-      assert.equal(okPair.payload.data.imported, 1);
-
-      const okGeomOnly = parseToolResult(await client.callTool({
-        name: "import_shapefile",
-        arguments: { shp_path: geomOnlyShp },
-      }));
-      assert.equal(okGeomOnly.isError, undefined);
-      assert.equal(okGeomOnly.payload.success, true);
-      assert.equal(okGeomOnly.payload.data.imported, 1);
-
-      const errBigShp = parseToolResult(await client.callTool({
-        name: "import_shapefile",
-        arguments: { shp_path: bigShp },
-      }));
-      assert.equal(errBigShp.isError, true);
-      assert.equal(errBigShp.payload.success, false);
-      assert.match(errBigShp.payload.error, /exceeds maximum allowed read limit of 256 bytes/i);
-
-      const errBigDbf = parseToolResult(await client.callTool({
-        name: "import_shapefile",
-        arguments: { shp_path: bigDbfShp },
-      }));
-      assert.equal(errBigDbf.isError, true);
-      assert.equal(errBigDbf.payload.success, false);
-      assert.match(errBigDbf.payload.error, /exceeds maximum allowed read limit of 256 bytes/i);
-
-      const errCombined = parseToolResult(await client.callTool({
-        name: "import_shapefile",
-        arguments: { shp_path: combinedShp },
-      }));
-      assert.equal(errCombined.isError, true);
-      assert.equal(errCombined.payload.success, false);
-      assert.match(errCombined.payload.error, /exceeds maximum allowed read limit of 256 bytes/i);
-    });
-  } finally {
-    if (prevRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
-    else process.env.CAD_MCP_WORKSPACE_ROOT = prevRoot;
-    if (prevMax === undefined) delete process.env.CAD_MCP_MAX_READ_BYTES;
-    else process.env.CAD_MCP_MAX_READ_BYTES = prevMax;
     await rm(tmpDir, { recursive: true, force: true });
   }
 });

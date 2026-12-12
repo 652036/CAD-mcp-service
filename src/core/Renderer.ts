@@ -206,14 +206,13 @@ export interface RenderImagePreviewOptions extends RendererOptions {
 
 export const MAX_PREVIEW_SVG_BYTES = 4 * 1024 * 1024; // 4 MiB
 
-export function assertPreviewSvgSize(svg: string): number {
+export function assertPreviewSvgSize(svg: string): void {
   const byteLength = Buffer.byteLength(svg, "utf8");
   if (byteLength > MAX_PREVIEW_SVG_BYTES) {
     throw new Error(
-      `SVG preview size (${byteLength} bytes) exceeds MAX_PREVIEW_SVG_BYTES inline limit of ${MAX_PREVIEW_SVG_BYTES} bytes. Pass \`path\` to render_preview_svg for a disk-only export, or filter \`entity_ids\`.`,
+      `SVG preview size (${byteLength} bytes) exceeds MAX_PREVIEW_SVG_BYTES (${MAX_PREVIEW_SVG_BYTES} bytes, 4 MiB). Filter \`entity_ids\` or use \`render_preview_svg\` with \`path\` for a disk-only export.`,
     );
   }
-  return byteLength;
 }
 
 export class Renderer {

@@ -249,55 +249,6 @@ async function detectShapefileEncoding(logicalBase: string): Promise<string> {
   return "utf-8";
 }
 
-async function readShapefileDbfBounded(
-  safeDbf: string,
-  shpByteLength: number,
-  maxBytes: number,
-): Promise<Buffer> {
-  const file = await open(safeDbf, "r");
-  try {
-    const stats = await file.stat();
-    if (!stats.isFile() || !Number.isSafeInteger(stats.size) || stats.size < 0) {
-      throw new Error("Shapefile .dbf file must be a regular file with a valid size.");
-    }
-    if (stats.size > maxBytes) {
-      throw new Error(
-        `Shapefile .dbf file size (${stats.size} bytes) exceeds maximum allowed read limit of ${maxBytes} bytes.`,
-      );
-    }
-    if (shpByteLength + stats.size > maxBytes) {
-      throw new Error(
-        `Combined Shapefile (.shp + .dbf) size (${shpByteLength + stats.size} bytes) exceeds maximum allowed read limit of ${maxBytes} bytes.`,
-      );
-    }
-
-    const remainingBudget = maxBytes - shpByteLength;
-    const chunks: Buffer[] = [];
-    let totalRead = 0;
-    const chunkSize = Math.min(Math.max(stats.size, 1), 1024 * 1024);
-
-    while (true) {
-      const remaining = remainingBudget - totalRead;
-      // Read up to remaining + 1 bytes so we detect files that grew past maxBytes after fstat.
-      const toRead = Math.min(chunkSize, remaining + 1);
-      const buf = Buffer.allocUnsafe(toRead);
-      const { bytesRead } = await file.read(buf, 0, toRead, null);
-      if (bytesRead === 0) break;
-      totalRead += bytesRead;
-      if (totalRead > remainingBudget) {
-        throw new Error(
-          `Combined Shapefile (.shp + .dbf) exceeds maximum allowed read limit of ${maxBytes} bytes.`,
-        );
-      }
-      chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
-    }
-
-    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalRead);
-  } finally {
-    await file.close();
-  }
-}
-
 export async function parseShapefileToEntities(paths: {
   shpPath: string; dbfPath?: string; encoding?: string;
 }): Promise<ReturnType<typeof parseGeoJsonObjectToEntities>> {
@@ -319,13 +270,36 @@ export async function parseShapefileToEntities(paths: {
   const encodingBase = explicitDbf ? explicitDbf.replace(/\.dbf$/i, "") : shpBase;
   const encoding = paths.encoding ?? (await detectShapefileEncoding(encodingBase));
   const maxBytes = getConfiguredMaxReadBytes();
-  const shpBuf = await readFileBounded(safeShp, { maxBytes, label: "Shapefile .shp file" });
-  const dbfBuf = safeDbf
-    ? await readShapefileDbfBounded(safeDbf, shpBuf.byteLength, maxBytes)
-    : null;
-  // Pass bounded buffers so the library never re-opens paths, appends suffixes,
-  // or looks up an unvalidated DBF sidecar on its own.
-  const collection = (await shapefile.read(shpBuf, dbfBuf, { encoding })) as {
+  const shpBuffer = await readFileBounded(safeShp, {
+    maxBytes,
+    label: "Shapefile (.shp)",
+  });
+  let dbfBuffer: Buffer | null = null;
+  if (safeDbf) {
+    const remainingBytes = maxBytes - shpBuffer.byteLength;
+    if (remainingBytes <= 0) {
+      throw new Error(
+        `Shapefile (.shp + .dbf) exceeds maximum allowed read limit of ${maxBytes} bytes.`,
+      );
+    }
+    try {
+      dbfBuffer = await readFileBounded(safeDbf, {
+        maxBytes: remainingBytes,
+        label: "Shapefile (.dbf)",
+      });
+    } catch (err) {
+      if (err instanceof Error && /exceeds maximum allowed read limit/i.test(err.message)) {
+        throw new Error(
+          `Shapefile (.shp + .dbf) exceeds maximum allowed read limit of ${maxBytes} bytes.`,
+        );
+      }
+      throw err;
+    }
+  }
+  // Passing in-memory bounded Buffers (Uint8Array) keeps total bytes within
+  // CAD_MCP_MAX_READ_BYTES and prevents the library from appending suffixes or
+  // looking up an unvalidated DBF sidecar on its own.
+  const collection = (await shapefile.read(shpBuffer, dbfBuffer, { encoding })) as {
     type: string; features?: Array<{ properties?: Record<string, unknown> | null }>;
   };
   for (const f of collection.features ?? []) {

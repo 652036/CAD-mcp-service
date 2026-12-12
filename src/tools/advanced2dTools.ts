@@ -16,22 +16,19 @@ import { normalizeLengthUnit, toMillimetres } from "./units.js";
 const EPS = 1e-6;
 const reqId = (desc: string) => z.string().min(1).describe(desc);
 
+type Aabb2D = { minX: number; maxX: number; minY: number; maxY: number };
+type PreparedSegment = Line2D & Aabb2D;
+type PreparedCircle = { cx: number; cy: number; r: number } & Aabb2D;
+type PreparedArc = { cx: number; cy: number; r: number; startAngle: number; endAngle: number } & Aabb2D;
+type PreparedBoundary = {
+  segments: PreparedSegment[];
+  circles: PreparedCircle[];
+  arcs: PreparedArc[];
+} & Aabb2D;
 type BoundaryPrimitives = {
   segments: Line2D[];
   circles: Array<{ cx: number; cy: number; r: number }>;
   arcs: Array<{ cx: number; cy: number; r: number; startAngle: number; endAngle: number }>;
-};
-type PreparedSegment = Line2D & { minX: number; maxX: number; minY: number; maxY: number };
-type PreparedCircle = { cx: number; cy: number; r: number; minX: number; maxX: number; minY: number; maxY: number };
-type PreparedArc = { cx: number; cy: number; r: number; startAngle: number; endAngle: number; minX: number; maxX: number; minY: number; maxY: number };
-type PreparedBoundary = {
-  minX: number;
-  maxX: number;
-  minY: number;
-  maxY: number;
-  segments: PreparedSegment[];
-  circles: PreparedCircle[];
-  arcs: PreparedArc[];
 };
 type TrimEnd = { far: Point2D; nearIsStart: boolean; unitDir: Point2D; availableLen: number };
 
@@ -68,115 +65,108 @@ function extractBoundaryPrimitives(entity: Entity2D): BoundaryPrimitives {
 function prepareBoundaries(boundaries: readonly Entity2D[]): PreparedBoundary[] {
   const prepared: PreparedBoundary[] = [];
   for (const boundary of boundaries) {
-    const { segments, circles, arcs } = extractBoundaryPrimitives(boundary);
-    let minX = Number.POSITIVE_INFINITY;
-    let maxX = Number.NEGATIVE_INFINITY;
-    let minY = Number.POSITIVE_INFINITY;
-    let maxY = Number.NEGATIVE_INFINITY;
+    const raw = extractBoundaryPrimitives(boundary);
+    if (raw.segments.length === 0 && raw.circles.length === 0 && raw.arcs.length === 0) continue;
+    let bMinX = Infinity;
+    let bMaxX = -Infinity;
+    let bMinY = Infinity;
+    let bMaxY = -Infinity;
 
-    const preparedSegments: PreparedSegment[] = new Array(segments.length);
-    for (let i = 0; i < segments.length; i++) {
-      const seg = segments[i];
+    const segments: PreparedSegment[] = new Array(raw.segments.length);
+    for (let i = 0; i < raw.segments.length; i++) {
+      const seg = raw.segments[i];
       const padX = EPS * Math.abs(seg.b.x - seg.a.x) + 1e-9;
       const padY = EPS * Math.abs(seg.b.y - seg.a.y) + 1e-9;
-      const sMinX = Math.min(seg.a.x, seg.b.x) - padX;
-      const sMaxX = Math.max(seg.a.x, seg.b.x) + padX;
-      const sMinY = Math.min(seg.a.y, seg.b.y) - padY;
-      const sMaxY = Math.max(seg.a.y, seg.b.y) + padY;
-      preparedSegments[i] = { a: seg.a, b: seg.b, minX: sMinX, maxX: sMaxX, minY: sMinY, maxY: sMaxY };
-      if (sMinX < minX) minX = sMinX;
-      if (sMaxX > maxX) maxX = sMaxX;
-      if (sMinY < minY) minY = sMinY;
-      if (sMaxY > maxY) maxY = sMaxY;
+      const minX = (seg.a.x <= seg.b.x ? seg.a.x : seg.b.x) - padX;
+      const maxX = (seg.a.x >= seg.b.x ? seg.a.x : seg.b.x) + padX;
+      const minY = (seg.a.y <= seg.b.y ? seg.a.y : seg.b.y) - padY;
+      const maxY = (seg.a.y >= seg.b.y ? seg.a.y : seg.b.y) + padY;
+      segments[i] = { a: seg.a, b: seg.b, minX, maxX, minY, maxY };
+      if (minX < bMinX) bMinX = minX;
+      if (maxX > bMaxX) bMaxX = maxX;
+      if (minY < bMinY) bMinY = minY;
+      if (maxY > bMaxY) bMaxY = maxY;
     }
 
-    const preparedCircles: PreparedCircle[] = new Array(circles.length);
-    for (let i = 0; i < circles.length; i++) {
-      const ci = circles[i];
-      const pad = ci.r + EPS;
-      const cMinX = ci.cx - pad;
-      const cMaxX = ci.cx + pad;
-      const cMinY = ci.cy - pad;
-      const cMaxY = ci.cy + pad;
-      preparedCircles[i] = { cx: ci.cx, cy: ci.cy, r: ci.r, minX: cMinX, maxX: cMaxX, minY: cMinY, maxY: cMaxY };
-      if (cMinX < minX) minX = cMinX;
-      if (cMaxX > maxX) maxX = cMaxX;
-      if (cMinY < minY) minY = cMinY;
-      if (cMaxY > maxY) maxY = cMaxY;
+    const circles: PreparedCircle[] = new Array(raw.circles.length);
+    for (let i = 0; i < raw.circles.length; i++) {
+      const ci = raw.circles[i];
+      const rPad = Math.abs(ci.r) + EPS;
+      const minX = ci.cx - rPad;
+      const maxX = ci.cx + rPad;
+      const minY = ci.cy - rPad;
+      const maxY = ci.cy + rPad;
+      circles[i] = { cx: ci.cx, cy: ci.cy, r: ci.r, minX, maxX, minY, maxY };
+      if (minX < bMinX) bMinX = minX;
+      if (maxX > bMaxX) bMaxX = maxX;
+      if (minY < bMinY) bMinY = minY;
+      if (maxY > bMaxY) bMaxY = maxY;
     }
 
-    const preparedArcs: PreparedArc[] = new Array(arcs.length);
-    for (let i = 0; i < arcs.length; i++) {
-      const ar = arcs[i];
-      const pad = ar.r + EPS;
-      const aMinX = ar.cx - pad;
-      const aMaxX = ar.cx + pad;
-      const aMinY = ar.cy - pad;
-      const aMaxY = ar.cy + pad;
-      preparedArcs[i] = {
-        cx: ar.cx, cy: ar.cy, r: ar.r, startAngle: ar.startAngle, endAngle: ar.endAngle,
-        minX: aMinX, maxX: aMaxX, minY: aMinY, maxY: aMaxY,
-      };
-      if (aMinX < minX) minX = aMinX;
-      if (aMaxX > maxX) maxX = aMaxX;
-      if (aMinY < minY) minY = aMinY;
-      if (aMaxY > maxY) maxY = aMaxY;
+    const arcs: PreparedArc[] = new Array(raw.arcs.length);
+    for (let i = 0; i < raw.arcs.length; i++) {
+      const ar = raw.arcs[i];
+      const rPad = Math.abs(ar.r) + EPS;
+      const minX = ar.cx - rPad;
+      const maxX = ar.cx + rPad;
+      const minY = ar.cy - rPad;
+      const maxY = ar.cy + rPad;
+      arcs[i] = { cx: ar.cx, cy: ar.cy, r: ar.r, startAngle: ar.startAngle, endAngle: ar.endAngle, minX, maxX, minY, maxY };
+      if (minX < bMinX) bMinX = minX;
+      if (maxX > bMaxX) bMaxX = maxX;
+      if (minY < bMinY) bMinY = minY;
+      if (maxY > bMaxY) bMaxY = maxY;
     }
 
-    if (preparedSegments.length > 0 || preparedCircles.length > 0 || preparedArcs.length > 0) {
-      prepared.push({ minX, maxX, minY, maxY, segments: preparedSegments, circles: preparedCircles, arcs: preparedArcs });
-    }
+    prepared.push({ segments, circles, arcs, minX: bMinX, maxX: bMaxX, minY: bMinY, maxY: bMaxY });
   }
   return prepared;
 }
 
-function collectLineBoundaryHitsPrepared(
-  p1: Point2D,
-  p2: Point2D,
-  preparedBoundaries: readonly PreparedBoundary[],
-  finiteSegmentOnly: boolean,
-) {
-  const hits: Array<{ point: Point2D; t: number }> = [];
-  const tMinX = finiteSegmentOnly ? Math.min(p1.x, p2.x) - 1e-9 : Number.NEGATIVE_INFINITY;
-  const tMaxX = finiteSegmentOnly ? Math.max(p1.x, p2.x) + 1e-9 : Number.POSITIVE_INFINITY;
-  const tMinY = finiteSegmentOnly ? Math.min(p1.y, p2.y) - 1e-9 : Number.NEGATIVE_INFINITY;
-  const tMaxY = finiteSegmentOnly ? Math.max(p1.y, p2.y) + 1e-9 : Number.POSITIVE_INFINITY;
+function collectSegmentBoundaryHits(p1: Point2D, p2: Point2D, boundaries: readonly PreparedBoundary[]) {
+  const segMinX = p1.x <= p2.x ? p1.x : p2.x;
+  const segMaxX = p1.x >= p2.x ? p1.x : p2.x;
+  const segMinY = p1.y <= p2.y ? p1.y : p2.y;
+  const segMaxY = p1.y >= p2.y ? p1.y : p2.y;
 
-  for (let b = 0; b < preparedBoundaries.length; b++) {
-    const boundary = preparedBoundaries[b];
-    if (finiteSegmentOnly && (boundary.maxX < tMinX || boundary.minX > tMaxX || boundary.maxY < tMinY || boundary.minY > tMaxY)) {
+  const hits: Array<{ point: Point2D; t: number }> = [];
+  for (const boundary of boundaries) {
+    if (segMaxX < boundary.minX || segMinX > boundary.maxX || segMaxY < boundary.minY || segMinY > boundary.maxY) {
       continue;
     }
-    const { segments, circles, arcs } = boundary;
-    for (let i = 0; i < segments.length; i++) {
-      const seg = segments[i];
-      if (finiteSegmentOnly && (seg.maxX < tMinX || seg.minX > tMaxX || seg.maxY < tMinY || seg.minY > tMaxY)) {
-        continue;
-      }
+    for (const seg of boundary.segments) {
+      if (segMaxX < seg.minX || segMinX > seg.maxX || segMaxY < seg.minY || segMinY > seg.maxY) continue;
       const hit = segmentIntersection(p1, p2, seg.a, seg.b);
       if (hit && hit.u >= -EPS && hit.u <= 1 + EPS) hits.push({ point: hit.point, t: hit.t });
     }
-    for (let i = 0; i < circles.length; i++) {
-      const ci = circles[i];
-      if (finiteSegmentOnly && (ci.maxX < tMinX || ci.minX > tMaxX || ci.maxY < tMinY || ci.minY > tMaxY)) {
-        continue;
-      }
+    for (const ci of boundary.circles) {
+      if (segMaxX < ci.minX || segMinX > ci.maxX || segMaxY < ci.minY || segMinY > ci.maxY) continue;
       hits.push(...lineCircleIntersections(p1, p2, ci.cx, ci.cy, ci.r));
     }
-    for (let i = 0; i < arcs.length; i++) {
-      const ar = arcs[i];
-      if (finiteSegmentOnly && (ar.maxX < tMinX || ar.minX > tMaxX || ar.maxY < tMinY || ar.minY > tMaxY)) {
-        continue;
-      }
+    for (const ar of boundary.arcs) {
+      if (segMaxX < ar.minX || segMinX > ar.maxX || segMaxY < ar.minY || segMinY > ar.maxY) continue;
       hits.push(...lineArcIntersections(p1, p2, ar.cx, ar.cy, ar.r, ar.startAngle, ar.endAngle));
     }
   }
+  if (hits.length === 0) return hits;
   hits.sort((a, b) => a.t - b.t);
-  return hits.filter((h, i) => i === 0 || Math.abs(h.t - hits[i - 1].t) > 1e-7);
+  return hits
+    .filter((h, i) => i === 0 || Math.abs(h.t - hits[i - 1].t) > 1e-7)
+    .filter((h) => h.t > EPS && h.t < 1 - EPS);
 }
 
-function collectLineBoundaryHits(p1: Point2D, p2: Point2D, boundaries: readonly Entity2D[], finiteSegmentOnly = false) {
-  return collectLineBoundaryHitsPrepared(p1, p2, prepareBoundaries(boundaries), finiteSegmentOnly);
+function collectLineBoundaryHits(p1: Point2D, p2: Point2D, boundaries: readonly PreparedBoundary[]) {
+  const hits: Array<{ point: Point2D; t: number }> = [];
+  for (const boundary of boundaries) {
+    for (const seg of boundary.segments) {
+      const hit = segmentIntersection(p1, p2, seg.a, seg.b);
+      if (hit && hit.u >= -EPS && hit.u <= 1 + EPS) hits.push({ point: hit.point, t: hit.t });
+    }
+    for (const ci of boundary.circles) hits.push(...lineCircleIntersections(p1, p2, ci.cx, ci.cy, ci.r));
+    for (const ar of boundary.arcs) hits.push(...lineArcIntersections(p1, p2, ar.cx, ar.cy, ar.r, ar.startAngle, ar.endAngle));
+  }
+  hits.sort((a, b) => a.t - b.t);
+  return hits.filter((h, i) => i === 0 || Math.abs(h.t - hits[i - 1].t) > 1e-7);
 }
 
 function collectCircleBoundaryPoints(cx: number, cy: number, r: number, boundaries: readonly Entity2D[]): Point2D[] {
@@ -336,7 +326,8 @@ export function registerAdvanced2dTools(server: McpServer, session: CadSession):
 
       if (entity.type === "line") {
         const [p1, p2] = [point(entity.coords[0], entity.coords[1]), point(entity.coords[2], entity.coords[3])];
-        const hits = collectLineBoundaryHits(p1, p2, cutters, true).filter((h) => h.t > EPS && h.t < 1 - EPS);
+        const preparedCutters = prepareBoundaries(cutters);
+        const hits = collectSegmentBoundaryHits(p1, p2, preparedCutters);
         if (hits.length === 0) return { success: false, error: "No intersection found between line and cutting entities" };
         const trimStart = pick_point !== undefined && projectParamOnSegment(p1, p2, pick_point) <= hits[0].t;
         const trimPoint = trimStart ? hits[0].point : hits[hits.length - 1].point;
@@ -379,7 +370,7 @@ export function registerAdvanced2dTools(server: McpServer, session: CadSession):
         if (pts.length < 2) return { success: false, error: "Entity has insufficient vertices" };
         const preparedCutters = prepareBoundaries(cutters);
         for (let i = pts.length - 2; i >= 0; i--) {
-          const hits = collectLineBoundaryHitsPrepared(pts[i], pts[i + 1], preparedCutters, true).filter((h) => h.t > EPS && h.t < 1 - EPS);
+          const hits = collectSegmentBoundaryHits(pts[i], pts[i + 1], preparedCutters);
           if (hits.length > 0) {
             const cutPoint = hits[hits.length - 1].point;
             const newCoords = coordsFromPoints([...pts.slice(0, i + 1), cutPoint]);
@@ -412,7 +403,8 @@ export function registerAdvanced2dTools(server: McpServer, session: CadSession):
 
       if (entity.type === "line") {
         const [p1, p2] = [point(entity.coords[0], entity.coords[1]), point(entity.coords[2], entity.coords[3])];
-        const hits = collectLineBoundaryHits(p1, p2, boundaries);
+        const preparedBoundaries = prepareBoundaries(boundaries);
+        const hits = collectLineBoundaryHits(p1, p2, preparedBoundaries);
         const [fwd, bwd] = [hits.filter((h) => h.t > 1 + EPS), hits.filter((h) => h.t < -EPS)];
         if (fwd.length === 0 && bwd.length === 0) return { success: false, error: "No boundary intersection found along extension path" };
         const preferStart = pick_point !== undefined && projectParamOnSegment(p1, p2, pick_point) < 0.5;
@@ -437,8 +429,8 @@ export function registerAdvanced2dTools(server: McpServer, session: CadSession):
         const pts = pointsFromCoords(entity.coords);
         if (pts.length < 2) return { success: false, error: "Polyline has insufficient vertices" };
         const preparedBoundaries = prepareBoundaries(boundaries);
-        const fwd = collectLineBoundaryHitsPrepared(pts[pts.length - 2], pts[pts.length - 1], preparedBoundaries, false).filter((h) => h.t > 1 + EPS);
-        const bwd = fwd.length === 0 ? collectLineBoundaryHitsPrepared(pts[0], pts[1], preparedBoundaries, false).filter((h) => h.t < -EPS) : [];
+        const fwd = collectLineBoundaryHits(pts[pts.length - 2], pts[pts.length - 1], preparedBoundaries).filter((h) => h.t > 1 + EPS);
+        const bwd = fwd.length === 0 ? collectLineBoundaryHits(pts[0], pts[1], preparedBoundaries).filter((h) => h.t < -EPS) : [];
         if (fwd.length === 0 && bwd.length === 0) return { success: false, error: "No boundary intersection found along polyline extension path" };
         const extPoint = fwd.length > 0 ? fwd[0].point : bwd[bwd.length - 1].point;
         const newCoords = coordsFromPoints(fwd.length > 0 ? [...pts.slice(0, -1), extPoint] : [extPoint, ...pts.slice(1)]);

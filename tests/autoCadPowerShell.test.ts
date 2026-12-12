@@ -262,3 +262,111 @@ test("PowerShell entities action avoids redundant COM property reads across filt
     "10:ObjectName", "11:ObjectName", "11:Handle", "11:Layer", "12:ObjectName", "13:ObjectName", "14:ObjectName",
   ]);
 });
+
+test("Find-AutoCadAppsWithRegistry deduplicates same HWND before Get-Process and Visible probes", windowsOnly, async () => {
+  const generated = buildAutoCadScript({ action: "status", params: {}, target: null });
+  const dedupeProbe = String.raw`
+  Add-Type -AssemblyName System.Windows.Forms
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+
+[ComVisible(true)]
+public class CountingMockDoc {
+  public object Application { get; set; }
+}
+
+[ComVisible(true)]
+public class CountingMockApp {
+  public long HWND { get; set; }
+  public int VisibleReads { get; private set; }
+  public bool Visible { get { VisibleReads++; return true; } }
+}
+
+public static class DedupeRotRegistrar {
+  [DllImport("ole32.dll")]
+  private static extern int GetRunningObjectTable(uint reserved, out IRunningObjectTable pprot);
+  [DllImport("ole32.dll")]
+  private static extern int CreateItemMoniker([MarshalAs(UnmanagedType.LPWStr)] string delim, [MarshalAs(UnmanagedType.LPWStr)] string item, out IMoniker ppmk);
+  [DllImport("ole32.dll")]
+  private static extern int CreateFileMoniker([MarshalAs(UnmanagedType.LPWStr)] string pathName, out IMoniker ppmk);
+
+  public static int[] RegisterDuplicates(CountingMockApp app, string clsid) {
+    IRunningObjectTable rot;
+    if (GetRunningObjectTable(0, out rot) != 0 || rot == null) throw new Exception("No ROT");
+    var d1 = new CountingMockDoc { Application = app };
+    var d2 = new CountingMockDoc { Application = app };
+    IMoniker mkClsid, mkDoc1, mkDoc2;
+    CreateItemMoniker("!", clsid, out mkClsid);
+    CreateFileMoniker(@"C:\fake-dedupe\first.dwg", out mkDoc1);
+    CreateFileMoniker(@"C:\fake-dedupe\second.dwg", out mkDoc2);
+    int c1 = rot.Register(1, app, mkClsid);
+    int c2 = rot.Register(1, d1, mkDoc1);
+    int c3 = rot.Register(1, d2, mkDoc2);
+    Marshal.ReleaseComObject(mkClsid);
+    Marshal.ReleaseComObject(mkDoc1);
+    Marshal.ReleaseComObject(mkDoc2);
+    Marshal.ReleaseComObject(rot);
+    return new int[] { c1, c2, c3 };
+  }
+
+  public static void Revoke(int[] cookies) {
+    IRunningObjectTable rot;
+    if (GetRunningObjectTable(0, out rot) != 0 || rot == null) return;
+    foreach (int c in cookies) { try { rot.Revoke(c); } catch {} }
+    Marshal.ReleaseComObject(rot);
+  }
+}
+'@
+  $script:getProcessCalls = 0
+  function Get-Process {
+    param([int]$Id, [string[]]$Name, [string]$ErrorAction)
+    $script:getProcessCalls += 1
+    Microsoft.PowerShell.Management\Get-Process @PSBoundParameters
+  }
+  $form = New-Object System.Windows.Forms.Form
+  $form.ShowInTaskbar = $false
+  $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+  $realHwnd = $form.Handle.ToInt64()
+  $clsid = '{4B9D20D1-7A60-476F-B649-5607B56F9F11}'
+  $mockApp = New-Object CountingMockApp
+  $mockApp.HWND = $realHwnd
+  $cookies = [DedupeRotRegistrar]::RegisterDuplicates($mockApp, $clsid)
+  try {
+    $probe = Find-AutoCadAppsWithRegistry @{ progIds = @(); clsids = @($clsid) }
+    ConvertTo-Json -InputObject @{
+      appCount = $probe.apps.Count
+      rotFoundCount = $script:rotFoundCount
+      getProcessCalls = $script:getProcessCalls
+      visibleReads = $mockApp.VisibleReads
+    } -Compress
+  } finally {
+    [DedupeRotRegistrar]::Revoke($cookies)
+    $form.Dispose()
+  }
+  exit 0
+`;
+  const script = generated.replace("  $apps = Get-AutoCadApps", dedupeProbe);
+  const directory = await mkdtemp(path.join(tmpdir(), "cad-mcp-powershell-dedupe-"));
+  const scriptPath = path.join(directory, "dedupe.ps1");
+  try {
+    await writeFile(scriptPath, "\uFEFF" + script, "utf8");
+    const { stdout } = await execFileAsync("powershell.exe", [
+      "-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
+      "-ExecutionPolicy", "Bypass", "-File", scriptPath,
+    ], { windowsHide: true, timeout: 15000, maxBuffer: 1024 * 1024, encoding: "utf8" });
+    const res = JSON.parse(stdout.replace(/^\uFEFF/, "").trim()) as {
+      appCount: number;
+      rotFoundCount: number;
+      getProcessCalls: number;
+      visibleReads: number;
+    };
+    assert.equal(res.appCount, 1);
+    assert.ok(res.rotFoundCount >= 3, `expected >= 3 duplicate ROT hits, got ${res.rotFoundCount}`);
+    assert.equal(res.getProcessCalls, 1, "Get-Process must be called only once per unique HWND");
+    assert.equal(res.visibleReads, 1, "Visible probe must be called only once per unique HWND");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

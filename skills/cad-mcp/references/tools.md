@@ -13,6 +13,8 @@
 - Layers: `create_layer`, `list_layers`, `get_layer_list`, `delete_layer`, `rename_layer`, `set_layer_visible`, `set_layer_locked`, `set_layer_color`
 - Preview: `render_preview_svg`, `render_preview`
 
+`render_preview`, `cad://preview/current`, and inline `render_preview_svg` cap the source SVG at 4 MiB of UTF-8. Filter `entity_ids` for a smaller preview or use `render_preview_svg` with `path` for a disk-only export.
+
 ## Query, Measurement, And Modification
 
 - Query: `get_entity_type`, `find_entities_by_layer`, `find_entities_in_region`, `find_entities_by_property`, `get_bounding_box`, `get_curve_length`
@@ -51,6 +53,8 @@
 `register_crs_definition` accepts positive EPSG numbers (with or without the `EPSG:` prefix) and qualified identifiers such as `CUSTOM:LOCAL_GRID`. Reprojection still accepts full proj4 definitions as inputs.
 
 `render_raster_layer_png` defaults to at most 1024 pixels per side and allows a maximum of 4096 pixels per side and 16,777,216 output pixels. Each GeoTIFF operation reads at most 128 MiB from disk, including metadata. Before decoding a preview, the reader checks the encoded ranges for all selected blocks, limits the combined estimated decoded block and native window storage to 128 MiB, and allows up to 16,384 block and band combinations. Crop or downsample larger GeoTIFFs before previewing them.
+
+`import_shapefile` applies the `CAD_MCP_MAX_READ_BYTES` limit (64 MiB by default) to the combined bytes of the `.shp` and any `.dbf` sidecar. Text export tools cap inline content at 8 MiB, including Base64 expansion. With `encoding: "both"`, the limit includes both representations. For larger exports, use a tool that accepts `path` and leave `include_content` unset.
 
 Polygon area tools allow up to one million candidate edge pairs per ring during self-intersection checks.
 
