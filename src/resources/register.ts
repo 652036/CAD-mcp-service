@@ -1,4 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { assertPreviewSvgSize } from "../core/Renderer.js";
 import type { CadSession } from "../session/index.js";
 import { DEFAULT_LAYER } from "../utils/common.js";
 import {
@@ -79,15 +80,17 @@ export function registerResources(server: McpServer, session: CadSession): void 
       }
       const visualStyle = session.parametricEngine.getParameter("visual_style")?.value;
       const viewStandard = session.parametricEngine.getParameter("view_standard")?.value;
+      const svg = session.renderer.renderSvg(visibleEntities(session), {
+        layerColors,
+        visualStyle: typeof visualStyle === "string" ? visualStyle : undefined,
+        viewStandard: typeof viewStandard === "string" ? viewStandard : undefined,
+      });
+      assertPreviewSvgSize(svg);
       return {
         contents: [{
           uri: uri.href,
           mimeType: "image/svg+xml",
-          text: session.renderer.renderSvg(visibleEntities(session), {
-            layerColors,
-            visualStyle: typeof visualStyle === "string" ? visualStyle : undefined,
-            viewStandard: typeof viewStandard === "string" ? viewStandard : undefined,
-          }),
+          text: svg,
         }],
       };
     },
