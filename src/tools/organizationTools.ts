@@ -3,13 +3,12 @@ import { z } from "zod";
 import type { SceneGraph } from "../core/SceneGraph.js";
 import type { Entity, Entity2D, NewEntity, NewEntity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { assertLayerUnlocked, createPointSchema, DEFAULT_LAYER, isUnsafePropertyKey, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, createPoint3dSchema, createPointSchema, DEFAULT_LAYER, isUnsafePropertyKey, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { mcpJson, type ToolPayload } from "./mcpJson.js";
 import { rotateEntity2D, translateEntity2D } from "./modify2dTools.js";
 
 const reqId = (desc: string) => z.string().min(1).describe(desc);
-const createPoint3dSchema = (desc: string) => z.object({ x: z.number(), y: z.number(), z: z.number().optional() }).describe(desc);
 
 function scaleEntity2DOrigin(entity: Entity2D, s: number): NewEntity2D {
   const { id: _id, ...base } = entity;
@@ -167,9 +166,9 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
         entities: z.array(z.string().min(1)).min(1).optional().describe("Optional replacement entity IDs for the block."),
         base_point: createPoint3dSchema("Optional updated block base point ({x, y, z?}).").optional(),
         attributes: z.array(z.object({
-          tag: z.string().min(1),
-          prompt: z.string().min(1),
-          default_value: z.string(),
+          tag: z.string().min(1).describe("Attribute tag identifier."),
+          prompt: z.string().min(1).describe("User prompt label for the attribute."),
+          default_value: z.string().describe("Default string value for the attribute."),
         })).optional().describe("Optional replacement attribute definitions."),
       },
     },

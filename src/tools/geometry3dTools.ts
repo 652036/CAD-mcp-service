@@ -157,7 +157,12 @@ export function registerGeometry3dTools(server: McpServer, session: CadSession):
     "Create a 3D revolved solid from a 2D profile around a 2D axis line.",
     {
       profile_id: z.string().min(1).describe("Entity ID of the 2D profile to revolve."),
-      axis: z.object({ x1: z.number(), y1: z.number(), x2: z.number(), y2: z.number() }).describe("2D revolution axis segment ({x1, y1, x2, y2})."),
+      axis: z.object({
+        x1: z.number().describe("Axis start point X coordinate."),
+        y1: z.number().describe("Axis start point Y coordinate."),
+        x2: z.number().describe("Axis end point X coordinate."),
+        y2: z.number().describe("Axis end point Y coordinate."),
+      }).describe("2D revolution axis segment ({x1, y1, x2, y2})."),
       angle: z.number().positive().optional().describe("Revolution angle in radians (default 2π)."),
       ...commonOpts(),
     },

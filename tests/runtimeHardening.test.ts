@@ -8,10 +8,17 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import shpwrite from "shp-write";
-import { MAX_PREVIEW_SVG_BYTES, Renderer } from "../src/core/Renderer.js";
+import { MAX_PREVIEW_PNG_BYTES, MAX_PREVIEW_SVG_BYTES, Renderer } from "../src/core/Renderer.js";
+import { DEFAULT_RESOURCE_ENTITY_LIMIT } from "../src/resources/register.js";
 import { createCadMcpServer } from "../src/server/CadMcpServer.js";
 import { runConverter } from "../src/tools/ioTools.js";
-import { readFileBounded, readTextFileBounded } from "../src/utils/boundedRead.js";
+import {
+  assertInlineByteLimit,
+  decodeInlineBinaryBounded,
+  decodeInlineTextBounded,
+  readFileBounded,
+  readTextFileBounded,
+} from "../src/utils/boundedRead.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -469,6 +476,310 @@ test("oversized inline SVG export does not overwrite the destination and can be 
       assert.equal(result.payload.data.byte_length, Buffer.byteLength(largeSvg));
       assert.equal(result.payload.data.svg, undefined);
       assert.equal(await readFile(destination, "utf8"), largeSvg);
+    });
+  } finally {
+    if (prevRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevRoot;
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("cold cad://project/current returns in < 20 ms without initializing OCCT WASM", async () => {
+  const repoRoot = path.resolve(process.cwd());
+  const script = `
+    import { performance } from "node:perf_hooks";
+    import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+    import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+    import { createCadMcpServer } from "./dist/server/CadMcpServer.js";
+    import { getLoadedOcctModuleSync } from "./dist/core/OpenCascadeAdapter.js";
+
+    const server = await createCadMcpServer();
+    const client = new Client({ name: "cold-resource-probe", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await server.connect(st);
+    await client.connect(ct);
+
+    const t0 = performance.now();
+    const res = await client.readResource({ uri: "cad://project/current" });
+    const elapsedMs = performance.now() - t0;
+    const payload = JSON.parse(res.contents[0].text);
+    const loadedSync = getLoadedOcctModuleSync();
+
+    await client.close();
+    await server.close();
+    process.stdout.write(JSON.stringify({ elapsedMs, payload, occtLoaded: loadedSync !== null }));
+  `;
+
+  const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: repoRoot,
+    timeout: 15_000,
+  });
+
+  const parsed = JSON.parse(stdout) as {
+    elapsedMs: number;
+    payload: { geometryBackend: { available: boolean; backend: string; reason?: string } };
+    occtLoaded: boolean;
+  };
+
+  assert.equal(parsed.occtLoaded, false, "cad://project/current must not initialize OCCT WASM");
+  assert.equal(parsed.payload.geometryBackend.available, false);
+  assert.equal(parsed.payload.geometryBackend.backend, "mock");
+  assert.match(parsed.payload.geometryBackend.reason ?? "", /not initialized/i);
+  assert.ok(parsed.elapsedMs < 20, `Expected cold cad://project/current < 20 ms, got ${parsed.elapsedMs.toFixed(2)} ms`);
+});
+
+test("query tools and list_entities_by_domain_kind support limit/offset pagination with aligned entity_ids", async () => {
+  await withConnectedClient(async (client) => {
+    await client.callTool({ name: "create_layer", arguments: { name: "SURVEY" } });
+    for (let i = 0; i < 7; i++) {
+      await client.callTool({
+        name: "create_sampling_point",
+        arguments: { x: i * 10, y: 5, label: `S${i}`, layer: "SURVEY", attributes: { group: "batch-a" } },
+      });
+    }
+
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["find_entities_by_layer", { layer_name: "SURVEY" }],
+      ["find_entities_in_region", { x1: -10, y1: -10, x2: 100, y2: 100 }],
+      ["find_entities_by_property", { property: "group", value: "batch-a" }],
+      ["list_entities_by_domain_kind", { kind: "sampling_point" }],
+    ];
+
+    for (const [toolName, baseArgs] of cases) {
+      const page1 = parseToolResult(await client.callTool({
+        name: toolName,
+        arguments: { ...baseArgs, limit: 3, offset: 0 },
+      }));
+      assert.equal(page1.isError, undefined, `${toolName} page1 should succeed`);
+      assert.equal(page1.payload.success, true);
+      assert.equal(page1.payload.data.entities.length, 3);
+      assert.equal(page1.payload.entity_ids.length, 3);
+      assert.deepEqual(page1.payload.entity_ids, page1.payload.data.entities.map((e: { id: string }) => e.id));
+      assert.equal(page1.payload.data.count, 3);
+      assert.equal(page1.payload.data.total_count, 7);
+      assert.equal(page1.payload.data.offset, 0);
+      assert.equal(page1.payload.data.limit, 3);
+      assert.equal(page1.payload.data.has_more, true);
+
+      const page3 = parseToolResult(await client.callTool({
+        name: toolName,
+        arguments: { ...baseArgs, limit: 3, offset: 6 },
+      }));
+      assert.equal(page3.payload.success, true);
+      assert.equal(page3.payload.data.entities.length, 1);
+      assert.equal(page3.payload.entity_ids.length, 1);
+      assert.equal(page3.payload.data.count, 1);
+      assert.equal(page3.payload.data.total_count, 7);
+      assert.equal(page3.payload.data.offset, 6);
+      assert.equal(page3.payload.data.limit, 3);
+      assert.equal(page3.payload.data.has_more, false);
+
+      const invalid = await client.callTool({
+        name: toolName,
+        arguments: { ...baseArgs, limit: 1001 },
+      });
+      assert.equal(invalid.isError, true, `${toolName} should reject limit > 1000`);
+    }
+  });
+});
+
+test("entity list resources return arrays within cap and truncated summary objects above cap", async () => {
+  await withConnectedClient(async (client) => {
+    // Under cap: returns plain JSON array
+    await client.callTool({ name: "create_sampling_point", arguments: { x: 0, y: 0, label: "P0" } });
+    await client.callTool({
+      name: "create_profile_line",
+      arguments: { points: [{ x: 0, y: 0 }, { x: 10, y: 10 }], name: "L0" },
+    });
+
+    for (const uri of ["cad://entities/list", "cad://domain/sampling_points", "cad://domain/profile_lines"]) {
+      const res = await client.readResource({ uri });
+      const parsed = JSON.parse((res.contents[0] as { text: string }).text);
+      assert.ok(Array.isArray(parsed), `${uri} should return a JSON array when under cap`);
+    }
+
+    // Over cap (> 200): populate 205 sampling points and 205 profile lines
+    for (let i = 1; i < DEFAULT_RESOURCE_ENTITY_LIMIT + 5; i++) {
+      await client.callTool({ name: "create_sampling_point", arguments: { x: i, y: 0, label: `P${i}` } });
+      await client.callTool({
+        name: "create_profile_line",
+        arguments: { points: [{ x: i, y: 0 }, { x: i, y: 10 }], name: `L${i}` },
+      });
+    }
+
+    const expectedTotals: Array<[string, number]> = [
+      ["cad://entities/list", (DEFAULT_RESOURCE_ENTITY_LIMIT + 5) * 2],
+      ["cad://domain/sampling_points", DEFAULT_RESOURCE_ENTITY_LIMIT + 5],
+      ["cad://domain/profile_lines", DEFAULT_RESOURCE_ENTITY_LIMIT + 5],
+    ];
+
+    for (const [uri, expectedTotal] of expectedTotals) {
+      const res = await client.readResource({ uri });
+      const parsed = JSON.parse((res.contents[0] as { text: string }).text) as {
+        entities: unknown[];
+        count: number;
+        total_count: number;
+        truncated: boolean;
+        limit: number;
+      };
+      assert.equal(Array.isArray(parsed), false, `${uri} should return a structured object when capped`);
+      assert.equal(parsed.entities.length, DEFAULT_RESOURCE_ENTITY_LIMIT);
+      assert.equal(parsed.count, DEFAULT_RESOURCE_ENTITY_LIMIT);
+      assert.equal(parsed.total_count, expectedTotal);
+      assert.equal(parsed.truncated, true);
+      assert.equal(parsed.limit, DEFAULT_RESOURCE_ENTITY_LIMIT);
+    }
+  });
+});
+
+test("inline byte-limit helpers and all inline import tools enforce CAD_MCP_MAX_READ_BYTES", async () => {
+  assert.equal(assertInlineByteLimit("hello", { maxBytes: 10 }), 5);
+  assert.throws(() => assertInlineByteLimit("x".repeat(11), { maxBytes: 10 }), /exceeds maximum allowed read limit/i);
+
+  assert.equal(decodeInlineTextBounded("hello", { maxBytes: 10 }), "hello");
+  assert.equal(
+    decodeInlineTextBounded(Buffer.from("hello", "utf8").toString("base64"), { encoding: "base64", maxBytes: 16 }),
+    "hello",
+  );
+  assert.throws(
+    () => decodeInlineTextBounded(Buffer.from("x".repeat(32), "utf8").toString("base64"), { encoding: "base64", maxBytes: 16 }),
+    /exceeds maximum allowed read limit/i,
+  );
+  assert.equal(
+    decodeInlineBinaryBounded(Buffer.from("abc", "utf8").toString("base64"), { encoding: "base64", maxBytes: 16 }).toString("utf8"),
+    "abc",
+  );
+  assert.throws(
+    () => decodeInlineBinaryBounded(Buffer.from("x".repeat(32), "utf8").toString("base64"), { encoding: "base64", maxBytes: 16 }),
+    /exceeds maximum allowed read limit/i,
+  );
+
+  const prevMax = process.env.CAD_MCP_MAX_READ_BYTES;
+  process.env.CAD_MCP_MAX_READ_BYTES = "64";
+  try {
+    const oversizedUtf8 = "A".repeat(128);
+    const oversizedBase64 = Buffer.from("B".repeat(128), "utf8").toString("base64");
+
+    await withConnectedClient(async (client) => {
+      const utf8AndBase64Tools = [
+        "import_dxf",
+        "import_csv_points",
+        "import_geojson",
+        "import_step",
+        "import_iges",
+        "import_obj",
+        "import_svg",
+        "import_stl",
+        "import_pdf_as_underlay",
+      ];
+
+      for (const toolName of utf8AndBase64Tools) {
+        const utf8Res = parseToolResult(await client.callTool({
+          name: toolName,
+          arguments: { content: oversizedUtf8, encoding: "utf8" },
+        }));
+        assert.equal(utf8Res.isError, true, `${toolName} (utf8) must reject oversized inline content`);
+        assert.equal(utf8Res.payload.success, false);
+        assert.match(utf8Res.payload.error, /exceeds maximum allowed read limit/i);
+
+        const b64Res = parseToolResult(await client.callTool({
+          name: toolName,
+          arguments: { content: oversizedBase64, encoding: "base64" },
+        }));
+        assert.equal(b64Res.isError, true, `${toolName} (base64) must reject oversized inline content`);
+        assert.equal(b64Res.payload.success, false);
+        assert.match(b64Res.payload.error, /exceeds maximum allowed read limit/i);
+      }
+
+      // import_dwg rejects oversized base64 content before invoking converter
+      const dwgRes = parseToolResult(await client.callTool({
+        name: "import_dwg",
+        arguments: { content: oversizedBase64, encoding: "base64" },
+      }));
+      assert.equal(dwgRes.isError, true, "import_dwg must reject oversized inline base64 content");
+      assert.equal(dwgRes.payload.success, false);
+      assert.match(dwgRes.payload.error, /exceeds maximum allowed read limit/i);
+    });
+  } finally {
+    if (prevMax === undefined) delete process.env.CAD_MCP_MAX_READ_BYTES;
+    else process.env.CAD_MCP_MAX_READ_BYTES = prevMax;
+  }
+});
+
+test("render_preview enforces MAX_PREVIEW_PNG_BYTES and supports path / include_content disk export", async (t) => {
+  const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-png-preview-test-")));
+  const prevRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
+  try {
+    // Direct Renderer.renderImagePreview enforces maxPngBytes
+    const renderer = new Renderer();
+    await assert.rejects(
+      () => renderer.renderImagePreview([], 64, 64, { maxPngBytes: 1 }),
+      /MAX_PREVIEW_PNG_BYTES|exceeds inline limit/i,
+    );
+
+    await withConnectedClient(async (client) => {
+      await client.callTool({ name: "create_line", arguments: { x1: 0, y1: 0, x2: 100, y2: 50 } });
+
+      // Disk-only default when path is supplied
+      const outPng = path.join(tmpDir, "preview.png");
+      const diskOnly = parseToolResult(await client.callTool({
+        name: "render_preview",
+        arguments: { width: 128, height: 128, path: outPng },
+      }));
+      assert.equal(diskOnly.isError, undefined);
+      assert.equal(diskOnly.payload.success, true);
+      assert.equal(diskOnly.payload.data.path, outPng);
+      assert.equal(diskOnly.payload.data.imageBase64, undefined);
+      const writtenPng = await readFile(outPng);
+      assert.equal(diskOnly.payload.data.byte_length, writtenPng.byteLength);
+      assert.ok(writtenPng.byteLength > 8);
+
+      // include_content: true returns imageBase64 alongside path
+      const withContent = parseToolResult(await client.callTool({
+        name: "render_preview",
+        arguments: { width: 128, height: 128, path: outPng, include_content: true },
+      }));
+      assert.equal(withContent.isError, undefined);
+      assert.equal(withContent.payload.success, true);
+      assert.equal(typeof withContent.payload.data.imageBase64, "string");
+      assert.equal(Buffer.from(withContent.payload.data.imageBase64, "base64").byteLength, writtenPng.byteLength);
+
+      // Oversized PNG (> MAX_PREVIEW_PNG_BYTES): rejected inline without overwriting destination, succeeds disk-only
+      const oversizedDest = path.join(tmpDir, "oversized.png");
+      await writeFile(oversizedDest, "sentinel");
+      const hugePng = Buffer.alloc(MAX_PREVIEW_PNG_BYTES + 1, 0x42);
+      t.mock.method(Renderer.prototype, "renderImagePreviewBuffer", async () => ({
+        mimeType: "image/png",
+        buffer: hugePng,
+      }));
+
+      const inlineFail = parseToolResult(await client.callTool({
+        name: "render_preview",
+        arguments: { width: 128, height: 128 },
+      }));
+      assert.equal(inlineFail.isError, true);
+      assert.equal(inlineFail.payload.success, false);
+      assert.match(inlineFail.payload.error, /exceeds inline limit/i);
+
+      const overwriteFail = parseToolResult(await client.callTool({
+        name: "render_preview",
+        arguments: { width: 128, height: 128, path: oversizedDest, include_content: true },
+      }));
+      assert.equal(overwriteFail.isError, true);
+      assert.equal(overwriteFail.payload.success, false);
+      assert.match(overwriteFail.payload.error, /exceeds inline limit/i);
+      assert.equal(await readFile(oversizedDest, "utf8"), "sentinel");
+
+      const diskOk = parseToolResult(await client.callTool({
+        name: "render_preview",
+        arguments: { width: 128, height: 128, path: oversizedDest },
+      }));
+      assert.equal(diskOk.isError, undefined);
+      assert.equal(diskOk.payload.success, true);
+      assert.equal(diskOk.payload.data.imageBase64, undefined);
+      assert.equal(diskOk.payload.data.byte_length, hugePng.byteLength);
+      assert.equal((await readFile(oversizedDest)).byteLength, hugePng.byteLength);
     });
   } finally {
     if (prevRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;

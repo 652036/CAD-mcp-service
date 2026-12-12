@@ -8,12 +8,16 @@ import type { Entity, EntityType } from "../core/types.js";
 import { importDxfToSceneData } from "../parsers/dxfImport.js";
 import { exportDxfSelection } from "../parsers/dxfWriter.js";
 import type { CadSession } from "../session/index.js";
-import { readTextFileBounded } from "../utils/boundedRead.js";
+import { decodeInlineTextBounded, readTextFileBounded } from "../utils/boundedRead.js";
 import {
   createLengthUnitSchema,
+  createPaginationSchema,
   createPointSchema,
   DEFAULT_LAYER,
+  DEFAULT_PAGE_LIMIT,
   ensureLayerForCreate,
+  MAX_PAGE_LIMIT,
+  paginateItems,
   toolError,
 } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
@@ -53,8 +57,8 @@ const ENTITY_TYPE_VALUES = [
   "text", "mtext", "leader", "multileader", "table", "dimension", "symbol", "viewport",
 ] as const satisfies readonly EntityType[];
 
-const LIST_ENTITIES_DEFAULT_LIMIT = 200;
-const LIST_ENTITIES_MAX_LIMIT = 1000;
+const LIST_ENTITIES_DEFAULT_LIMIT = DEFAULT_PAGE_LIMIT;
+const LIST_ENTITIES_MAX_LIMIT = MAX_PAGE_LIMIT;
 
 type EntityListFilter = { kind?: EntityType | EntityType[]; layer?: string; ids?: string[]; color?: string };
 const ENTITY_3D_TYPES = new Set<string>(["box", "sphere", "cylinder", "cone", "torus", "prism", "revolution", "boolean_result"]);
@@ -333,8 +337,7 @@ export function registerTools(server: McpServer, session: CadSession): void {
         filter: createEntityListFilterSchema(),
         include_3d: z.boolean().optional().describe("Include 3D solid entities even when filter does not specify a 3D kind."),
         include_hidden: z.boolean().optional().describe("Include entities on hidden layers (defaults to false)."),
-        limit: z.number().int().positive().max(LIST_ENTITIES_MAX_LIMIT).optional().describe(`Maximum number of entities to return per page (default ${LIST_ENTITIES_DEFAULT_LIMIT}, max ${LIST_ENTITIES_MAX_LIMIT}).`),
-        offset: z.number().int().nonnegative().optional().describe("Zero-based starting index into the matching entity list (default 0)."),
+        ...createPaginationSchema(LIST_ENTITIES_DEFAULT_LIMIT, LIST_ENTITIES_MAX_LIMIT),
       },
     },
     ({ filter: rawFilter, include_3d, include_hidden, limit, offset }) => run(() => {
@@ -343,14 +346,17 @@ export function registerTools(server: McpServer, session: CadSession): void {
       if (include_hidden !== true) base = filterVisibleEntities(sceneGraph, base);
       if (include_3d !== true && !filterRequests3d(filter)) base = base.filter(is2dEntity);
       const matched = filterEntities(base, filter);
-      const total_count = matched.length;
-      const off = offset ?? 0;
-      const lim = limit ?? LIST_ENTITIES_DEFAULT_LIMIT;
-      const entities = matched.slice(off, off + lim);
-      const has_more = off + entities.length < total_count;
+      const page = paginateItems(matched, { limit, offset, defaultLimit: LIST_ENTITIES_DEFAULT_LIMIT });
       return mcpJson({
         success: true,
-        data: { entities, count: entities.length, total_count, offset: off, limit: lim, has_more },
+        data: {
+          entities: page.items,
+          count: page.count,
+          total_count: page.total_count,
+          offset: page.offset,
+          limit: page.limit,
+          has_more: page.has_more,
+        },
       });
     }),
   );
@@ -439,10 +445,15 @@ export function registerTools(server: McpServer, session: CadSession): void {
       },
     },
     ({ content, path, encoding }) => run(async () => {
-      const safePath = !content && path ? await resolveAllowedReadPath(path) : undefined;
-      let text = content ?? (safePath ? await readTextFileBounded(safePath, { label: "DXF file" }) : undefined);
-      if (!text) return mcpJson({ success: false, error: "Either content or path must be provided" });
-      if (encoding === "base64") text = Buffer.from(text, "base64").toString("utf8");
+      let text: string;
+      if (content !== undefined) {
+        text = decodeInlineTextBounded(content, { encoding, label: "DXF inline content" });
+      } else if (path) {
+        const safePath = await resolveAllowedReadPath(path);
+        text = await readTextFileBounded(safePath, { label: "DXF file" });
+      } else {
+        return mcpJson({ success: false, error: "Either content or path must be provided" });
+      }
       const result = importDxfToSceneData(text);
       if (!result.success) {
         return mcpJson({ success: false, error: result.error ?? "DXF parse failed", data: { skippedTypes: result.skippedTypes } });

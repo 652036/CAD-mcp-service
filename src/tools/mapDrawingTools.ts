@@ -304,7 +304,12 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
     "add_coordinate_grid", "Add a coordinate grid using the provided extent and spacing.",
     {
       drawing_id: reqId("Target drawing ID."),
-      extent: z.object({ minX: z.number(), minY: z.number(), maxX: z.number(), maxY: z.number() }).optional().describe("Optional grid extent ({minX, minY, maxX, maxY}); defaults to project map extent."),
+      extent: z.object({
+        minX: z.number().describe("Minimum X bound of the grid extent."),
+        minY: z.number().describe("Minimum Y bound of the grid extent."),
+        maxX: z.number().describe("Maximum X bound of the grid extent."),
+        maxY: z.number().describe("Maximum Y bound of the grid extent."),
+      }).optional().describe("Optional grid extent ({minX, minY, maxX, maxY}); defaults to project map extent."),
       spacing: z.number().positive().describe("Grid line spacing along X and Y."),
       layer: optStr('Optional target layer name (default "map_layout").'),
     },

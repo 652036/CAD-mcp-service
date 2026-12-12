@@ -7,7 +7,7 @@ import { parseCsvPointsWithStats } from "../parsers/CsvParser.js";
 import { exportEntitiesToGeoJsonWithReport, parseGeoJsonToEntities } from "../parsers/GeoJsonParser.js";
 import { exportEntitiesToShapefileZipWithReport, parseShapefileToEntities } from "../parsers/ShapefileParser.js";
 import type { CadSession } from "../session/index.js";
-import { readTextFileBounded } from "../utils/boundedRead.js";
+import { decodeInlineTextBounded, readTextFileBounded } from "../utils/boundedRead.js";
 import { assertLayerUnlocked, createLengthUnitSchema, ensureLayerForCreate, fastClone, toolError } from "../utils/common.js";
 import { transformBetweenLocalAndWorld } from "../utils/crs.js";
 import { is2dEntity } from "../utils/entityKinds.js";
@@ -20,7 +20,7 @@ import { mcpJson } from "./mcpJson.js";
 async function loadInput(args: { content?: string; path?: string; encoding?: "utf8" | "base64" }): Promise<string> {
   if (args.path) return readTextFileBounded(await resolveAllowedReadPath(args.path), { label: "GIS input file" });
   if (!args.content) throw new Error("Either path or content is required");
-  return args.encoding === "base64" ? Buffer.from(args.content, "base64").toString("utf8") : args.content;
+  return decodeInlineTextBounded(args.content, { encoding: args.encoding, label: "GIS inline content" });
 }
 
 function scaleAndCommit(session: CadSession, raw: readonly NewEntity2D[], unitArg?: string, overrideLayer?: string): string[] {
