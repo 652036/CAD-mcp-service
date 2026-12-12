@@ -4,6 +4,7 @@ export const exportEncodingSchema = z.enum(["utf8", "base64", "both"]);
 export type ExportEncoding = z.infer<typeof exportEncodingSchema>;
 
 export const DEFAULT_MAX_INLINE_BINARY_BYTES = 8 * 1024 * 1024; // 8 MiB
+export const DEFAULT_MAX_INLINE_TEXT_BYTES = 8 * 1024 * 1024; // 8 MiB
 
 export const inlineExportOptionsSchema = {
   encoding: exportEncodingSchema
@@ -72,6 +73,7 @@ export interface BuildTextExportPayloadOptions<
   path?: string;
   encoding?: ExportEncoding;
   includeContent?: boolean;
+  maxInlineBytes?: number;
 }
 
 export interface BuildBinaryExportPayloadOptions<
@@ -96,24 +98,36 @@ export function buildTextExportPayload<
   const base64Field = options.base64Field ?? ("base64" as TBase64Field);
   const hasPath = Boolean(options.path);
   const shouldInclude = options.includeContent ?? !hasPath;
+  const byteLength = Buffer.byteLength(text, "utf8");
+  const maxInlineBytes = options.maxInlineBytes ?? DEFAULT_MAX_INLINE_TEXT_BYTES;
 
   const payload: Record<string, unknown> = {};
 
   if (shouldInclude) {
     const encoding: ExportEncoding = options.encoding ?? "utf8";
+    const base64ByteLength = Math.ceil(byteLength / 3) * 4;
+    const inlineBytes = encoding === "utf8"
+      ? byteLength
+      : encoding === "base64"
+        ? base64ByteLength
+        : byteLength + base64ByteLength;
+    if (inlineBytes > maxInlineBytes) {
+      const encodingDetail = encoding === "utf8"
+        ? ""
+        : ` with encoding "${encoding}" from ${byteLength} UTF-8 bytes`;
+      throw new Error(
+        `Text export payload (${inlineBytes} bytes${encodingDetail}) exceeds inline limit of ${maxInlineBytes} bytes. Pass \`path\` and omit the include_content option for a disk-only export, or filter \`entity_ids\`.`,
+      );
+    }
     if (encoding === "utf8" || encoding === "both") {
       payload[textField] = text;
     }
     if (encoding === "base64" || encoding === "both") {
-      const buf = Buffer.from(text, "utf8");
-      payload[base64Field] = buf.toString("base64");
-      payload.byte_length = buf.byteLength;
-    } else {
-      payload.byte_length = Buffer.byteLength(text, "utf8");
+      payload[base64Field] = Buffer.from(text, "utf8").toString("base64");
     }
-  } else {
-    payload.byte_length = Buffer.byteLength(text, "utf8");
   }
+
+  payload.byte_length = byteLength;
 
   if (hasPath) {
     payload.path = options.path;

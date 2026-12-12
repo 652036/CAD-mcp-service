@@ -206,6 +206,16 @@ export interface RenderImagePreviewOptions extends RendererOptions {
 
 export const MAX_PREVIEW_SVG_BYTES = 4 * 1024 * 1024; // 4 MiB
 
+export function assertPreviewSvgSize(svg: string): number {
+  const byteLength = Buffer.byteLength(svg, "utf8");
+  if (byteLength > MAX_PREVIEW_SVG_BYTES) {
+    throw new Error(
+      `SVG preview size (${byteLength} bytes) exceeds MAX_PREVIEW_SVG_BYTES inline limit of ${MAX_PREVIEW_SVG_BYTES} bytes. Pass \`path\` to render_preview_svg for a disk-only export, or filter \`entity_ids\`.`,
+    );
+  }
+  return byteLength;
+}
+
 export class Renderer {
   renderSvg(entities: readonly Entity[], options?: RendererOptions): string {
     const projected: Entity2D[] = [];
@@ -225,6 +235,7 @@ export class Renderer {
   ): Promise<{ mimeType: string; imageBase64: string; svg?: string }> {
     validatePreviewDimensions(width, height);
     const svg = this.renderSvg(entities, options);
+    assertPreviewSvgSize(svg);
     try {
       const sharp = (await import("sharp")).default;
       const bg = { r: 255, g: 255, b: 255 };

@@ -482,6 +482,13 @@ export function registerTools(server: McpServer, session: CadSession): void {
       const entities = includeHidden ? all : filterVisibleEntities(sceneGraph, all);
       const layers = sceneGraph.listLayers().map(({ name, color, visible }) => ({ name, color, visible }));
       const { dxf, ...meta } = exportDxfSelection(entities, entity_ids, { layers, includeHidden });
+      const payload = buildTextExportPayload(dxf, {
+        textField: "dxf",
+        base64Field: "dxf_base64",
+        path: safePath,
+        encoding,
+        includeContent: include_content,
+      });
       if (safePath) {
         const dir = dirname(safePath);
         if (dir && dir !== ".") await mkdir(dir, { recursive: true });
@@ -492,13 +499,7 @@ export function registerTools(server: McpServer, session: CadSession): void {
         warnings: meta.skipped_entities.length ? ["Some entities were not exported; see data.skipped_entities."] : undefined,
         data: {
           ...meta,
-          ...buildTextExportPayload(dxf, {
-            textField: "dxf",
-            base64Field: "dxf_base64",
-            path: safePath,
-            encoding,
-            includeContent: include_content,
-          }),
+          ...payload,
         },
       });
     }),

@@ -4,8 +4,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import sharp from "sharp";
 import {
+  assertPreviewSvgSize,
   MAX_PREVIEW_DIMENSION,
   MAX_PREVIEW_PIXELS,
+  MAX_PREVIEW_SVG_BYTES,
   PREVIEW_LIMITS,
   Renderer,
 } from "../src/core/Renderer.js";
@@ -162,6 +164,62 @@ test("render_preview MCP tool accepts valid dimensions and rejects oversized dim
         `Expected render_preview with ${JSON.stringify(args)} to fail with an error`,
       );
     }
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Renderer.renderImagePreview enforces MAX_PREVIEW_SVG_BYTES including multibyte UTF-8 without falling back to SVG", async (t) => {
+  const renderer = new Renderer();
+
+  // Exact boundary passes assertPreviewSvgSize
+  const atLimit = "a".repeat(MAX_PREVIEW_SVG_BYTES);
+  assert.equal(assertPreviewSvgSize(atLimit), MAX_PREVIEW_SVG_BYTES);
+
+  // Multibyte UTF-8: each CJK char is 3 UTF-8 bytes, so length < 4 MiB while byteLength > 4 MiB
+  const multibyteSvg = `<svg xmlns="http://www.w3.org/2000/svg">${"图".repeat(Math.floor(MAX_PREVIEW_SVG_BYTES / 3) + 10)}</svg>`;
+  assert.ok(multibyteSvg.length < MAX_PREVIEW_SVG_BYTES, "UTF-16 length should be under 4 MiB");
+  assert.ok(Buffer.byteLength(multibyteSvg, "utf8") > MAX_PREVIEW_SVG_BYTES, "UTF-8 byteLength should exceed 4 MiB");
+
+  t.mock.method(renderer, "renderSvg", () => multibyteSvg);
+  await assert.rejects(
+    () => renderer.renderImagePreview(SAMPLE_ENTITIES, 256, 256),
+    /MAX_PREVIEW_SVG_BYTES|exceeds/i,
+  );
+});
+
+test("render_preview tool and cad://preview/current reject scenes exceeding MAX_PREVIEW_SVG_BYTES while accepting valid scenes", async (t) => {
+  const ctx = await createConnectedClient();
+  try {
+    await ctx.client.callTool({
+      name: "draw_line",
+      arguments: { start: { x: 0, y: 0 }, end: { x: 50, y: 50 } },
+    });
+
+    // Valid scene under 4 MiB succeeds for cad://preview/current
+    const okRes = await ctx.client.readResource({ uri: "cad://preview/current" });
+    assert.equal(okRes.contents.length, 1);
+    assert.equal(okRes.contents[0].mimeType, "image/svg+xml");
+
+    // Mock oversized SVG (> 4 MiB)
+    const oversizedSvg = `<svg xmlns="http://www.w3.org/2000/svg">${" ".repeat(MAX_PREVIEW_SVG_BYTES + 16)}</svg>`;
+    t.mock.method(Renderer.prototype, "renderSvg", () => oversizedSvg);
+
+    const previewRes = await ctx.client.callTool({
+      name: "render_preview",
+      arguments: { width: 256, height: 256, include_svg: false },
+    });
+    assert.equal(previewRes.isError, true);
+    const previewPayload = JSON.parse(
+      (previewRes.content as Array<{ type: string; text: string }>)[0].text,
+    );
+    assert.equal(previewPayload.success, false);
+    assert.match(previewPayload.error, /MAX_PREVIEW_SVG_BYTES|exceeds/i);
+
+    await assert.rejects(
+      () => ctx.client.readResource({ uri: "cad://preview/current" }),
+      /MAX_PREVIEW_SVG_BYTES|exceeds/i,
+    );
   } finally {
     await ctx.close();
   }

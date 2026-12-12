@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Renderer } from "../src/core/Renderer.js";
 import { createCadMcpServer } from "../src/server/CadMcpServer.js";
-import { buildBinaryExportPayload, buildTextExportPayload, DEFAULT_MAX_INLINE_BINARY_BYTES } from "../src/tools/exportPayload.js";
+import {
+  buildBinaryExportPayload,
+  buildTextExportPayload,
+  DEFAULT_MAX_INLINE_BINARY_BYTES,
+  DEFAULT_MAX_INLINE_TEXT_BYTES,
+} from "../src/tools/exportPayload.js";
 
 test("buildTextExportPayload defaults to utf8 inline and metadata-only on disk while supporting explicit overrides", () => {
   const sample = "hello 尺寸\nworld";
@@ -58,6 +64,129 @@ test("buildTextExportPayload defaults to utf8 inline and metadata-only on disk w
   // Custom field names for SVG
   const svgDefault = buildTextExportPayload("<svg/>", { textField: "svg", base64Field: "svg_base64" });
   assert.deepEqual(svgDefault, { svg: "<svg/>", byte_length: 6 });
+});
+
+test("buildTextExportPayload enforces inline byte ceiling across utf8, base64, and both while allowing uncapped disk-only exports", () => {
+  assert.equal(DEFAULT_MAX_INLINE_TEXT_BYTES, 8 * 1024 * 1024);
+
+  // 9 UTF-8 bytes -> base64 is 12 bytes, both is 21 bytes
+  const sample = "123456789";
+
+  // utf8 within limit passes, above limit rejects
+  assert.deepEqual(buildTextExportPayload(sample, { encoding: "utf8", maxInlineBytes: 9 }), {
+    content: sample,
+    byte_length: 9,
+  });
+  assert.throws(
+    () => buildTextExportPayload(sample, { encoding: "utf8", maxInlineBytes: 8 }),
+    /9 bytes.*exceeds inline limit of 8 bytes.*path.*include_content.*entity_ids/i,
+  );
+
+  // base64 (12 bytes) cannot bypass a 10-byte cap even though raw utf8 is 9 bytes
+  assert.throws(
+    () => buildTextExportPayload(sample, { encoding: "base64", maxInlineBytes: 10 }),
+    /12 bytes.*base64.*exceeds inline limit of 10 bytes/i,
+  );
+  assert.equal(
+    buildTextExportPayload(sample, { encoding: "base64", maxInlineBytes: 12 }).byte_length,
+    9,
+  );
+
+  // both (9 + 12 = 21 bytes) cannot bypass a 20-byte cap
+  assert.throws(
+    () => buildTextExportPayload(sample, { encoding: "both", maxInlineBytes: 20 }),
+    /21 bytes.*both.*exceeds inline limit of 20 bytes/i,
+  );
+  assert.equal(
+    buildTextExportPayload(sample, { encoding: "both", maxInlineBytes: 21 }).byte_length,
+    9,
+  );
+
+  // Multibyte UTF-8 uses byte length, not UTF-16 code units ("尺寸" = 6 UTF-8 bytes, 2 chars)
+  assert.throws(
+    () => buildTextExportPayload("尺寸", { encoding: "utf8", maxInlineBytes: 5 }),
+    /6 bytes.*exceeds inline limit of 5 bytes/i,
+  );
+
+  // Disk-only exports (path set, includeContent false/omitted) remain uncapped
+  const diskOmitted = buildTextExportPayload(sample, { path: "/tmp/large.txt", maxInlineBytes: 4 });
+  assert.deepEqual(diskOmitted, { byte_length: 9, path: "/tmp/large.txt" });
+  const diskFalse = buildTextExportPayload(sample, {
+    path: "/tmp/large.txt",
+    includeContent: false,
+    encoding: "both",
+    maxInlineBytes: 4,
+  });
+  assert.deepEqual(diskFalse, { byte_length: 9, path: "/tmp/large.txt" });
+
+  // Disk write with explicit includeContent: true enforces the inline limit
+  assert.throws(
+    () => buildTextExportPayload(sample, { path: "/tmp/large.txt", includeContent: true, maxInlineBytes: 4 }),
+    /exceeds inline limit of 4 bytes/i,
+  );
+});
+
+test("MCP text export tools reject oversized inline payloads without overwriting disk and allow disk-only export", async (t) => {
+  const server = await createCadMcpServer();
+  const client = new Client({ name: "export-payload-cap-test", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-export-cap-")));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
+  try {
+    // 5 MiB SVG fits utf8 (< 8 MiB), fits base64 (6.67 MiB < 8 MiB), but exceeds 8 MiB under "both" (11.67 MiB)
+    const mediumSvg = "<svg>" + "a".repeat(5 * 1024 * 1024) + "</svg>";
+    // > 8 MiB SVG exceeds even utf8
+    const hugeSvg = "<svg>" + "b".repeat(DEFAULT_MAX_INLINE_TEXT_BYTES + 64) + "</svg>";
+
+    const dest = path.join(tmpDir, "export.svg");
+    await writeFile(dest, "SENTINEL", "utf8");
+
+    let currentSvg = mediumSvg;
+    t.mock.method(Renderer.prototype, "renderSvg", () => currentSvg);
+
+    // "both" exceeds 8 MiB inline cap on export_svg
+    const bothRes = await client.callTool({ name: "export_svg", arguments: { encoding: "both" } });
+    assert.equal(bothRes.isError, true);
+    const bothPayload = JSON.parse((bothRes.content as { text: string }[])[0].text);
+    assert.equal(bothPayload.success, false);
+    assert.match(bothPayload.error, /exceeds inline limit/i);
+
+    // > 8 MiB inline with path + include_content: true rejects WITHOUT overwriting existing destination
+    currentSvg = hugeSvg;
+    const hugeInlineRes = await client.callTool({
+      name: "export_svg",
+      arguments: { path: dest, include_content: true },
+    });
+    assert.equal(hugeInlineRes.isError, true);
+    const hugeInlinePayload = JSON.parse((hugeInlineRes.content as { text: string }[])[0].text);
+    assert.match(hugeInlinePayload.error, /exceeds inline limit/i);
+    assert.equal(await readFile(dest, "utf8"), "SENTINEL");
+
+    // Retrying disk-only (path set, include_content omitted) succeeds even when > 8 MiB
+    const diskRes = await client.callTool({ name: "export_svg", arguments: { path: dest } });
+    assert.notEqual(diskRes.isError, true);
+    const diskPayload = JSON.parse((diskRes.content as { text: string }[])[0].text);
+    assert.equal(diskPayload.success, true);
+    assert.equal(diskPayload.data.byte_length, Buffer.byteLength(hugeSvg, "utf8"));
+    assert.equal("content" in diskPayload.data, false);
+    assert.equal(await readFile(dest, "utf8"), hugeSvg);
+
+    // generate_svg (inline-only) also rejects > 8 MiB
+    const genRes = await client.callTool({ name: "generate_svg", arguments: {} });
+    assert.equal(genRes.isError, true);
+    const genPayload = JSON.parse((genRes.content as { text: string }[])[0].text);
+    assert.match(genPayload.error, /exceeds inline limit/i);
+  } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
+    await client.close();
+    await server.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("buildBinaryExportPayload defaults to metadata-only on disk and enforces inline byte ceiling", () => {

@@ -3,6 +3,7 @@ import proj4 from "proj4";
 import * as shapefile from "shapefile";
 import shpwrite from "shp-write";
 import type { Entity2D, ProjectCrs } from "../core/types.js";
+import { getConfiguredMaxReadBytes, readFileBounded } from "../utils/boundedRead.js";
 import { buildStoreZipAsync } from "../utils/common.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { exportEntitiesToGeoJsonWithReport, parseGeoJsonObjectToEntities } from "./GeoJsonParser.js";
@@ -248,6 +249,55 @@ async function detectShapefileEncoding(logicalBase: string): Promise<string> {
   return "utf-8";
 }
 
+async function readShapefileDbfBounded(
+  safeDbf: string,
+  shpByteLength: number,
+  maxBytes: number,
+): Promise<Buffer> {
+  const file = await open(safeDbf, "r");
+  try {
+    const stats = await file.stat();
+    if (!stats.isFile() || !Number.isSafeInteger(stats.size) || stats.size < 0) {
+      throw new Error("Shapefile .dbf file must be a regular file with a valid size.");
+    }
+    if (stats.size > maxBytes) {
+      throw new Error(
+        `Shapefile .dbf file size (${stats.size} bytes) exceeds maximum allowed read limit of ${maxBytes} bytes.`,
+      );
+    }
+    if (shpByteLength + stats.size > maxBytes) {
+      throw new Error(
+        `Combined Shapefile (.shp + .dbf) size (${shpByteLength + stats.size} bytes) exceeds maximum allowed read limit of ${maxBytes} bytes.`,
+      );
+    }
+
+    const remainingBudget = maxBytes - shpByteLength;
+    const chunks: Buffer[] = [];
+    let totalRead = 0;
+    const chunkSize = Math.min(Math.max(stats.size, 1), 1024 * 1024);
+
+    while (true) {
+      const remaining = remainingBudget - totalRead;
+      // Read up to remaining + 1 bytes so we detect files that grew past maxBytes after fstat.
+      const toRead = Math.min(chunkSize, remaining + 1);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await file.read(buf, 0, toRead, null);
+      if (bytesRead === 0) break;
+      totalRead += bytesRead;
+      if (totalRead > remainingBudget) {
+        throw new Error(
+          `Combined Shapefile (.shp + .dbf) exceeds maximum allowed read limit of ${maxBytes} bytes.`,
+        );
+      }
+      chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+    }
+
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalRead);
+  } finally {
+    await file.close();
+  }
+}
+
 export async function parseShapefileToEntities(paths: {
   shpPath: string; dbfPath?: string; encoding?: string;
 }): Promise<ReturnType<typeof parseGeoJsonObjectToEntities>> {
@@ -268,26 +318,16 @@ export async function parseShapefileToEntities(paths: {
     : await resolveOptionalSidecar(`${shpBase}.dbf`);
   const encodingBase = explicitDbf ? explicitDbf.replace(/\.dbf$/i, "") : shpBase;
   const encoding = paths.encoding ?? (await detectShapefileEncoding(encodingBase));
-  const shp = await openRegularReadFile(safeShp);
-  let dbf: FileHandle | undefined;
-  let shpStream: ReturnType<FileHandle["createReadStream"]> | undefined;
-  let dbfStream: ReturnType<FileHandle["createReadStream"]> | undefined;
-  let collection: {
+  const maxBytes = getConfiguredMaxReadBytes();
+  const shpBuf = await readFileBounded(safeShp, { maxBytes, label: "Shapefile .shp file" });
+  const dbfBuf = safeDbf
+    ? await readShapefileDbfBounded(safeDbf, shpBuf.byteLength, maxBytes)
+    : null;
+  // Pass bounded buffers so the library never re-opens paths, appends suffixes,
+  // or looks up an unvalidated DBF sidecar on its own.
+  const collection = (await shapefile.read(shpBuf, dbfBuf, { encoding })) as {
     type: string; features?: Array<{ properties?: Record<string, unknown> | null }>;
   };
-  try {
-    dbf = safeDbf ? await openRegularReadFile(safeDbf) : undefined;
-    // Streams keep file bytes bounded and prevent the library from appending
-    // suffixes or looking up an unvalidated DBF sidecar on its own.
-    const options = { autoClose: false, highWaterMark: 64 * 1024 };
-    shpStream = shp.createReadStream(options);
-    dbfStream = dbf?.createReadStream(options);
-    collection = (await shapefile.read(shpStream, dbfStream ?? null, { encoding })) as typeof collection;
-  } finally {
-    shpStream?.destroy();
-    dbfStream?.destroy();
-    await Promise.all([shp.close(), dbf?.close()]);
-  }
   for (const f of collection.features ?? []) {
     const props = f.properties;
     if (!props || typeof props !== "object") continue;
