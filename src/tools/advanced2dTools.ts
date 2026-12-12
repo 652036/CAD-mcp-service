@@ -18,17 +18,14 @@ const reqId = (desc: string) => z.string().min(1).describe(desc);
 
 type Aabb2D = { minX: number; maxX: number; minY: number; maxY: number };
 type PreparedSegment = Line2D & Aabb2D;
-type PreparedCircle = { cx: number; cy: number; r: number } & Aabb2D;
-type PreparedArc = { cx: number; cy: number; r: number; startAngle: number; endAngle: number } & Aabb2D;
-type PreparedBoundary = {
-  segments: PreparedSegment[];
-  circles: PreparedCircle[];
-  arcs: PreparedArc[];
-} & Aabb2D;
 type BoundaryPrimitives = {
   segments: Line2D[];
   circles: Array<{ cx: number; cy: number; r: number }>;
   arcs: Array<{ cx: number; cy: number; r: number; startAngle: number; endAngle: number }>;
+};
+type PreparedBoundary = Omit<BoundaryPrimitives, "segments"> & {
+  segments: PreparedSegment[];
+  segmentBounds: Aabb2D | null;
 };
 type TrimEnd = { far: Point2D; nearIsStart: boolean; unitDir: Point2D; availableLen: number };
 
@@ -88,37 +85,14 @@ function prepareBoundaries(boundaries: readonly Entity2D[]): PreparedBoundary[] 
       if (maxY > bMaxY) bMaxY = maxY;
     }
 
-    const circles: PreparedCircle[] = new Array(raw.circles.length);
-    for (let i = 0; i < raw.circles.length; i++) {
-      const ci = raw.circles[i];
-      const rPad = Math.abs(ci.r) + EPS;
-      const minX = ci.cx - rPad;
-      const maxX = ci.cx + rPad;
-      const minY = ci.cy - rPad;
-      const maxY = ci.cy + rPad;
-      circles[i] = { cx: ci.cx, cy: ci.cy, r: ci.r, minX, maxX, minY, maxY };
-      if (minX < bMinX) bMinX = minX;
-      if (maxX > bMaxX) bMaxX = maxX;
-      if (minY < bMinY) bMinY = minY;
-      if (maxY > bMaxY) bMaxY = maxY;
-    }
-
-    const arcs: PreparedArc[] = new Array(raw.arcs.length);
-    for (let i = 0; i < raw.arcs.length; i++) {
-      const ar = raw.arcs[i];
-      const rPad = Math.abs(ar.r) + EPS;
-      const minX = ar.cx - rPad;
-      const maxX = ar.cx + rPad;
-      const minY = ar.cy - rPad;
-      const maxY = ar.cy + rPad;
-      arcs[i] = { cx: ar.cx, cy: ar.cy, r: ar.r, startAngle: ar.startAngle, endAngle: ar.endAngle, minX, maxX, minY, maxY };
-      if (minX < bMinX) bMinX = minX;
-      if (maxX > bMaxX) bMaxX = maxX;
-      if (minY < bMinY) bMinY = minY;
-      if (maxY > bMaxY) bMaxY = maxY;
-    }
-
-    prepared.push({ segments, circles, arcs, minX: bMinX, maxX: bMaxX, minY: bMinY, maxY: bMaxY });
+    prepared.push({
+      segments,
+      circles: raw.circles,
+      arcs: raw.arcs,
+      segmentBounds: segments.length > 0
+        ? { minX: bMinX, maxX: bMaxX, minY: bMinY, maxY: bMaxY }
+        : null,
+    });
   }
   return prepared;
 }
@@ -131,22 +105,17 @@ function collectSegmentBoundaryHits(p1: Point2D, p2: Point2D, boundaries: readon
 
   const hits: Array<{ point: Point2D; t: number }> = [];
   for (const boundary of boundaries) {
-    if (segMaxX < boundary.minX || segMinX > boundary.maxX || segMaxY < boundary.minY || segMinY > boundary.maxY) {
-      continue;
+    const bounds = boundary.segmentBounds;
+    if (bounds && segMaxX >= bounds.minX && segMinX <= bounds.maxX && segMaxY >= bounds.minY && segMinY <= bounds.maxY) {
+      for (const seg of boundary.segments) {
+        if (segMaxX < seg.minX || segMinX > seg.maxX || segMaxY < seg.minY || segMinY > seg.maxY) continue;
+        const hit = segmentIntersection(p1, p2, seg.a, seg.b);
+        if (hit && hit.u >= -EPS && hit.u <= 1 + EPS) hits.push({ point: hit.point, t: hit.t });
+      }
     }
-    for (const seg of boundary.segments) {
-      if (segMaxX < seg.minX || segMinX > seg.maxX || segMaxY < seg.minY || segMinY > seg.maxY) continue;
-      const hit = segmentIntersection(p1, p2, seg.a, seg.b);
-      if (hit && hit.u >= -EPS && hit.u <= 1 + EPS) hits.push({ point: hit.point, t: hit.t });
-    }
-    for (const ci of boundary.circles) {
-      if (segMaxX < ci.minX || segMinX > ci.maxX || segMaxY < ci.minY || segMinY > ci.maxY) continue;
-      hits.push(...lineCircleIntersections(p1, p2, ci.cx, ci.cy, ci.r));
-    }
-    for (const ar of boundary.arcs) {
-      if (segMaxX < ar.minX || segMinX > ar.maxX || segMaxY < ar.minY || segMinY > ar.maxY) continue;
-      hits.push(...lineArcIntersections(p1, p2, ar.cx, ar.cy, ar.r, ar.startAngle, ar.endAngle));
-    }
+    // Retain the intersection solver's near-tangent tolerance for curves.
+    for (const ci of boundary.circles) hits.push(...lineCircleIntersections(p1, p2, ci.cx, ci.cy, ci.r));
+    for (const ar of boundary.arcs) hits.push(...lineArcIntersections(p1, p2, ar.cx, ar.cy, ar.r, ar.startAngle, ar.endAngle));
   }
   if (hits.length === 0) return hits;
   hits.sort((a, b) => a.t - b.t);

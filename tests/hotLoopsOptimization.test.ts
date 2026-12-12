@@ -834,6 +834,40 @@ test("trim and extend match exact geometry across line, polyline, rectangle, cir
   });
 });
 
+test("trim retains near-tangent hits on small circular cutters", async () => {
+  await withMcpClient(registerAdvanced2dTools, async (client, session) => {
+    const y = 0.0100011;
+    const circle = session.sceneGraph.addEntity({ type: "circle", coords: [0, 0, 0.01], layer: "0" });
+    const arc = session.sceneGraph.addEntity({ type: "arc", coords: [0, 0, 0.01, 0, Math.PI], layer: "0" });
+
+    for (const cutter of [circle, arc]) {
+      const target = session.sceneGraph.addEntity({ type: "line", coords: [-1, y, 1, y], layer: "0" });
+      const res = await client.callTool({ name: "trim", arguments: { entity_id: target, cutting_entities: [cutter] } });
+      const { success, data, error } = JSON.parse((res.content as Array<{ text: string }>)[0].text);
+      assert.equal(success, true, error);
+      assertPointsClose([data.intersection], [{ x: 0, y }]);
+    }
+  });
+});
+
+test("fractional B-spline sample counts preserve the original parameter grid", () => {
+  const pts = [{ x: 0, y: 0 }, { x: 8.5, y: 0 }];
+  const count = 8.5;
+  const expected = Array.from({ length: count + 1 }, (_, i) => referenceEvaluateBSpline(pts, 1, i / count));
+  assertPointsClose(sampleBSpline(pts, 1, count), expected);
+  assert.ok(Math.abs(splineArcLength(pts, 1, count) - 8) <= 1e-12);
+});
+
+test("fractional B-spline grids include an endpoint when the array length rounds up", () => {
+  const points = [{ x: 0, y: 0 }, { x: 16, y: 0 }];
+  const steps = 16 - 2 ** -49;
+  const expected = Array.from({ length: steps + 1 }, (_, i) => referenceEvaluateBSpline(points, 1, i / steps));
+
+  assert.equal(expected.length, 17);
+  assertPointsClose(sampleBSpline(points, 1, steps), expected);
+  assert.equal(splineArcLength(points, 1, steps), 16);
+});
+
 test("evaluateBSpline, sampleBSpline, and splineArcLength match brute-force reference within 1e-12", () => {
   const datasets: Array<{ name: string; pts: Point2D[]; degrees: number[] }> = [
     {
