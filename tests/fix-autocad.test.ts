@@ -212,6 +212,10 @@ test("HIGH-02: sendCommand preserves trailing space/CR/LF/Ctrl-C and appends CR 
     { input: "_.ZOOM _E", expected: "_.ZOOM _E\r" },
     { input: "_.ZOOM _E\n", expected: "_.ZOOM _E\n" },
     { input: "_.ZOOM _E\r", expected: "_.ZOOM _E\r" },
+    { input: "_.ZOOM 2x", expected: "_.ZOOM 2x\r" },
+    { input: "Z .5XP", expected: "Z .5XP\r" },
+    { input: "_.ZOOM _Scale 2x", expected: "_.ZOOM _Scale 2x\r" },
+    { input: "ZOOM _E Z _S .5XP", expected: "ZOOM _E Z _S .5XP\r" },
     { input: "\u0003\u0003", expected: "\u0003\u0003", cancelActive: true },
   ];
 

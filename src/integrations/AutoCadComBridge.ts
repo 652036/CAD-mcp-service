@@ -3,7 +3,17 @@ import { rmSync } from "node:fs";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildAutoCadScript, buildAutoCadWorkerScript } from "./autoCadScript.js";
+import {
+  ALLOWED_AUTOCAD_COMMANDS,
+  AUTOCAD_ZOOM_SCALE_RE,
+  BLOCKED_AUTOCAD_COMMANDS,
+  SAFE_PROMPT_OPTIONS,
+  ZERO_ARG_AUTOCAD_COMMANDS,
+  buildAutoCadScript,
+  buildAutoCadWorkerScript,
+} from "./autoCadScript.js";
+
+export { ALLOWED_AUTOCAD_COMMANDS, BLOCKED_AUTOCAD_COMMANDS };
 
 const DEFAULT_CALL_TIMEOUT_MS = 45_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
@@ -375,62 +385,9 @@ export class PersistentPowerShellWorker {
 const nonempty = (v: string | undefined, name: string, max = 1024) => { if (v !== undefined && (!v.trim() || v.length > max || v.includes("\0"))) throw new Error(`INVALID_ARGUMENT: ${name} must contain 1..${max} characters and no NUL.`); };
 const intRange = (v: number, name: string, min: number, max: number) => { if (!Number.isInteger(v) || v < min || v > max) throw new Error(`INVALID_ARGUMENT: ${name} must be ${min}..${max}.`); };
 
-export const ALLOWED_AUTOCAD_COMMANDS: ReadonlySet<string> = new Set([
-  // View / navigation / display
-  "ZOOM", "Z", "PAN", "P", "REGEN", "RE", "REGENALL", "REA",
-  "REDRAW", "R", "REDRAWALL", "VIEW", "VPOINT", "PLAN", "UCS", "VPORTS",
-  // Drawing / geometry
-  "LINE", "L", "PLINE", "PL", "POLYLINE", "LWPOLYLINE",
-  "CIRCLE", "C", "ARC", "A", "RECTANG", "RECTANGLE", "REC",
-  "POLYGON", "POL", "ELLIPSE", "EL", "SPLINE", "SPL", "POINT", "PO",
-  "XLINE", "XL", "RAY", "HATCH", "H", "BHATCH",
-  "TEXT", "DTEXT", "MTEXT", "T", "MT",
-  "DONUT", "DO", "SOLID", "REGION", "BOUNDARY", "BO",
-  "3DPOLY", "BOX", "SPHERE", "CYLINDER", "CONE", "WEDGE", "TORUS",
-  "EXTRUDE", "REVOLVE", "SWEEP", "LOFT", "UNION", "SUBTRACT", "INTERSECT",
-  // Modify / editing
-  "ERASE", "E", "MOVE", "M", "COPY", "CO", "CP",
-  "ROTATE", "RO", "SCALE", "SC", "MIRROR", "MI",
-  "OFFSET", "O", "TRIM", "TR", "EXTEND", "EX",
-  "FILLET", "F", "CHAMFER", "CHA", "STRETCH", "S",
-  "BREAK", "BR", "JOIN", "J", "EXPLODE", "X",
-  "ARRAY", "AR", "PEDIT", "PE", "ALIGN", "AL",
-  "LENGTHEN", "LEN", "DIVIDE", "DIV", "MEASURE", "ME", "OVERKILL",
-  // Layers / properties / blocks / dimensions
-  "LAYER", "LA", "CLAYER", "COLOR", "COL",
-  "LINETYPE", "LTYPE", "LT", "LWEIGHT", "LW",
-  "CHPROP", "CHANGE", "MATCHPROP", "MA", "PROPERTIES",
-  "BLOCK", "B", "INSERT", "I",
-  "DIM", "DIMLINEAR", "DIMALIGNED", "DIMRADIUS", "DIMDIAMETER", "DIMANGULAR",
-  "DIMARC", "DIMCONTINUE", "DIMBASELINE", "QDIM", "LEADER", "MLEADER",
-  // History / maintenance / inquiry / settings
-  "UNDO", "U", "REDO", "MREDO", "PURGE", "PU", "AUDIT",
-  "DIST", "DI", "AREA", "AA", "ID", "LIST", "LI",
-  "UNITS", "UN", "LIMITS", "GRID", "SNAP", "ORTHO", "OSNAP", "OS",
-  "QSAVE", "SAVE", "MSPACE", "MS", "PSPACE", "PS", "LAYOUT", "MVIEW", "MV",
-]);
-
-export const BLOCKED_AUTOCAD_COMMANDS: ReadonlySet<string> = new Set([
-  "SHELL", "SH", "STARTAPP", "AI_STARTAPP",
-  "APPLOAD", "AP", "NETLOAD", "ARX", "SCRIPT", "SCR",
-  "VBARUN", "VBAIDE", "VBALOAD", "VBASTMT", "VBAMAN", "VBAUNLOAD",
-  "CUI", "CUILOAD", "CUIUNLOAD", "MENULOAD", "MENUUNLOAD", "MENU",
-  "SYSWINDOWS", "VLISP", "VLIDE",
-  "BROWSER", "GOTOURL", "OPENURL", "INSERTURL",
-  "SETVAR", "REINIT", "SECURELOAD", "TRUSTEDPATHS", "TRUSTEDDOMAINS",
-  "QUIT", "EXIT", "DOS",
-]);
-
-const SAFE_PROMPT_OPTIONS: ReadonlySet<string> = new Set([
-  "ALL", "EXTENTS", "PREVIOUS", "WINDOW", "CENTER", "OBJECT", "SCALE", "DYNAMIC",
-  "YES", "NO", "Y", "N", "ON", "OFF", "MAKE", "SET", "NEW", "FREEZE", "THAW",
-  "LOCK", "UNLOCK", "CLOSE", "WIDTH", "LENGTH", "DIAMETER", "RADIUS",
-  "2P", "3P", "TTR", "REFERENCE", "MULTIPLE", "THROUGH", "LAST", "CROSSING",
-  "FENCE", "W", "D", "K", "G", "V", "Q",
-]);
-
 const COORD_OR_NUMBER_RE = /^[@#]?[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[,<][-+]?(?:\d+(?:\.\d+)?|\.\d+)){0,2}$/;
-const EXPLICIT_CMD_PREFIX_RE = /^(?:'|_[.-]|[.-]_|\.[A-Za-z_])/;
+const EXPLICIT_CMD_PREFIX_RE = /^(?:'|_[.-]|[.-]_|\.[A-Za-z_]|-[A-Za-z]|_[A-Za-z])/;
+const SAFE_WILDCARD_TOKENS: ReadonlySet<string> = new Set(["*", "@"]);
 
 function normalizeCommandToken(raw: string): string {
   return raw.replace(/^['_.-]+/, "").toUpperCase();
@@ -530,6 +487,7 @@ export function validateAutoCadCommand(command: string): void {
     !BLOCKED_AUTOCAD_COMMANDS.has(cmd) && (ALLOWED_AUTOCAD_COMMANDS.has(cmd) || extraAllowed.has(cmd));
 
   let expectCommand = true;
+  let zoomPrompt: "option" | "scale" | undefined;
   for (const tokens of lines) {
     if (tokens.length === 0) {
       // Blank line terminates an active multi-step command
@@ -547,31 +505,41 @@ export function validateAutoCadCommand(command: string): void {
           throw new Error(`INVALID_ARGUMENT: Expected an allowlisted AutoCAD command name, got ${tok.raw}.`);
         }
         const norm = normalizeCommandToken(tok.raw);
+        if (BLOCKED_AUTOCAD_COMMANDS.has(norm)) {
+          throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is blocked for security reasons.`);
+        }
         if (!norm || !isAllowed(norm)) {
           throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is not permitted by the drafting command allowlist.`);
         }
-        expectCommand = false;
+        expectCommand = ZERO_ARG_AUTOCAD_COMMANDS.has(norm);
+        zoomPrompt = norm === "ZOOM" || norm === "Z" ? "option" : undefined;
         continue;
       }
 
+      const prompt = zoomPrompt;
+      zoomPrompt = undefined;
       if (tok.kind === "quoted") continue;
+      // ZOOM accepts the factor directly or after a single Scale option.
+      if (prompt === "option" && /^_?S(?:CALE)?$/i.test(tok.raw)) {
+        zoomPrompt = "scale";
+        continue;
+      }
+      if (COORD_OR_NUMBER_RE.test(tok.raw) || SAFE_WILDCARD_TOKENS.has(tok.raw) ||
+          (prompt && AUTOCAD_ZOOM_SCALE_RE.test(tok.raw))) continue;
 
       const norm = normalizeCommandToken(tok.raw);
       if (BLOCKED_AUTOCAD_COMMANDS.has(norm)) {
         throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is blocked for security reasons.`);
       }
       if (EXPLICIT_CMD_PREFIX_RE.test(tok.raw)) {
-        if (!norm || !isAllowed(norm)) {
+        const isUnderscorePromptOption = /^_[A-Za-z]+$/.test(tok.raw) && SAFE_PROMPT_OPTIONS.has(norm);
+        if (!isUnderscorePromptOption && (!norm || !isAllowed(norm))) {
           throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is not permitted by the drafting command allowlist.`);
         }
-        continue;
+      } else if (!isAllowed(norm) && !SAFE_PROMPT_OPTIONS.has(norm)) {
+        throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is not permitted by the drafting command allowlist.`);
       }
-      if (idx === 0) {
-        // First token on a continuation line must be an allowlisted command, coordinate/number, or safe prompt option
-        if (!isAllowed(norm) && !COORD_OR_NUMBER_RE.test(tok.raw) && !SAFE_PROMPT_OPTIONS.has(norm)) {
-          throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is not permitted by the drafting command allowlist.`);
-        }
-      }
+      if (norm === "ZOOM" || norm === "Z") zoomPrompt = "option";
     }
   }
 }
