@@ -334,29 +334,39 @@ export function evaluateBSpline(controlPoints: readonly Point2D[], degree: numbe
   return { x: dx[p], y: dy[p] };
 }
 
+function getBSplineSampleCount(steps: number): number {
+  // Match Array.from's former length conversion without allocating its intermediate array.
+  const count = Math.floor(steps) + 1;
+  if (count > 0xffffffff) throw new RangeError("Invalid array length");
+  return Number.isNaN(count) ? 0 : count;
+}
+
 export function sampleBSpline(controlPoints: readonly Point2D[], degree: number, samples = 128): Point2D[] {
   const n = controlPoints.length;
   if (n === 0) return [];
   if (n === 1) return [{ ...controlPoints[0] }];
-  const steps = Math.max(8, Math.floor(samples));
+  const steps = Math.max(8, samples);
+  const count = getBSplineSampleCount(steps);
+  if (count === 0) return [];
   const p = Math.max(1, Math.min(Math.floor(degree), n - 1));
   const knots = buildUniformClampedKnots(n, p);
   const dx = new Float64Array(p + 1);
   const dy = new Float64Array(p + 1);
-  const pts = new Array<Point2D>(steps + 1);
+  const pts = new Array<Point2D>(count);
   pts[0] = { ...controlPoints[0] };
   for (let i = 1; i < steps; i++) {
     evalDeBoorWithKnots(controlPoints, knots, n, p, i / steps, dx, dy);
     pts[i] = { x: dx[p], y: dy[p] };
   }
-  pts[steps] = { ...controlPoints[n - 1] };
+  if (Number.isInteger(steps)) pts[count - 1] = { ...controlPoints[n - 1] };
   return pts;
 }
 
 export function splineArcLength(controlPoints: readonly Point2D[], degree: number, samples = 256): number {
   const n = controlPoints.length;
   if (n < 2) return 0;
-  const steps = Math.max(8, Math.floor(samples));
+  const steps = Math.max(8, samples);
+  if (getBSplineSampleCount(steps) === 0) return 0;
   const p = Math.max(1, Math.min(Math.floor(degree), n - 1));
   const knots = buildUniformClampedKnots(n, p);
   const dx = new Float64Array(p + 1);
@@ -372,7 +382,9 @@ export function splineArcLength(controlPoints: readonly Point2D[], degree: numbe
     prevX = curX;
     prevY = curY;
   }
-  const last = controlPoints[n - 1];
-  len += Math.hypot(last.x - prevX, last.y - prevY);
+  if (Number.isInteger(steps)) {
+    const last = controlPoints[n - 1];
+    len += Math.hypot(last.x - prevX, last.y - prevY);
+  }
   return len;
 }
