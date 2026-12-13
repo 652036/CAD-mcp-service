@@ -1241,8 +1241,13 @@ test("batch_generate_svg and batch_generate_pdf preserve order, deduplicate file
       name: "Duplicate Sheet",
       sheet_size: "A4",
     });
+    const layoutC = await call<{ drawing: { id: string } }>("create_map_layout", {
+      name: "Duplicate Sheet",
+      sheet_size: "A4",
+    });
     const dA = layoutA.data!.drawing.id;
     const dB = layoutB.data!.drawing.id;
+    const dC = layoutC.data!.drawing.id;
 
     await call("add_legend", {
       drawing_id: dA,
@@ -1256,8 +1261,24 @@ test("batch_generate_svg and batch_generate_pdf preserve order, deduplicate file
       title: "LegendBeta",
       items: ["BetaItem"],
     });
+    await call("add_legend", {
+      drawing_id: dC,
+      position: { x: 30, y: 30 },
+      title: "LegendGamma",
+      items: ["GammaItem"],
+    });
 
-    const requestedIds = [dA, dB, dA];
+    // Duplicate drawing_ids must be rejected upfront for both batch_generate_svg and batch_generate_pdf
+    for (const toolName of ["batch_generate_svg", "batch_generate_pdf"] as const) {
+      const dupRes = await call(toolName, {
+        drawing_ids: [dA, dB, dA],
+        output_dir: dir,
+      });
+      assert.equal(dupRes.success, false, `${toolName} must reject duplicate drawing_ids`);
+      assert.match(dupRes.error ?? "", /duplicate drawing_ids/i);
+    }
+
+    const requestedIds = [dA, dB, dC];
     const svgOut = await call<{ files: string[]; count: number }>("batch_generate_svg", {
       drawing_ids: requestedIds,
       output_dir: dir,
@@ -1267,16 +1288,16 @@ test("batch_generate_svg and batch_generate_pdf preserve order, deduplicate file
     assert.equal(svgOut.data!.files.length, 3);
     assert.equal(new Set(svgOut.data!.files).size, 3);
 
-    // Verify deterministic order matching requestedIds ([dA, dB, dA])
+    // Verify deterministic order matching requestedIds ([dA, dB, dC])
     const svgBasenames = svgOut.data!.files.map((f) => path.basename(f));
     assert.ok(svgBasenames[0].startsWith(`Duplicate_Sheet_1_${dA.slice(0, 8)}`));
     assert.ok(svgBasenames[1].startsWith(`Duplicate_Sheet_2_${dB.slice(0, 8)}`));
-    assert.ok(svgBasenames[2].startsWith(`Duplicate_Sheet_3_${dA.slice(0, 8)}`));
+    assert.ok(svgBasenames[2].startsWith(`Duplicate_Sheet_3_${dC.slice(0, 8)}`));
 
     const [svg0, svg1, svg2] = await Promise.all(svgOut.data!.files.map((f) => readFile(f, "utf8")));
-    assert.ok(svg0.includes("LegendAlpha") && !svg0.includes("LegendBeta"));
-    assert.ok(svg1.includes("LegendBeta") && !svg1.includes("LegendAlpha"));
-    assert.ok(svg2.includes("LegendAlpha") && !svg2.includes("LegendBeta"));
+    assert.ok(svg0.includes("LegendAlpha") && !svg0.includes("LegendBeta") && !svg0.includes("LegendGamma"));
+    assert.ok(svg1.includes("LegendBeta") && !svg1.includes("LegendAlpha") && !svg1.includes("LegendGamma"));
+    assert.ok(svg2.includes("LegendGamma") && !svg2.includes("LegendAlpha") && !svg2.includes("LegendBeta"));
 
     const pdfOut = await call<{ files: string[]; count: number }>("batch_generate_pdf", {
       drawing_ids: requestedIds,
@@ -1290,7 +1311,7 @@ test("batch_generate_svg and batch_generate_pdf preserve order, deduplicate file
     const pdfBasenames = pdfOut.data!.files.map((f) => path.basename(f));
     assert.ok(pdfBasenames[0].startsWith(`Duplicate_Sheet_1_${dA.slice(0, 8)}`));
     assert.ok(pdfBasenames[1].startsWith(`Duplicate_Sheet_2_${dB.slice(0, 8)}`));
-    assert.ok(pdfBasenames[2].startsWith(`Duplicate_Sheet_3_${dA.slice(0, 8)}`));
+    assert.ok(pdfBasenames[2].startsWith(`Duplicate_Sheet_3_${dC.slice(0, 8)}`));
 
     for (const pdfFile of pdfOut.data!.files) {
       const pdfBuf = await readFile(pdfFile);

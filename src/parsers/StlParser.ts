@@ -639,13 +639,43 @@ export function exportGltfContent(entities: CadEntityLike[]): string {
   );
 }
 
+function isSafeWeldGridBounds(
+  gx0: number,
+  gx1: number,
+  gy0: number,
+  gy1: number,
+  gz0: number,
+  gz1: number,
+  invCell: number,
+): boolean {
+  return (
+    Number.isFinite(invCell) &&
+    invCell > 0 &&
+    Number.isSafeInteger(gx0) &&
+    Number.isSafeInteger(gx1) &&
+    Number.isSafeInteger(gy0) &&
+    Number.isSafeInteger(gy1) &&
+    Number.isSafeInteger(gz0) &&
+    Number.isSafeInteger(gz1) &&
+    gx0 <= gx1 &&
+    gy0 <= gy1 &&
+    gz0 <= gz1 &&
+    gx1 < Number.MAX_SAFE_INTEGER &&
+    gy1 < Number.MAX_SAFE_INTEGER &&
+    gz1 < Number.MAX_SAFE_INTEGER &&
+    gx1 - gx0 <= 2 &&
+    gy1 - gy0 <= 2 &&
+    gz1 - gz0 <= 2
+  );
+}
+
 /** Fast zero-alloc typed-array spatial-hash mesh welder with NaN/Infinity guard (INV-15). */
 export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): TriangleMesh {
   const pos = mesh.positions, idx = mesh.indices;
   const vertCount = Math.floor(pos.length / 3);
   if (vertCount === 0 || idx.length < 3) return { positions: [], indices: [] };
 
-  const tol = Math.max(tolerance, 1e-9), tolSq = tol * tol;
+  const tol = Number.isFinite(tolerance) ? Math.max(tolerance, 1e-9) : 1e-5, tolSq = tol * tol;
   const invCell = 1 / (tol * 4);
   let cellTableSize = 16;
   const targetCellSize = vertCount * 2;
@@ -667,19 +697,22 @@ export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): Triangle
     const gx0 = Math.floor((x - tol) * invCell), gx1 = Math.floor((x + tol) * invCell);
     const gy0 = Math.floor((y - tol) * invCell), gy1 = Math.floor((y + tol) * invCell);
     const gz0 = Math.floor((z - tol) * invCell), gz1 = Math.floor((z + tol) * invCell);
+    const canHash = isSafeWeldGridBounds(gx0, gx1, gy0, gy1, gz0, gz1, invCell);
     let matched = -1;
-    outer: for (let gx = gx0; gx <= gx1; gx++) {
-      const hx = Math.imul(gx, 73856093);
-      for (let gy = gy0; gy <= gy1; gy++) {
-        const hxy = hx ^ Math.imul(gy, 19349663);
-        for (let gz = gz0; gz <= gz1; gz++) {
-          const hash = hxy ^ Math.imul(gz, 83492791);
-          const slot = hash & cellMask;
-          for (let c = cellHead[slot]; c !== -1; c = cellNext[c]) {
-            if (cellHashes[c] !== hash) continue;
-            const c3 = c * 3;
-            const dx = x - weldedPos[c3], dy = y - weldedPos[c3 + 1], dz = z - weldedPos[c3 + 2];
-            if (dx * dx + dy * dy + dz * dz <= tolSq) { matched = c; break outer; }
+    if (canHash) {
+      outer: for (let gx = gx0; gx <= gx1; gx++) {
+        const hx = Math.imul(gx, 73856093);
+        for (let gy = gy0; gy <= gy1; gy++) {
+          const hxy = hx ^ Math.imul(gy, 19349663);
+          for (let gz = gz0; gz <= gz1; gz++) {
+            const hash = hxy ^ Math.imul(gz, 83492791);
+            const slot = hash & cellMask;
+            for (let c = cellHead[slot]; c !== -1; c = cellNext[c]) {
+              if (cellHashes[c] !== hash) continue;
+              const c3 = c * 3;
+              const dx = x - weldedPos[c3], dy = y - weldedPos[c3 + 1], dz = z - weldedPos[c3 + 2];
+              if (dx * dx + dy * dy + dz * dz <= tolSq) { matched = c; break outer; }
+            }
           }
         }
       }
@@ -693,17 +726,19 @@ export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): Triangle
       weldedPos[w3 + 1] = y;
       weldedPos[w3 + 2] = z;
       remap[i] = nextIdx;
-      const gx = Math.floor(x * invCell), gy = Math.floor(y * invCell), gz = Math.floor(z * invCell);
-      const hash = Math.imul(gx, 73856093) ^ Math.imul(gy, 19349663) ^ Math.imul(gz, 83492791);
-      cellHashes[nextIdx] = hash;
-      const slot = hash & cellMask;
-      const tail = cellTail[slot];
-      if (tail === -1) {
-        cellHead[slot] = nextIdx;
-      } else {
-        cellNext[tail] = nextIdx;
+      if (canHash) {
+        const gx = Math.floor(x * invCell), gy = Math.floor(y * invCell), gz = Math.floor(z * invCell);
+        const hash = Math.imul(gx, 73856093) ^ Math.imul(gy, 19349663) ^ Math.imul(gz, 83492791);
+        cellHashes[nextIdx] = hash;
+        const slot = hash & cellMask;
+        const tail = cellTail[slot];
+        if (tail === -1) {
+          cellHead[slot] = nextIdx;
+        } else {
+          cellNext[tail] = nextIdx;
+        }
+        cellTail[slot] = nextIdx;
       }
-      cellTail[slot] = nextIdx;
     }
   }
 

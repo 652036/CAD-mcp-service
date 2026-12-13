@@ -9,9 +9,11 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import shpwrite from "shp-write";
 import { MAX_PREVIEW_PNG_BYTES, MAX_PREVIEW_SVG_BYTES, Renderer } from "../src/core/Renderer.js";
+import { weldTriangleMesh } from "../src/parsers/StlParser.js";
 import { DEFAULT_RESOURCE_ENTITY_LIMIT } from "../src/resources/register.js";
 import { createCadMcpServer } from "../src/server/CadMcpServer.js";
 import { runConverter } from "../src/tools/ioTools.js";
+import { BATCH_DRAWING_LIMITS, MAX_BATCH_PDF_SVG_BYTES } from "../src/tools/mapDrawingTools.js";
 import {
   assertInlineByteLimit,
   decodeInlineBinaryBounded,
@@ -19,6 +21,12 @@ import {
   readFileBounded,
   readTextFileBounded,
 } from "../src/utils/boundedRead.js";
+import {
+  buildPdfFromSvg,
+  MAX_PDF_SHEET_SVG_BYTES,
+  MAX_PDF_SHEET_SVG_HEADROOM_BYTES,
+  MAX_PDF_SVG_BYTES,
+} from "../src/utils/pdfWriter.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -780,6 +788,189 @@ test("render_preview enforces MAX_PREVIEW_PNG_BYTES and supports path / include_
       assert.equal(diskOk.payload.data.imageBase64, undefined);
       assert.equal(diskOk.payload.data.byte_length, hugePng.byteLength);
       assert.equal((await readFile(oversizedDest)).byteLength, hugePng.byteLength);
+    });
+  } finally {
+    if (prevRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevRoot;
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("spatial grid index and mesh welder terminate cleanly on extreme and MAX_SAFE_INTEGER coordinates", async () => {
+  // Direct weldTriangleMesh boundary test with extreme coordinates
+  const farTri = weldTriangleMesh({
+    positions: [
+      1e19, 1e19, 0,
+      1e19 + 1e10, 1e19, 0,
+      1e19, 1e19 + 1e10, 0,
+      -1e19, -1e19, 0,
+      -1e19 + 1e10, -1e19, 0,
+      -1e19, -1e19 + 1e10, 0,
+    ],
+    indices: [0, 1, 2, 3, 4, 5],
+  }, 1e-5);
+  assert.equal(farTri.positions.length, 18);
+  assert.equal(farTri.indices.length, 6);
+
+  await withConnectedClient(async (client) => {
+    // 1. find_entities_in_region on extreme coordinates with empty scene
+    for (const coord of [1e19, -1e19, Number.MAX_SAFE_INTEGER, -Number.MAX_SAFE_INTEGER]) {
+      const emptyQuery = parseToolResult(await client.callTool({
+        name: "find_entities_in_region",
+        arguments: { x1: coord, y1: coord, x2: coord, y2: coord },
+      }));
+      assert.equal(emptyQuery.isError, undefined);
+      assert.equal(emptyQuery.payload.success, true);
+      assert.equal(emptyQuery.payload.data.count, 0);
+    }
+
+    // 2. create_point + find_entities_in_region at 1e19, -1e19, and Number.MAX_SAFE_INTEGER
+    const extremePoints = [
+      { x: 1e19, y: 1e19 },
+      { x: -1e19, y: -1e19 },
+      { x: Number.MAX_SAFE_INTEGER, y: Number.MAX_SAFE_INTEGER },
+    ];
+    const createdIds: string[] = [];
+    for (const pt of extremePoints) {
+      const created = parseToolResult(await client.callTool({
+        name: "create_point",
+        arguments: pt,
+      }));
+      assert.equal(created.isError, undefined);
+      assert.equal(created.payload.success, true);
+      createdIds.push(created.payload.entity_ids[0]);
+    }
+
+    for (let i = 0; i < extremePoints.length; i++) {
+      const pt = extremePoints[i];
+      const found = parseToolResult(await client.callTool({
+        name: "find_entities_in_region",
+        arguments: { x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y },
+      }));
+      assert.equal(found.isError, undefined);
+      assert.equal(found.payload.success, true);
+      assert.ok(
+        found.payload.entity_ids.includes(createdIds[i]),
+        `expected point at (${pt.x}, ${pt.y}) to be found`,
+      );
+    }
+
+    // 3. create_box at 1e12 + export_3mf terminates cleanly and produces valid 3MF zip
+    const boxRes = parseToolResult(await client.callTool({
+      name: "create_box",
+      arguments: { x: 1e12, y: 1e12, z: 0, width: 100, height: 100, depth: 100 },
+    }));
+    assert.equal(boxRes.isError, undefined);
+    assert.equal(boxRes.payload.success, true);
+
+    const exportRes = parseToolResult(await client.callTool({
+      name: "export_3mf",
+      arguments: {},
+    }));
+    assert.equal(exportRes.isError, undefined);
+    assert.equal(exportRes.payload.success, true);
+    const zipBuf = Buffer.from(exportRes.payload.data.base64, "base64");
+    assert.equal(zipBuf.subarray(0, 2).toString("ascii"), "PK", "export_3mf must return a valid ZIP archive");
+  });
+});
+
+test("buildPdfFromSvg and batch_generate_pdf enforce SVG byte budgets and reject duplicate drawing_ids", async (t) => {
+  assert.equal(MAX_PDF_SVG_BYTES, 8 * 1024 * 1024);
+  assert.equal(MAX_PDF_SHEET_SVG_BYTES, MAX_PDF_SVG_BYTES + MAX_PDF_SHEET_SVG_HEADROOM_BYTES);
+  assert.equal(BATCH_DRAWING_LIMITS.maxPdfSvgBytesPerDrawing, MAX_PDF_SVG_BYTES);
+  assert.equal(BATCH_DRAWING_LIMITS.maxBatchPdfSvgBytes, MAX_BATCH_PDF_SVG_BYTES);
+
+  // 1. Direct buildPdfFromSvg rejects >8 MiB input SVG with byte count and budget in error
+  const oversizedSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">${"a".repeat(MAX_PDF_SVG_BYTES + 1)}</svg>`;
+  const oversizedBytes = Buffer.byteLength(oversizedSvg, "utf8");
+  await assert.rejects(
+    () => buildPdfFromSvg({ title: "TooBig", svg: oversizedSvg }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.ok(err.message.includes(String(oversizedBytes)), `error must include measured bytes: ${err.message}`);
+      assert.ok(err.message.includes(String(MAX_PDF_SVG_BYTES)), `error must include budget: ${err.message}`);
+      return true;
+    },
+  );
+
+  // 2. Direct buildPdfFromSvg rejects composed sheet SVG exceeding MAX_PDF_SHEET_SVG_BYTES
+  const nearLimitSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">${"b".repeat(MAX_PDF_SVG_BYTES - 1024)}</svg>`;
+  const hugeTitle = "T".repeat(MAX_PDF_SHEET_SVG_HEADROOM_BYTES + 2048);
+  await assert.rejects(
+    () => buildPdfFromSvg({ title: hugeTitle, svg: nearLimitSvg }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.ok(err.message.includes(String(MAX_PDF_SHEET_SVG_BYTES)), `error must include sheet budget: ${err.message}`);
+      return true;
+    },
+  );
+
+  // 3. Normal SVG succeeds cleanly
+  const validPdf = await buildPdfFromSvg({
+    title: "Normal Sheet",
+    svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="10" y="10" width="80" height="80" fill="none" stroke="#000"/></svg>',
+    sheetSize: "A4",
+  });
+  assert.equal(validPdf.subarray(0, 8).toString("ascii"), "%PDF-1.4");
+
+  // 4. Integration: batch_generate_pdf rejects duplicate IDs, oversized per-drawing SVG, and aggregate batch budget
+  const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-pdf-budget-test-")));
+  const prevRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
+  try {
+    await withConnectedClient(async (client) => {
+      await client.callTool({ name: "create_line", arguments: { x1: 0, y1: 0, x2: 100, y2: 100 } });
+      const drawingIds: string[] = [];
+      for (let i = 0; i < 5; i++) {
+        const layout = parseToolResult(await client.callTool({
+          name: "create_map_layout",
+          arguments: { name: `BudgetSheet_${i}`, sheet_size: "A4" },
+        }));
+        assert.equal(layout.payload.success, true);
+        drawingIds.push(layout.payload.data.drawing.id);
+      }
+
+      // Normal batch export succeeds
+      const okDir = path.join(tmpDir, "ok-pdf");
+      const okRes = parseToolResult(await client.callTool({
+        name: "batch_generate_pdf",
+        arguments: { drawing_ids: [drawingIds[0], drawingIds[1]], output_dir: okDir },
+      }));
+      assert.equal(okRes.isError, undefined);
+      assert.equal(okRes.payload.success, true);
+      assert.equal(okRes.payload.data.count, 2);
+
+      // Duplicate drawing_ids rejected before rasterization
+      const dupDir = path.join(tmpDir, "dup-pdf");
+      const dupRes = parseToolResult(await client.callTool({
+        name: "batch_generate_pdf",
+        arguments: { drawing_ids: [drawingIds[0], drawingIds[0]], output_dir: dupDir },
+      }));
+      assert.equal(dupRes.payload.success, false);
+      assert.match(dupRes.payload.error, /duplicate drawing_ids/i);
+
+      // Oversized single drawing (> 8 MiB) rejected before sharp rasterization
+      const mockOver = t.mock.method(Renderer.prototype, "renderSvg", () => oversizedSvg);
+      const overDir = path.join(tmpDir, "over-pdf");
+      const overRes = parseToolResult(await client.callTool({
+        name: "batch_generate_pdf",
+        arguments: { drawing_ids: [drawingIds[0]], output_dir: overDir },
+      }));
+      assert.equal(overRes.payload.success, false);
+      assert.ok(overRes.payload.error.includes(String(MAX_PDF_SVG_BYTES)));
+      mockOver.mock.restore();
+
+      // Aggregate batch SVG budget (> 32 MiB across 5 drawings of 7 MiB each = 35 MiB) rejected
+      const sevenMbSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">${"c".repeat(7 * 1024 * 1024)}</svg>`;
+      const mockAgg = t.mock.method(Renderer.prototype, "renderSvg", () => sevenMbSvg);
+      const aggDir = path.join(tmpDir, "agg-pdf");
+      const aggRes = parseToolResult(await client.callTool({
+        name: "batch_generate_pdf",
+        arguments: { drawing_ids: drawingIds, output_dir: aggDir },
+      }));
+      assert.equal(aggRes.payload.success, false);
+      assert.ok(aggRes.payload.error.includes(String(MAX_BATCH_PDF_SVG_BYTES)));
+      mockAgg.mock.restore();
     });
   } finally {
     if (prevRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;

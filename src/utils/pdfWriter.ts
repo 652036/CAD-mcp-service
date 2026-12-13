@@ -1,6 +1,25 @@
 import { promisify } from "node:util";
 import { deflate } from "node:zlib";
 import { escapeXml, FONT_FAMILY } from "./common.js";
+import { TABLE_RENDER_LIMITS } from "./tableLimits.js";
+
+export const MAX_PDF_SVG_BYTES = TABLE_RENDER_LIMITS.maxSvgBytes;
+export const MAX_PDF_SHEET_SVG_HEADROOM_BYTES = 64 * 1024;
+export const MAX_PDF_SHEET_SVG_BYTES = MAX_PDF_SVG_BYTES + MAX_PDF_SHEET_SVG_HEADROOM_BYTES;
+
+export function assertPdfSvgByteBudget(
+  svg: string,
+  maxBytes = MAX_PDF_SVG_BYTES,
+  label = "SVG input",
+): number {
+  const bytes = Buffer.byteLength(svg, "utf8");
+  if (bytes > maxBytes) {
+    throw new Error(
+      `PDF export aborted: ${label} size (${bytes} bytes) exceeds maximum allowed SVG budget (${maxBytes} bytes).`,
+    );
+  }
+  return bytes;
+}
 
 export interface PdfSheetSpec {
   widthPt: number;
@@ -79,12 +98,15 @@ function composeSheetSvg(
 export async function buildPdfFromSvg(options: {
   title: string; svg: string; sheetSize?: string; summaryLines?: string[];
 }): Promise<Buffer> {
+  assertPdfSvgByteBudget(options.svg, MAX_PDF_SVG_BYTES, "SVG input");
+
   const sheet = resolveSheetMediaBox(options.sheetSize);
   const maxDim = 1600, aspect = sheet.widthPt / sheet.heightPt;
   const pxW = aspect >= 1 ? maxDim : Math.max(400, Math.round(maxDim * aspect));
   const pxH = aspect >= 1 ? Math.max(400, Math.round(maxDim / aspect)) : maxDim;
 
   const sheetSvg = composeSheetSvg(options.title, options.svg, sheet, options.summaryLines ?? [], pxW, pxH);
+  assertPdfSvgByteBudget(sheetSvg, MAX_PDF_SHEET_SVG_BYTES, "composed sheet SVG");
   const sharp = (await import("sharp")).default;
   const white = { r: 255, g: 255, b: 255 };
   const rendered = await sharp(Buffer.from(sheetSvg, "utf8"), { density: 150 })

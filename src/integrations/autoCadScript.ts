@@ -390,14 +390,32 @@ function Assert-SafeAutoCadCommand($raw) {
       $start = $i; $i += 1; $closed = $false
       while ($i -lt $raw.Length) {
         $qch = $raw[$i]
-        if ($qch -eq [char]13 -or $qch -eq [char]10 -or $qch -eq [char]3 -or $qch -eq [char]27) {
+        $qcode = [int][char]$qch
+        if ($qch -eq ' ' -or $qch -eq [char]9) {
+          Fail 'INVALID_ARGUMENT' 'Whitespace is not permitted inside quoted AutoCAD command arguments.'
+        }
+        if ($qcode -lt 32 -or $qcode -eq 127) {
           Fail 'INVALID_ARGUMENT' 'Control or newline characters are not permitted inside quoted AutoCAD command arguments.'
+        }
+        if ($qch -eq '(' -or $qch -eq ')') {
+          Fail 'INVALID_ARGUMENT' 'AutoLISP expressions are not permitted inside quoted AutoCAD command arguments.'
+        }
+        if ($qch -eq ';') {
+          Fail 'INVALID_ARGUMENT' 'Command separators are not permitted inside quoted AutoCAD command arguments.'
         }
         if ($qch -eq '"') { $i += 1; $closed = $true; break }
         $i += 1
       }
       if (-not $closed) { Fail 'INVALID_ARGUMENT' 'Unterminated double-quoted string in AutoCAD command.' }
-      $cur.Add(@{ kind = 'quoted'; raw = $raw.Substring($start, $i - $start) })
+      $quotedRaw = $raw.Substring($start, $i - $start)
+      $quotedInner = $quotedRaw.Substring(1, $quotedRaw.Length - 2)
+      if ($quotedInner.Length -eq 0) {
+        Fail 'INVALID_ARGUMENT' 'Empty double-quoted strings are not permitted in AutoCAD commands.'
+      }
+      if ($quotedInner -match '(?i)\^c') {
+        Fail 'INVALID_ARGUMENT' 'Cancel sequences (^C) are not permitted inside quoted AutoCAD command arguments.'
+      }
+      $cur.Add(@{ kind = 'quoted'; raw = $quotedRaw; value = $quotedInner })
       continue
     }
     $start = $i
@@ -433,16 +451,16 @@ function Assert-SafeAutoCadCommand($raw) {
       }
       $previousPrompt = $zoomPrompt
       $zoomPrompt = $null
-      if ($tok.kind -eq 'quoted') { continue }
-      if ($previousPrompt -eq 'option' -and $tok.raw -match '^_?S(?:CALE)?$') {
+      $tokVal = if ($tok.kind -eq 'quoted') { $tok.value } else { $tok.raw }
+      if ($previousPrompt -eq 'option' -and $tokVal -match '^_?S(?:CALE)?$') {
         $zoomPrompt = 'scale'
         continue
       }
-      if ($tok.raw -match $coordRe -or $tok.raw -eq '*' -or $tok.raw -eq '@' -or ($previousPrompt -and $tok.raw -match $zoomScaleRe)) { continue }
-      $norm = ($tok.raw -replace "^['_.-]+", '').ToUpperInvariant()
+      if ($tokVal -match $coordRe -or $tokVal -eq '*' -or $tokVal -eq '@' -or ($previousPrompt -and $tokVal -match $zoomScaleRe)) { continue }
+      $norm = ($tokVal -replace "^['_.-]+", '').ToUpperInvariant()
       if ($blocked.Contains($norm)) { Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is blocked for security reasons.") }
-      if ($tok.raw -match $explicitCmdRe) {
-        $isUnderscoreOpt = ($tok.raw -match '^_[A-Za-z]+$') -and $safeOpts.Contains($norm)
+      if ($tokVal -match $explicitCmdRe) {
+        $isUnderscoreOpt = ($tokVal -match '^_[A-Za-z]+$') -and $safeOpts.Contains($norm)
         if (-not $isUnderscoreOpt -and (-not $norm -or -not $allowed.Contains($norm))) {
           Fail 'INVALID_ARGUMENT' ("AutoCAD command '" + $tok.raw + "' is not permitted by the drafting command allowlist.")
         }
