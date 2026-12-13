@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
 import shpwrite from "shp-write";
+import { GeoTIFF } from "geotiff";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { MAX_PREVIEW_DIMENSION } from "../src/core/Renderer.js";
 import { CadSession } from "../src/session/CadSession.js";
@@ -1664,4 +1665,222 @@ test("batch_generate_svg preserves literal $ replacement patterns without SVG am
     else process.env.CAD_MCP_WORKSPACE_ROOT = previousWorkspace;
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+/** Build an uncompressed 3-band RGB GeoTIFF with PlanarConfiguration = 2 (separate planes). */
+function buildPlanarSeparatedRgbGeoTiff(
+  width: number,
+  height: number,
+  rowsPerStrip: number,
+  options?: {
+    omitOffsets?: boolean;
+    omitByteCounts?: boolean;
+    truncateOffsetsBy?: number;
+    corruptOffset?: number;
+  },
+): Buffer {
+  const stripsPerPlane = Math.ceil(height / rowsPerStrip);
+  const totalStrips = stripsPerPlane * 3;
+  const bitsPerSampleBytes = 3 * 2; // 3 SHORTs (8, 8, 8)
+  const tagDefs: Array<{ tag: number; type: number; count: number; valueOrOffset: number }> = [];
+  const ifdOffset = 8;
+
+  // Determine tag count dynamically so we can test missing StripOffsets / StripByteCounts
+  const hasOffsets = !options?.omitOffsets;
+  const hasByteCounts = !options?.omitByteCounts;
+  const tagCount = 8 + (hasOffsets ? 1 : 0) + (hasByteCounts ? 1 : 0);
+  const ifdSize = 2 + tagCount * 12 + 4;
+  const bpsOffset = ifdOffset + ifdSize;
+  const offsetsCount = Math.max(0, totalStrips - (options?.truncateOffsetsBy ?? 0));
+  const stripOffsetsOffset = bpsOffset + ((bitsPerSampleBytes + 3) & ~3);
+  const stripCountsOffset = stripOffsetsOffset + totalStrips * 4;
+  const dataOffset = stripCountsOffset + totalStrips * 4;
+  const pixelBytes = width * height * 3;
+  const buf = Buffer.alloc(dataOffset + pixelBytes, 0);
+
+  buf.write("II", 0, "ascii");
+  buf.writeUInt16LE(42, 2);
+  buf.writeUInt32LE(ifdOffset, 4);
+
+  tagDefs.push({ tag: 256, type: 4, count: 1, valueOrOffset: width });
+  tagDefs.push({ tag: 257, type: 4, count: 1, valueOrOffset: height });
+  tagDefs.push({ tag: 258, type: 3, count: 3, valueOrOffset: bpsOffset });
+  tagDefs.push({ tag: 259, type: 3, count: 1, valueOrOffset: 1 }); // Compression = none
+  tagDefs.push({ tag: 262, type: 3, count: 1, valueOrOffset: 2 }); // Photometric = RGB
+  if (hasOffsets) {
+    tagDefs.push({ tag: 273, type: 4, count: offsetsCount, valueOrOffset: stripOffsetsOffset });
+  }
+  tagDefs.push({ tag: 277, type: 3, count: 1, valueOrOffset: 3 }); // SamplesPerPixel = 3
+  tagDefs.push({ tag: 278, type: 4, count: 1, valueOrOffset: rowsPerStrip });
+  if (hasByteCounts) {
+    tagDefs.push({ tag: 279, type: 4, count: totalStrips, valueOrOffset: stripCountsOffset });
+  }
+  tagDefs.push({ tag: 284, type: 3, count: 1, valueOrOffset: 2 }); // PlanarConfiguration = 2
+
+  let pos = ifdOffset;
+  buf.writeUInt16LE(tagDefs.length, pos);
+  pos += 2;
+  for (const t of tagDefs) {
+    buf.writeUInt16LE(t.tag, pos);
+    buf.writeUInt16LE(t.type, pos + 2);
+    buf.writeUInt32LE(t.count, pos + 4);
+    if (t.type === 3 && t.count === 1) {
+      buf.writeUInt16LE(t.valueOrOffset, pos + 8);
+    } else {
+      buf.writeUInt32LE(t.valueOrOffset, pos + 8);
+    }
+    pos += 12;
+  }
+  buf.writeUInt32LE(0, pos);
+
+  buf.writeUInt16LE(8, bpsOffset);
+  buf.writeUInt16LE(8, bpsOffset + 2);
+  buf.writeUInt16LE(8, bpsOffset + 4);
+
+  let cursor = dataOffset;
+  for (let plane = 0; plane < 3; plane++) {
+    for (let s = 0; s < stripsPerPlane; s++) {
+      const idx = plane * stripsPerPlane + s;
+      const rows = Math.min(rowsPerStrip, height - s * rowsPerStrip);
+      const byteCount = width * rows;
+      const stripOff = options?.corruptOffset !== undefined && idx === totalStrips - 1
+        ? options.corruptOffset
+        : cursor;
+      buf.writeUInt32LE(stripOff, stripOffsetsOffset + idx * 4);
+      buf.writeUInt32LE(byteCount, stripCountsOffset + idx * 4);
+      cursor += byteCount;
+    }
+  }
+  return buf;
+}
+
+function createCountingBufferSource(buf: Buffer, maxBytes = 128 * 1024 * 1024) {
+  let remainingBytes = maxBytes;
+  let fetchSliceCalls = 0;
+  const source = {
+    fileSize: buf.byteLength,
+    get remainingBytes() {
+      return remainingBytes;
+    },
+    get fetchSliceCalls() {
+      return fetchSliceCalls;
+    },
+    resetSliceCount() {
+      fetchSliceCalls = 0;
+    },
+    async fetch(slices: Array<{ offset: number; length: number }>, signal?: AbortSignal) {
+      return Promise.all(slices.map(async (slice) => (await source.fetchSlice(slice, signal)).data));
+    },
+    async fetchSlice({ offset, length }: { offset: number; length: number }, signal?: AbortSignal) {
+      signal?.throwIfAborted();
+      fetchSliceCalls++;
+      const readable = Math.min(length, buf.byteLength - offset);
+      remainingBytes -= readable;
+      const slice = buf.subarray(offset, offset + readable);
+      const copy = new Uint8Array(readable);
+      copy.set(slice);
+      return { offset, length: readable, data: copy.buffer };
+    },
+    async close() {},
+  };
+  return source;
+}
+
+test("validateGeoTiffPreviewRead bulk-loads strip/tile tag tables in <= 2 fetchSlice calls and validates planar/corrupt tables", async () => {
+  // 1. Multi-strip GeoTIFF (64 strips, 1 row per strip): <= 2 fetchSlice calls during validation
+  const stripBuf = buildFloat32DemGeoTiff(8, 64, Array.from({ length: 8 * 64 }, (_, i) => i), "-9999", 1);
+  const stripSource = createCountingBufferSource(stripBuf);
+  const stripTiff = await GeoTIFF.fromSource(stripSource);
+  const stripImage = await stripTiff.getImage();
+  stripSource.resetSliceCount();
+  const stripSamples = await validateGeoTiffPreviewRead(stripImage, stripSource);
+  assert.deepEqual(stripSamples, [0]);
+  assert.ok(
+    stripSource.fetchSliceCalls <= 2,
+    `Expected <= 2 fetchSlice calls for 64-strip validation, got ${stripSource.fetchSliceCalls}`,
+  );
+
+  // 2. Multi-tile RGB GeoTIFF (64x64 with 16x16 tiles = 16 tiles): <= 2 fetchSlice calls during validation
+  const dir = await mkdtemp(path.join(os.tmpdir(), "cad-mcp-tiff-bulk-"));
+  try {
+    const tiledPath = path.join(dir, "tiled-64.tif");
+    await sharp({ create: { width: 64, height: 64, channels: 3, background: { r: 10, g: 20, b: 30 } } })
+      .tiff({ compression: "none", tile: true, tileWidth: 16, tileHeight: 16 })
+      .toFile(tiledPath);
+    const tiledBuf = await readFile(tiledPath);
+    const tiledSource = createCountingBufferSource(tiledBuf);
+    const tiledTiff = await GeoTIFF.fromSource(tiledSource);
+    const tiledImage = await tiledTiff.getImage();
+    tiledSource.resetSliceCount();
+    const tiledSamples = await validateGeoTiffPreviewRead(tiledImage, tiledSource);
+    assert.deepEqual(tiledSamples, [0, 1, 2]);
+    assert.ok(
+      tiledSource.fetchSliceCalls <= 2,
+      `Expected <= 2 fetchSlice calls for 16-tile validation, got ${tiledSource.fetchSliceCalls}`,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // 3. PlanarConfiguration = 2 (3 planes x 8 strips/plane = 24 strips): <= 2 fetchSlice calls + budget enforcement
+  const planarBuf = buildPlanarSeparatedRgbGeoTiff(8, 16, 2);
+  const planarSource = createCountingBufferSource(planarBuf);
+  const planarTiff = await GeoTIFF.fromSource(planarSource);
+  const planarImage = await planarTiff.getImage();
+  assert.equal(planarImage.planarConfiguration, 2);
+  planarSource.resetSliceCount();
+  const totalPlanarBytes = 8 * 16 * 3;
+  const planarLimits = { encodedBytes: totalPlanarBytes, decodedBytes: totalPlanarBytes * 4, blockReads: 64 };
+  assert.deepEqual(await validateGeoTiffPreviewRead(planarImage, planarSource, planarLimits), [0, 1, 2]);
+  assert.ok(
+    planarSource.fetchSliceCalls <= 2,
+    `Expected <= 2 fetchSlice calls for planar-separated validation, got ${planarSource.fetchSliceCalls}`,
+  );
+  await assert.rejects(
+    validateGeoTiffPreviewRead(planarImage, planarSource, { ...planarLimits, encodedBytes: totalPlanarBytes - 1 }),
+    /GeoTIFF preview exceeds the encoded source window limit\./,
+  );
+  // Rejection when remainingBytes < total encoded bytes
+  await assert.rejects(
+    validateGeoTiffPreviewRead(planarImage, { fileSize: planarBuf.byteLength, remainingBytes: totalPlanarBytes - 1 }, planarLimits),
+    /GeoTIFF preview exceeds the encoded source window limit\./,
+  );
+
+  // 4. Missing StripByteCounts tag table (and missing StripOffsets table via loadValue)
+  const missingBcBuf = buildPlanarSeparatedRgbGeoTiff(4, 4, 2, { omitByteCounts: true });
+  const missingBcSource = createCountingBufferSource(missingBcBuf);
+  const missingBcImg = await (await GeoTIFF.fromSource(missingBcSource)).getImage();
+  await assert.rejects(
+    validateGeoTiffPreviewRead(missingBcImg, missingBcSource),
+    /Invalid GeoTIFF source block range\./,
+  );
+  const origLoadValue = planarImage.fileDirectory.loadValue.bind(planarImage.fileDirectory);
+  planarImage.fileDirectory.loadValue = (async (tag: unknown) =>
+    tag === "StripOffsets" ? undefined : origLoadValue(tag as never)) as typeof planarImage.fileDirectory.loadValue;
+  try {
+    await assert.rejects(
+      validateGeoTiffPreviewRead(planarImage, planarSource, planarLimits),
+      /Invalid GeoTIFF source block range\./,
+    );
+  } finally {
+    planarImage.fileDirectory.loadValue = origLoadValue;
+  }
+
+  // 5. Truncated StripOffsets table
+  const truncBuf = buildPlanarSeparatedRgbGeoTiff(4, 4, 2, { truncateOffsetsBy: 1 });
+  const truncSource = createCountingBufferSource(truncBuf);
+  const truncImg = await (await GeoTIFF.fromSource(truncSource)).getImage();
+  await assert.rejects(
+    validateGeoTiffPreviewRead(truncImg, truncSource),
+    /Invalid GeoTIFF source block range\./,
+  );
+
+  // 6. Out-of-range block offset (offset + length > fileSize)
+  const badOffBuf = buildPlanarSeparatedRgbGeoTiff(4, 4, 2, { corruptOffset: 999_999 });
+  const badOffSource = createCountingBufferSource(badOffBuf);
+  const badOffImg = await (await GeoTIFF.fromSource(badOffSource)).getImage();
+  await assert.rejects(
+    validateGeoTiffPreviewRead(badOffImg, badOffSource),
+    /Invalid GeoTIFF source block range\./,
+  );
 });

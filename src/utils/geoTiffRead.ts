@@ -122,12 +122,16 @@ export async function validateGeoTiffPreviewRead(
   // store a complete grid of blocks for each band.
   const offsets = image.isTiled ? "TileOffsets" : "StripOffsets";
   const byteCounts = image.isTiled ? "TileByteCounts" : "StripByteCounts";
+  const [offsetTable, byteCountTable] = await Promise.all([
+    image.fileDirectory.loadValue(offsets),
+    image.fileDirectory.loadValue(byteCounts),
+  ]);
   let encodedBytes = 0;
   for (const plane of separatePlanes ? samples : [0]) {
     for (let block = 0; block < blockCount; block++) {
       const index = plane * blockCount + block;
-      const offset = Number(await image.fileDirectory.loadValueIndexed(offsets, index));
-      const length = Number(await image.fileDirectory.loadValueIndexed(byteCounts, index));
+      const offset = Number(offsetTable?.[index]);
+      const length = Number(byteCountTable?.[index]);
       if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0 ||
           (length > 0 && length > source.fileSize - offset)) {
         throw new Error("Invalid GeoTIFF source block range.");
