@@ -13,7 +13,9 @@
 - Layers: `create_layer`, `list_layers`, `get_layer_list`, `delete_layer`, `rename_layer`, `set_layer_visible`, `set_layer_locked`, `set_layer_color`
 - Preview: `render_preview_svg`, `render_preview`
 
-`render_preview`, `cad://preview/current`, and inline `render_preview_svg` cap the source SVG at 4 MiB of UTF-8. Filter `entity_ids` for a smaller preview or use `render_preview_svg` with `path` for a disk-only export.
+`render_preview`, `cad://preview/current`, and inline `render_preview_svg` cap the source SVG at 4 MiB of UTF-8. `render_preview` also caps inline PNG responses at 8 MiB and accepts `path` (defaulting to a metadata-only disk export unless `include_content: true`). Filter `entity_ids` for a smaller preview or pass `path` for a disk-only export.
+
+`list_entities`, `find_entities_by_layer`, `find_entities_in_region`, `find_entities_by_property`, and `list_entities_by_domain_kind` paginate results (`limit` defaults to 200, max 1000; `offset` defaults to 0). The `cad://entities/list`, `cad://domain/sampling_points`, and `cad://domain/profile_lines` resources cap output at 200 entities and return a truncated summary object when exceeded.
 
 ## Query, Measurement, And Modification
 
@@ -54,11 +56,11 @@
 
 `render_raster_layer_png` defaults to at most 1024 pixels per side and allows a maximum of 4096 pixels per side and 16,777,216 output pixels. Each GeoTIFF operation reads at most 128 MiB from disk, including metadata. Before decoding a preview, the reader checks the encoded ranges for all selected blocks, limits the combined estimated decoded block and native window storage to 128 MiB, and allows up to 16,384 block and band combinations. Crop or downsample larger GeoTIFFs before previewing them.
 
-`import_shapefile` applies the `CAD_MCP_MAX_READ_BYTES` limit (64 MiB by default) to the combined bytes of the `.shp` and any `.dbf` sidecar. Text export tools cap inline content at 8 MiB, including Base64 expansion. With `encoding: "both"`, the limit includes both representations. For larger exports, use a tool that accepts `path` and leave `include_content` unset.
+`import_shapefile` applies the `CAD_MCP_MAX_READ_BYTES` limit (64 MiB by default) to the combined bytes of the `.shp` and any `.dbf` sidecar. Inline `content` imports (UTF-8 and Base64) also enforce `CAD_MCP_MAX_READ_BYTES` before decoding or writing temp files. Text export tools cap inline content at 8 MiB, including Base64 expansion. With `encoding: "both"`, the limit includes both representations. For larger exports, use a tool that accepts `path` and leave `include_content` unset.
 
 Polygon area tools allow up to one million candidate edge pairs per ring during self-intersection checks.
 
-Adding views and rendering a composite drawing (`generate_pdf`) allow up to 64 views per drawing sheet. Existing projects with larger drawings can still be opened and saved. `generate_pdf` applies aggregate table render limits and an 8 MiB SVG byte budget to each drawing, including drawings without views.
+Adding views and rendering a composite drawing (`generate_pdf`) allow up to 64 views per drawing sheet. Existing projects with larger drawings can still be opened and saved. `generate_pdf` applies aggregate table render limits and an 8 MiB SVG byte budget to each drawing, including drawings without views. `batch_generate_pdf` enforces the same 8 MiB per-drawing SVG budget and a 32 MiB aggregate batch SVG budget; `batch_generate_svg` and `batch_generate_pdf` reject duplicate `drawing_ids`.
 
 ## Live AutoCAD Tools
 
@@ -79,4 +81,4 @@ For deliberate window takeover, use `autocad_list_documents` first; its `data.ap
 
 `autocad_get_variables({names:["CMDACTIVE","CMDNAMES","CLAYER","INSUNITS"]})` reads 1–50 system variables. Names must begin with a letter, contain only letters/digits/underscores, and be at most 64 characters. Layer/entity calls read the live document while respecting the binding; they do not query the internal session.
 
-`autocad_send_command({command, waitForIdle?, timeoutMs?})` accepts at most 16000 characters. It rejects a busy document or a bound document that is no longer active. `waitForIdle` defaults to false; `timeoutMs` accepts 1000–30000 milliseconds and bounds idle polling after COM `SendCommand` returns. A separate 45-second bridge timeout bounds blocking COM calls. A successful tool result reports `submitted` or `idle_observed`, neither of which proves command correctness. If polling expires, `data.state` is `timeout`, with MCP `isError: true`, JSON `success: false`, and the command observations preserved under `data`. Inspect intended effects with live queries. Commands are not retried; after errors/timeouts, do not resend before checking the drawing and command state. Other bridge failures also include both error flags.
+`autocad_send_command({command, waitForIdle?, timeoutMs?})` accepts at most 16000 characters. Double-quoted tokens disallow whitespace, ASCII control characters, parentheses, semicolons, empty quotes, and `^C`, and their unquoted values are validated against the command blocklist and drafting allowlist. It rejects a busy document or a bound document that is no longer active. `waitForIdle` defaults to false; `timeoutMs` accepts 1000–30000 milliseconds and bounds idle polling after COM `SendCommand` returns. A separate 45-second bridge timeout bounds blocking COM calls. A successful tool result reports `submitted` or `idle_observed`, neither of which proves command correctness. If polling expires, `data.state` is `timeout`, with MCP `isError: true`, JSON `success: false`, and the command observations preserved under `data`. Inspect intended effects with live queries. Commands are not retried; after errors/timeouts, do not resend before checking the drawing and command state. Other bridge failures also include both error flags.
