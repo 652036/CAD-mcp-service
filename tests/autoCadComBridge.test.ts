@@ -202,8 +202,8 @@ test("detach participates in the queue so later calls cannot revive a pending at
   assert.equal(requests[1].target, null);
 });
 
-test("AutoCadComBridge preserves Chinese, quotes and newlines in command parameters", async () => {
-  const command = '_-LAYER _M "中文 \'quoted\' $(Write-Output injected)" \r\n_.ZOOM _E\n';
+test("AutoCadComBridge preserves quotes and newlines in command parameters without PowerShell interpolation", async () => {
+  const command = '_.ZOOM "_E"\r\n_.LINE "0,0" "10,10"\n';
   let capturedScript = "";
   const bridge = new AutoCadComBridge(async (script) => {
     capturedScript = script;
@@ -481,10 +481,10 @@ test("AutoCadComBridge rejects space-chained non-allowlisted commands while pres
     else process.env.CAD_MCP_AUTOCAD_EXTRA_COMMANDS = prev;
   }
 
-  // Valid quoted layer/text arguments, negative coordinates/numbers, prompt options, and chained allowlisted commands must pass
+  // Valid unquoted drafting arguments, safe quoted tokens, negative coordinates/numbers, prompt options, and chained allowlisted commands must pass
   const validPayloads = [
-    '_-LAYER _M "MyLayer"',
-    '_.TEXT 0,0 2.5 0 "Hello World"',
+    '_.ZOOM "_E"',
+    '_.CIRCLE "0,0" "10"',
     "_.LINE -10,5 20,-30",
     "_.CIRCLE 0,0 -45",
     "_.CIRCLE @ 10",
@@ -524,4 +524,55 @@ test("one-shot and worker scripts share the ModelSpace entities dispatch", () =>
 
   const oneShot = buildAutoCadScript({ action: "entities", params: { limit: 1 }, target: null });
   assert.equal(entitiesDispatch(buildAutoCadWorkerScript()), entitiesDispatch(oneShot));
+});
+
+test("AutoCadComBridge rejects quoted AutoLISP markers, quoted blocked commands, empty/whitespace quotes, and quoted whitespace-delimited tokens", async () => {
+  let callCount = 0;
+  const bridge = new AutoCadComBridge(async () => {
+    callCount += 1;
+    return JSON.stringify({ command: "", documentName: "demo.dwg", documentPath: "C:/demo.dwg", state: "submitted", commandActive: 0, isQuiescent: true });
+  });
+
+  const quotedMaliciousPayloads = [
+    'ZOOM E " (marker) "',
+    'ZOOM E "(princ 1)"',
+    'ZOOM E " SETVAR "',
+    'ZOOM E "SETVAR"',
+    'ZOOM E "_SHELL"',
+    'ZOOM E ";SHELL"',
+    'ZOOM E "foo;bar"',
+    'ZOOM E "^C^CSHELL"',
+    'ZOOM E "^c^cSHELL"',
+    'ZOOM E ""',
+    'ZOOM E "   "',
+    'ZOOM E "\t"',
+    'ZOOM E "\x07"',
+    'ZOOM E "UNKNOWN_CMD"',
+    '_-LAYER _M "MyLayer"',
+    '_.TEXT 0,0 2.5 0 "Hello World"',
+    '_-LAYER _M "中文 \'quoted\' $(Write-Output injected)" \r\n_.ZOOM _E\n',
+  ];
+
+  for (const payload of quotedMaliciousPayloads) {
+    assert.throws(
+      () => validateAutoCadCommand(payload),
+      /INVALID_ARGUMENT/,
+      `validateAutoCadCommand must reject quoted payload: ${JSON.stringify(payload)}`,
+    );
+    await assert.rejects(
+      bridge.sendCommand(payload, { allowUnbound: true }),
+      /INVALID_ARGUMENT/,
+      `sendCommand must reject quoted payload: ${JSON.stringify(payload)}`,
+    );
+  }
+  assert.equal(callCount, 0, "runner must never be invoked for rejected quoted payloads");
+
+  // PowerShell defense-in-depth guard must mirror quoted-token restrictions with no bypass
+  const script = buildAutoCadScript({ action: "command", params: { command: "_.REGEN" }, target: null });
+  assert.ok(!script.includes("if ($tok.kind -eq 'quoted') { continue }"), "PowerShell guard must not skip quoted tokens");
+  assert.ok(script.includes("Whitespace is not permitted inside quoted AutoCAD command arguments."), "PowerShell guard must reject whitespace inside quotes");
+  assert.ok(script.includes("AutoLISP expressions are not permitted inside quoted AutoCAD command arguments."), "PowerShell guard must reject parentheses inside quotes");
+  assert.ok(script.includes("Command separators are not permitted inside quoted AutoCAD command arguments."), "PowerShell guard must reject semicolons inside quotes");
+  assert.ok(script.includes("Empty double-quoted strings are not permitted in AutoCAD commands."), "PowerShell guard must reject empty quotes");
+  assert.ok(script.includes("Cancel sequences (^C) are not permitted inside quoted AutoCAD command arguments."), "PowerShell guard must reject ^C inside quotes");
 });

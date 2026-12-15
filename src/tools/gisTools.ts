@@ -3,7 +3,7 @@ import { z } from "zod";
 import proj4 from "proj4";
 import type { GeoReferenceMetadata } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { toolError } from "../utils/common.js";
+import { createPoint3dSchema, toolError } from "../utils/common.js";
 import { normalizeProjectCrs, normalizeProjectExtent, normalizeProjectOrigin, transformBetweenLocalAndWorld } from "../utils/crs.js";
 import { mcpJson } from "./mcpJson.js";
 
@@ -23,8 +23,6 @@ proj4.defs([
   ...cgcs2000Zones(4513, true),
   ...cgcs2000Zones(4534, false),
 ]);
-
-const createPoint3dSchema = (desc: string) => z.object({ x: z.number(), y: z.number(), z: z.number().optional() }).describe(desc);
 
 function createReprojector(from: string, to: string) {
   let converter: proj4.Converter | undefined;

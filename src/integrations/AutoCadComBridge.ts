@@ -407,7 +407,7 @@ function getExtraAllowedCommands(): Set<string> {
 }
 
 type ParsedToken =
-  | { kind: "quoted"; raw: string }
+  | { kind: "quoted"; raw: string; value: string }
   | { kind: "unquoted"; raw: string }
   | { kind: "boundary" };
 
@@ -442,8 +442,18 @@ export function validateAutoCadCommand(command: string): void {
       let closed = false;
       while (i < command.length) {
         const qch = command[i];
-        if (qch === "\r" || qch === "\n" || qch === "\x03" || qch === "\x1b") {
+        const qcode = qch.charCodeAt(0);
+        if (qch === " " || qch === "\t") {
+          throw new Error("INVALID_ARGUMENT: Whitespace is not permitted inside quoted AutoCAD command arguments.");
+        }
+        if (qcode < 0x20 || qcode === 0x7f) {
           throw new Error("INVALID_ARGUMENT: Control or newline characters are not permitted inside quoted AutoCAD command arguments.");
+        }
+        if (qch === "(" || qch === ")") {
+          throw new Error("INVALID_ARGUMENT: AutoLISP expressions are not permitted inside quoted AutoCAD command arguments.");
+        }
+        if (qch === ";") {
+          throw new Error("INVALID_ARGUMENT: Command separators are not permitted inside quoted AutoCAD command arguments.");
         }
         if (qch === '"') {
           i += 1;
@@ -455,7 +465,15 @@ export function validateAutoCadCommand(command: string): void {
       if (!closed) {
         throw new Error("INVALID_ARGUMENT: Unterminated double-quoted string in AutoCAD command.");
       }
-      lines[lines.length - 1].push({ kind: "quoted", raw: command.slice(start, i) });
+      const raw = command.slice(start, i);
+      const value = raw.slice(1, -1);
+      if (value.length === 0) {
+        throw new Error("INVALID_ARGUMENT: Empty double-quoted strings are not permitted in AutoCAD commands.");
+      }
+      if (/\^c/i.test(value)) {
+        throw new Error("INVALID_ARGUMENT: Cancel sequences (^C) are not permitted inside quoted AutoCAD command arguments.");
+      }
+      lines[lines.length - 1].push({ kind: "quoted", raw, value });
       continue;
     }
 
@@ -518,21 +536,21 @@ export function validateAutoCadCommand(command: string): void {
 
       const prompt = zoomPrompt;
       zoomPrompt = undefined;
-      if (tok.kind === "quoted") continue;
+      const tokVal = tok.kind === "quoted" ? tok.value : tok.raw;
       // ZOOM accepts the factor directly or after a single Scale option.
-      if (prompt === "option" && /^_?S(?:CALE)?$/i.test(tok.raw)) {
+      if (prompt === "option" && /^_?S(?:CALE)?$/i.test(tokVal)) {
         zoomPrompt = "scale";
         continue;
       }
-      if (COORD_OR_NUMBER_RE.test(tok.raw) || SAFE_WILDCARD_TOKENS.has(tok.raw) ||
-          (prompt && AUTOCAD_ZOOM_SCALE_RE.test(tok.raw))) continue;
+      if (COORD_OR_NUMBER_RE.test(tokVal) || SAFE_WILDCARD_TOKENS.has(tokVal) ||
+          (prompt && AUTOCAD_ZOOM_SCALE_RE.test(tokVal))) continue;
 
-      const norm = normalizeCommandToken(tok.raw);
+      const norm = normalizeCommandToken(tokVal);
       if (BLOCKED_AUTOCAD_COMMANDS.has(norm)) {
         throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is blocked for security reasons.`);
       }
-      if (EXPLICIT_CMD_PREFIX_RE.test(tok.raw)) {
-        const isUnderscorePromptOption = /^_[A-Za-z]+$/.test(tok.raw) && SAFE_PROMPT_OPTIONS.has(norm);
+      if (EXPLICIT_CMD_PREFIX_RE.test(tokVal)) {
+        const isUnderscorePromptOption = /^_[A-Za-z]+$/.test(tokVal) && SAFE_PROMPT_OPTIONS.has(norm);
         if (!isUnderscorePromptOption && (!norm || !isAllowed(norm))) {
           throw new Error(`INVALID_ARGUMENT: AutoCAD command '${tok.raw}' is not permitted by the drafting command allowlist.`);
         }

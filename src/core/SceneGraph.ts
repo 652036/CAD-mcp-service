@@ -17,6 +17,29 @@ type SpatialEntry = { id: EntityId; minX: number; minY: number; maxX: number; ma
 type SpatialIndex = { cellSize: number; cells: Map<number, SpatialEntry[]>; large: SpatialEntry[] };
 type Entity2dOpts = { layer?: string; properties?: Record<string, unknown> };
 const cellHash = (gx: number, gy: number) => (Math.imul(gx, 73856093) ^ Math.imul(gy, 19349663)) | 0;
+function isSafeSpatialGridBounds(
+  gx0: number,
+  gx1: number,
+  gy0: number,
+  gy1: number,
+  cellSize: number,
+  inv: number,
+): boolean {
+  return (
+    Number.isFinite(cellSize) &&
+    cellSize > 0 &&
+    Number.isFinite(inv) &&
+    inv > 0 &&
+    Number.isSafeInteger(gx0) &&
+    Number.isSafeInteger(gx1) &&
+    Number.isSafeInteger(gy0) &&
+    Number.isSafeInteger(gy1) &&
+    gx0 <= gx1 &&
+    gy0 <= gy1 &&
+    gx1 < Number.MAX_SAFE_INTEGER &&
+    gy1 < Number.MAX_SAFE_INTEGER
+  );
+}
 const cloneGeo = (m: GeoReferenceMetadata): GeoReferenceMetadata => ({
   crs: m.crs ? fastClone(m.crs) : undefined, origin: m.origin ? fastClone(m.origin) : undefined,
   extent: m.extent ? fastClone(m.extent) : undefined, drawingScale: m.drawingScale,
@@ -258,12 +281,21 @@ export class SceneGraph {
       entries.push({ id: e.id, minX: bb.min[0], minY: bb.min[1], maxX: bb.max[0], maxY: bb.max[1] });
       sumSpan += Math.max(bb.max[0] - bb.min[0], bb.max[1] - bb.min[1]);
     }
-    const cellSize = Math.max(1, (entries.length > 0 ? sumSpan / entries.length : 100) * 2), inv = 1 / cellSize;
+    const avgSpan = entries.length > 0 && Number.isFinite(sumSpan) ? sumSpan / entries.length : 100;
+    const rawCellSize = avgSpan * 2;
+    const cellSize = Number.isFinite(rawCellSize) ? Math.max(1, rawCellSize) : 100;
+    const inv = 1 / cellSize;
     const cells = new Map<number, SpatialEntry[]>(), large: SpatialEntry[] = [];
     for (const entry of entries) {
       const gx0 = Math.floor(entry.minX * inv), gy0 = Math.floor(entry.minY * inv);
       const gx1 = Math.floor(entry.maxX * inv), gy1 = Math.floor(entry.maxY * inv);
-      if ((gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 16) { large.push(entry); continue; }
+      if (
+        !isSafeSpatialGridBounds(gx0, gx1, gy0, gy1, cellSize, inv) ||
+        (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 16
+      ) {
+        large.push(entry);
+        continue;
+      }
       for (let gx = gx0; gx <= gx1; gx++) for (let gy = gy0; gy <= gy1; gy++) {
         const h = cellHash(gx, gy); let b = cells.get(h);
         if (!b) cells.set(h, (b = []));
@@ -279,7 +311,10 @@ export class SceneGraph {
     const idx = this.ensureSpatialIndex(), inv = 1 / idx.cellSize;
     const gx0 = Math.floor(minX * inv), gy0 = Math.floor(minY * inv), gx1 = Math.floor(maxX * inv), gy1 = Math.floor(maxY * inv);
     const results: Entity2D[] = [];
-    if ((gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 4096) {
+    if (
+      !isSafeSpatialGridBounds(gx0, gx1, gy0, gy1, idx.cellSize, inv) ||
+      (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 4096
+    ) {
       for (const e of this.entities.values()) {
         if (!is2dEntity(e) || (!includeHidden && this.isLayerHidden(e.layer))) continue;
         const bb = get2dEntityBoundingBox(e);

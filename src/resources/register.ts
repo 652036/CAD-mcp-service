@@ -1,13 +1,38 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { assertPreviewSvgSize } from "../core/Renderer.js";
 import type { CadSession } from "../session/index.js";
-import { DEFAULT_LAYER } from "../utils/common.js";
+import { DEFAULT_LAYER, DEFAULT_PAGE_LIMIT } from "../utils/common.js";
 import {
   ansiStandardResource, blocksLibraryPlaceholder, dimensionStylesLibrary,
   isoStandardResource, linetypesLibrary, materialsLibraryPlaceholder, textStylesLibrary,
 } from "./libraries.js";
 import { listDrawingTemplates, readDrawingTemplate } from "./templates.js";
 import { SERVER_VERSION } from "../version.js";
+
+export const DEFAULT_RESOURCE_ENTITY_LIMIT = DEFAULT_PAGE_LIMIT;
+
+function boundEntityResource<T>(
+  items: readonly T[],
+  toolHint: string,
+  limit = DEFAULT_RESOURCE_ENTITY_LIMIT,
+): readonly T[] | {
+  entities: T[];
+  count: number;
+  total_count: number;
+  truncated: true;
+  limit: number;
+  note: string;
+} {
+  if (items.length <= limit) return items;
+  return {
+    entities: items.slice(0, limit),
+    count: limit,
+    total_count: items.length,
+    truncated: true,
+    limit,
+    note: `Results truncated to first ${limit} of ${items.length} entities. Use ${toolHint} with limit and offset to paginate all results.`,
+  };
+}
 
 function visibleEntities(session: CadSession) {
   const layers = session.sceneGraph.getLayers();
@@ -30,17 +55,17 @@ export function registerResources(server: McpServer, session: CadSession): void 
     ["cad-templates-thesis-a4-figure", "cad://templates/thesis-a4-figure", "Thesis A4 figure template", "A4 thesis figure layout template (JSON)",
       () => readDrawingTemplate("thesis-a4-figure.json")],
     ["cad-project-current", "cad://project/current", "Current project", "Project metadata and server version (JSON)",
-      async () => ({ ...sg.getProjectMetadata(), version: SERVER_VERSION, geometryBackend: await session.geometryEngine.getBackendStatus() })],
+      () => ({ ...sg.getProjectMetadata(), version: SERVER_VERSION, geometryBackend: session.geometryEngine.getCachedBackendStatus() })],
     ["cad-project-georef", "cad://project/georef", "Project georeference", "CRS, origin, extent, and drawing scale metadata (JSON)",
       () => sg.getGeoReference()],
     ["cad-project-extent", "cad://project/extent", "Project extent", "Active project extent for mapping and layout workflows (JSON)",
       () => ({ extent: sg.getGeoReference().extent ?? null })],
-    ["cad-entities-list", "cad://entities/list", "Entities list", "All entities in the current scene (JSON array)",
-      () => sg.listEntities()],
-    ["cad-domain-sampling-points", "cad://domain/sampling_points", "Sampling points", "Sampling point entities and attributes in the current scene (JSON)",
-      () => visibleEntities(session).filter((e) => e.properties?.kind === "sampling_point")],
-    ["cad-domain-profile-lines", "cad://domain/profile_lines", "Profile lines", "Profile line entities used for section and transect work (JSON)",
-      () => visibleEntities(session).filter((e) => e.properties?.kind === "profile_line")],
+    ["cad-entities-list", "cad://entities/list", "Entities list", `Entities in the current scene (JSON array up to ${DEFAULT_RESOURCE_ENTITY_LIMIT} items, or truncated summary object when capped)`,
+      () => boundEntityResource(sg.listEntities(), "list_entities")],
+    ["cad-domain-sampling-points", "cad://domain/sampling_points", "Sampling points", `Sampling point entities and attributes in the current scene (JSON, capped at ${DEFAULT_RESOURCE_ENTITY_LIMIT} items)`,
+      () => boundEntityResource(visibleEntities(session).filter((e) => e.properties?.kind === "sampling_point"), "list_entities_by_domain_kind")],
+    ["cad-domain-profile-lines", "cad://domain/profile_lines", "Profile lines", `Profile line entities used for section and transect work (JSON, capped at ${DEFAULT_RESOURCE_ENTITY_LIMIT} items)`,
+      () => boundEntityResource(visibleEntities(session).filter((e) => e.properties?.kind === "profile_line"), "list_entities_by_domain_kind")],
     ["cad-layers-list", "cad://layers/list", "Layers list", "Layer definitions for the current scene (JSON)",
       () => [...sg.listLayers()]],
     ["cad-parametrics-variables", "cad://parametrics/variables", "Parametric variables", "Named parameters driving the model (JSON object)",

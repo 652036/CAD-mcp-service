@@ -11,7 +11,13 @@ import * as StlParser from "../parsers/StlParser.js";
 import { importDxfToSceneData } from "../parsers/dxfImport.js";
 import { exportDxfSelection } from "../parsers/dxfWriter.js";
 import type { CadSession } from "../session/index.js";
-import { readFileBounded, readTextFileBounded } from "../utils/boundedRead.js";
+import {
+  assertInlineByteLimit,
+  decodeInlineBinaryBounded,
+  decodeInlineTextBounded,
+  readFileBounded,
+  readTextFileBounded,
+} from "../utils/boundedRead.js";
 import { DEFAULT_LAYER, ensureLayerForCreate, getLayerColorMap, toolError, unescapeXml } from "../utils/common.js";
 import { is3dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
@@ -48,18 +54,21 @@ export const IO_TOOL_NAMES = [
 async function loadInput(args: InputArgs): Promise<string> {
   if (args.path) return readTextFileBounded(await resolveAllowedReadPath(args.path), { label: "CAD input file" });
   if (!args.content) throw new Error("Either path or content is required");
-  return args.encoding === "base64" ? Buffer.from(args.content, "base64").toString("utf8") : args.content;
+  return decodeInlineTextBounded(args.content, { encoding: args.encoding, label: "CAD inline content" });
 }
 
 async function loadBinaryInput(args: InputArgs): Promise<Buffer> {
   if (args.path) return readFileBounded(await resolveAllowedReadPath(args.path), { label: "CAD binary input file" });
   if (!args.content) throw new Error("Either path or content is required");
-  if (args.encoding === "base64") return Buffer.from(args.content, "base64");
+  assertInlineByteLimit(args.content, { label: "CAD binary inline content" });
+  if (args.encoding === "base64") {
+    return decodeInlineBinaryBounded(args.content, { encoding: "base64", label: "CAD binary inline content" });
+  }
   if (!args.content.startsWith("%PDF-") && /^[A-Za-z0-9+/=\r\n]+$/.test(args.content.trim())) {
-    const dec = Buffer.from(args.content.trim(), "base64");
+    const dec = decodeInlineBinaryBounded(args.content.trim(), { encoding: "base64", label: "CAD binary inline content" });
     if (dec.subarray(0, 5).toString("ascii") === "%PDF-") return dec;
   }
-  return Buffer.from(args.content, "latin1");
+  return decodeInlineBinaryBounded(args.content, { encoding: "latin1", label: "CAD binary inline content" });
 }
 
 function collectEntities(session: CadSession, ids?: string[]): Entity[] {
@@ -637,7 +646,13 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
     ["import_obj", "OBJ", "Import OBJ content.", async (a) => StlParser.parseObjContent(await loadInput(a))],
     ["import_svg", "SVG", "Import SVG content.", async (a) => parseSvgContent(await loadInput(a))],
     ["import_stl", "STL", "Import ASCII or binary STL content into 3D entities.", async (a) => StlParser.parseStlLikeContent(
-      a.path ? await readFileBounded(await resolveAllowedReadPath(a.path), { label: "STL file" }) : !a.content ? (() => { throw new Error("Either path or content is required"); })() : a.encoding === "base64" ? Buffer.from(a.content, "base64") : a.content,
+      a.path
+        ? await readFileBounded(await resolveAllowedReadPath(a.path), { label: "STL file" })
+        : !a.content
+          ? (() => { throw new Error("Either path or content is required"); })()
+          : a.encoding === "base64"
+            ? decodeInlineBinaryBounded(a.content, { encoding: "base64", label: "STL inline content" })
+            : decodeInlineTextBounded(a.content, { encoding: "utf8", label: "STL inline content" }),
     )],
   ];
   for (const [name, formatLabel, description, loader] of imports) {
@@ -739,6 +754,7 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
     inputSchema: createInputSchema("DWG"),
   }, async (args) => {
     let validatedDwgPath: string | undefined;
+    let inlineDwgBytes: Buffer | undefined;
     if (args.path !== undefined) {
       try {
         validateConverterPath(args.path, "DWG input path");
@@ -746,14 +762,22 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
       } catch (err) {
         return toolError(err);
       }
+    } else if (args.content !== undefined) {
+      try {
+        if ((args.encoding ?? "base64") !== "base64") {
+          throw new Error("DWG payloads must be supplied as base64 `content`.");
+        }
+        inlineDwgBytes = decodeInlineBinaryBounded(args.content, { encoding: "base64", label: "DWG inline content" });
+      } catch (err) {
+        return toolError(err);
+      }
     }
     return withDwgTool("dwg2dxf", "dwg-import-", async (bin, scratch) => {
       let dwgPath = validatedDwgPath;
       if (!dwgPath) {
-        if (!args.content) throw new Error("Either `path` or base64 `content` is required.");
-        if ((args.encoding ?? "base64") !== "base64") throw new Error("DWG payloads must be supplied as base64 `content`.");
+        if (!inlineDwgBytes) throw new Error("Either `path` or base64 `content` is required.");
         dwgPath = path.join(scratch, "input.dwg");
-        await writeFile(dwgPath, Buffer.from(args.content, "base64"));
+        await writeFile(dwgPath, inlineDwgBytes);
       }
       const dxfPath = path.join(scratch, "out.dxf");
       await runConverter(bin, dwgPath, dxfPath);

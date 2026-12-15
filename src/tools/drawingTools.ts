@@ -9,6 +9,7 @@ import type { DrawingRecord, DrawingViewRecord, Entity, Entity2D } from "../core
 import {
   MAX_PREVIEW_DIMENSION,
   MAX_PREVIEW_PIXELS,
+  MAX_PREVIEW_PNG_BYTES,
   projectEntityTo2d,
   validatePreviewDimensions,
   type RendererOptions,
@@ -449,28 +450,57 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
     return { success: true, data: { drawing } };
   });
 
-  reg("render_preview", "Render current visible scene or selected entities to a base64 PNG/SVG payload using the requested view projection and active visual style. Omits raw SVG when PNG rendering succeeds unless `include_svg: true` is passed.",
+  reg("render_preview", "Render current visible scene or selected entities to a PNG/SVG preview using the requested view projection and active visual style. Optional `path` writes the image to disk and returns metadata only by default (pass `include_content: true` to also return `imageBase64`). Inline PNG responses are capped at 8 MiB. Omits raw SVG when PNG rendering succeeds unless `include_svg: true` is passed.",
     {
       entity_ids: z.array(z.string()).optional().describe("Optional subset of entity IDs to render (defaults to all visible entities)."),
       view: z.string().optional().describe('Projection view (e.g. "top", "front", "isometric"; defaults to "isometric").'),
       width: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional().describe(`Output image width in pixels (default 512, max ${MAX_PREVIEW_DIMENSION}).`),
       height: z.number().int().positive().max(MAX_PREVIEW_DIMENSION).optional().describe(`Output image height in pixels (default 512, max ${MAX_PREVIEW_DIMENSION}).`),
       include_svg: z.boolean().optional().describe("Include the intermediate raw SVG string alongside the PNG Base64 payload (defaults to false)."),
+      path: z.string().min(1).optional().describe("Optional destination file path to write the rendered preview image to disk."),
+      ...createBinaryExportOptionsSchema("path"),
     },
     async (args) => {
+      const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
       const [view, width, height] = [args.view ?? "isometric", args.width ?? 512, args.height ?? 512];
       validatePreviewDimensions(width, height);
       if (width > Math.floor(MAX_PREVIEW_PIXELS / height)) {
         throw new Error(`Invalid preview dimensions: ${width}x${height} exceeds maximum pixel count ${MAX_PREVIEW_PIXELS}`);
       }
       const opts = getSessionRenderOptions(session, { view });
-      const preview = await session.renderer.renderImagePreview(
+      const rendered = await session.renderer.renderImagePreviewBuffer(
         getVisibleEntities(session, args.entity_ids),
         width,
         height,
         { ...opts, includeSvg: args.include_svg },
       );
-      return { success: true, data: { ...preview, view, visual_style: opts.visualStyle, view_standard: opts.viewStandard, width, height } };
+      const binaryPayload = buildBinaryExportPayload(rendered.buffer, {
+        base64Field: "imageBase64",
+        byteLengthField: "byte_length",
+        pathField: "path",
+        path: safePath,
+        includeContent: args.include_content,
+        maxInlineBytes: MAX_PREVIEW_PNG_BYTES,
+      });
+      if (safePath) {
+        const dir = dirname(safePath);
+        if (dir && dir !== ".") await mkdir(dir, { recursive: true });
+        await writeFile(safePath, rendered.buffer);
+      }
+      const shouldIncludeSvg = rendered.svg !== undefined && (args.include_svg === true || (args.include_content ?? !safePath));
+      return {
+        success: true,
+        data: {
+          mimeType: rendered.mimeType,
+          ...binaryPayload,
+          ...(shouldIncludeSvg ? { svg: rendered.svg } : {}),
+          view,
+          visual_style: opts.visualStyle,
+          view_standard: opts.viewStandard,
+          width,
+          height,
+        },
+      };
     });
 
   reg("generate_pdf", "Generate a valid PDF for a drawing with sheet-matched MediaBox, rendered geometry/annotations, and CJK support. Returns metadata only by default when `path` is provided (pass `include_content: true` to also return `pdf_base64`).",

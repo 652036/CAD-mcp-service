@@ -4,8 +4,10 @@ import type { CadSession } from "../session/index.js";
 import {
   createJsonRecordSchema,
   createLengthUnitSchema,
+  createPaginationSchema,
   createPointSchema,
   ensureLayerForCreate,
+  paginateItems,
   toolError,
 } from "../utils/common.js";
 import { mcpJson } from "./mcpJson.js";
@@ -134,12 +136,27 @@ export function registerFieldSurveyTools(server: McpServer, session: CadSession)
   server.registerTool(
     "list_entities_by_domain_kind",
     {
-      description: "List entities tagged with a domain kind such as sampling_point, monitoring_well, or profile_line.",
-      inputSchema: { kind: z.string().min(1).describe("Domain kind tag to filter entities by (e.g. sampling_point, monitoring_well, profile_line, boundary_polygon).") },
+      description: "List entities tagged with a domain kind such as sampling_point, monitoring_well, or profile_line with pagination (default 200, max 1000).",
+      inputSchema: {
+        kind: z.string().min(1).describe("Domain kind tag to filter entities by (e.g. sampling_point, monitoring_well, profile_line, boundary_polygon)."),
+        ...createPaginationSchema(),
+      },
     },
     async (args) => {
-      const entities = session.sceneGraph.listEntities().filter((e) => e.properties?.kind === args.kind);
-      return mcpJson({ success: true, entity_ids: entities.map((e) => e.id), data: { entities } });
+      const matched = session.sceneGraph.listEntities().filter((e) => e.properties?.kind === args.kind);
+      const page = paginateItems(matched, { limit: args.limit, offset: args.offset });
+      return mcpJson({
+        success: true,
+        entity_ids: page.items.map((e) => e.id),
+        data: {
+          entities: page.items,
+          count: page.count,
+          total_count: page.total_count,
+          offset: page.offset,
+          limit: page.limit,
+          has_more: page.has_more,
+        },
+      });
     },
   );
 }

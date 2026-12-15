@@ -62,7 +62,7 @@ export function createBinaryExportOptionsSchema(pathParamName: "path" | "output_
 
 export type TextExportField = "content" | "dxf" | "svg";
 export type Base64ExportField = "base64" | "dxf_base64" | "svg_base64";
-export type BinaryBase64ExportField = "base64" | "dwg_base64" | "pdf_base64" | "zip_base64" | "png_base64";
+export type BinaryBase64ExportField = "base64" | "dwg_base64" | "pdf_base64" | "zip_base64" | "png_base64" | "imageBase64";
 
 export interface BuildTextExportPayloadOptions<
   TTextField extends TextExportField = "content",

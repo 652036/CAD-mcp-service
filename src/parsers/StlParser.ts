@@ -18,8 +18,66 @@ export type TriangleMesh = { positions: number[]; indices: number[] };
 const snapZero = (n: number): number => (!Number.isFinite(n) || Math.abs(n) < 1e-11 ? 0 : n);
 const fmtNum = (n: number): string => {
   const v = snapZero(n);
-  return Number.isInteger(v) ? String(v) : Number(v.toFixed(6)).toString();
+  if (Number.isInteger(v)) return String(v);
+  const abs = Math.abs(v);
+  if (abs < 1e9) {
+    const scaled = abs * 1e6;
+    const rounded = Math.round(scaled);
+    if (Math.abs(scaled - rounded) < 0.499999) {
+      if (rounded === 0) return "0";
+      return String(v < 0 ? -rounded / 1e6 : rounded / 1e6);
+    }
+  }
+  return Number(v.toFixed(6)).toString();
 };
+
+const isWsCode = (c: number): boolean =>
+  c === 32 || c === 9 || c === 13 || c === 10 || c === 11 || c === 12 ||
+  c === 0xa0 || c === 0xfeff || (c >= 0x2000 && c <= 0x200a) ||
+  c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000;
+
+function skipWs(str: string, pos: number, end: number): number {
+  while (pos < end && isWsCode(str.charCodeAt(pos))) pos++;
+  return pos;
+}
+
+function skipNonWs(str: string, pos: number, end: number): number {
+  while (pos < end && !isWsCode(str.charCodeAt(pos))) pos++;
+  return pos;
+}
+
+function startsWithAsciiCI(str: string, start: number, end: number, lowerPrefix: string): boolean {
+  const len = lowerPrefix.length;
+  if (end - start < len) return false;
+  for (let i = 0; i < len; i++) {
+    let c = str.charCodeAt(start + i);
+    if (c >= 65 && c <= 90) c += 32;
+    if (c !== lowerPrefix.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function parseObjFaceIndex(str: string, start: number, end: number): number {
+  let slash = start;
+  while (slash < end && str.charCodeAt(slash) !== 47) slash++;
+  if (slash === start) return 0;
+  let i = start;
+  let neg = false;
+  if (str.charCodeAt(i) === 45) {
+    neg = true;
+    i++;
+    if (i === slash) return NaN;
+  }
+  let val = 0;
+  for (; i < slash; i++) {
+    const d = str.charCodeAt(i) - 48;
+    if (d < 0 || d > 9) {
+      return Number(str.slice(start, slash));
+    }
+    val = val * 10 + d;
+  }
+  return neg ? -val : val;
+}
 
 function computeTriNormal(
   p0: [number, number, number],
@@ -256,38 +314,75 @@ export function parseStlLikeContent(content: string | Buffer): NewEntity3D[] {
     const bin = tryParseBinaryStl(content);
     return bin ? [meshToImportedEntity(bin, "stl-binary-import")] : parseStlLikeContent(content.toString("utf8"));
   }
-  const trimmed = content.trim();
-  if (!trimmed) return [];
-  const maybeBin = tryParseBinaryStl(Buffer.from(content, "latin1"));
-  if (maybeBin && !trimmed.toLowerCase().startsWith("solid")) {
-    return [meshToImportedEntity(maybeBin, "stl-binary-import")];
+  const len = content.length;
+  const firstNonWs = skipWs(content, 0, len);
+  if (firstNonWs >= len) return [];
+  const startsWithSolid = startsWithAsciiCI(content, firstNonWs, len, "solid");
+  if (!startsWithSolid && len >= 84) {
+    const maybeBin = tryParseBinaryStl(Buffer.from(content, "latin1"));
+    if (maybeBin) {
+      return [meshToImportedEntity(maybeBin, "stl-binary-import")];
+    }
   }
   const solids: Array<{ name: string; positions: number[]; indices: number[]; hasFacet: boolean }> = [];
   let cur: { name: string; positions: number[]; indices: number[]; hasFacet: boolean } | null = null;
-  let verts: [number, number, number][] = [];
-  for (const raw of content.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line) continue;
-    const low = line.toLowerCase();
-    if (low.startsWith("solid") && !low.startsWith("solid_")) {
-      cur = { name: line.slice(5).trim() || `stl_solid_${solids.length + 1}`, positions: [], indices: [], hasFacet: false };
-      solids.push(cur); verts = [];
-    } else if (low.startsWith("endsolid")) {
-      cur = null; verts = [];
-    } else if (low.startsWith("facet normal")) {
-      if (!cur) { cur = { name: `stl_solid_${solids.length + 1}`, positions: [], indices: [], hasFacet: true }; solids.push(cur); }
-      cur.hasFacet = true; verts = [];
-    } else if (low.startsWith("vertex ")) {
-      const p = line.split(/\s+/);
-      if (p.length >= 4) {
-        const x = Number(p[1]), y = Number(p[2]), z = Number(p[3]);
-        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) verts.push([x, y, z]);
+  const verts: number[] = [];
+  let pos = 0;
+  while (pos < len) {
+    const nl = content.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? len : nl;
+    let e = lineEnd;
+    if (e > pos && content.charCodeAt(e - 1) === 13) e--;
+    const s = skipWs(content, pos, e);
+    while (e > s && isWsCode(content.charCodeAt(e - 1))) e--;
+    pos = nl === -1 ? len : nl + 1;
+    if (s >= e) continue;
+
+    if (startsWithAsciiCI(content, s, e, "solid") && !(e - s >= 6 && content.charCodeAt(s + 5) === 95)) {
+      const nameStart = skipWs(content, s + 5, e);
+      const name = nameStart < e ? content.slice(nameStart, e) : `stl_solid_${solids.length + 1}`;
+      cur = { name, positions: [], indices: [], hasFacet: false };
+      solids.push(cur);
+      verts.length = 0;
+    } else if (startsWithAsciiCI(content, s, e, "endsolid")) {
+      cur = null;
+      verts.length = 0;
+    } else if (startsWithAsciiCI(content, s, e, "facet normal")) {
+      if (!cur) {
+        cur = { name: `stl_solid_${solids.length + 1}`, positions: [], indices: [], hasFacet: true };
+        solids.push(cur);
       }
-    } else if ((low.startsWith("endfacet") || low.startsWith("endloop")) && cur && verts.length >= 3) {
+      cur.hasFacet = true;
+      verts.length = 0;
+    } else if (startsWithAsciiCI(content, s, e, "vertex ")) {
+      const p1 = skipWs(content, s + 7, e);
+      if (p1 < e) {
+        const e1 = skipNonWs(content, p1, e);
+        const p2 = skipWs(content, e1, e);
+        if (p2 < e) {
+          const e2 = skipNonWs(content, p2, e);
+          const p3 = skipWs(content, e2, e);
+          if (p3 < e) {
+            const e3 = skipNonWs(content, p3, e);
+            const x = Number(content.slice(p1, e1));
+            const y = Number(content.slice(p2, e2));
+            const z = Number(content.slice(p3, e3));
+            if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+              verts.push(x, y, z);
+            }
+          }
+        }
+      }
+    } else if (
+      (startsWithAsciiCI(content, s, e, "endfacet") || startsWithAsciiCI(content, s, e, "endloop")) &&
+      cur &&
+      verts.length >= 9
+    ) {
       const base = cur.positions.length / 3;
-      for (const [vx, vy, vz] of verts) cur.positions.push(vx, vy, vz);
-      for (let k = 1; k + 1 < verts.length; k++) cur.indices.push(base, base + k, base + k + 1);
-      verts = [];
+      const vCount = verts.length / 3;
+      for (let k = 0; k < verts.length; k++) cur.positions.push(verts[k]);
+      for (let k = 1; k + 1 < vCount; k++) cur.indices.push(base, base + k, base + k + 1);
+      verts.length = 0;
     }
   }
   const withTris = solids.filter((s) => s.indices.length >= 3);
@@ -304,18 +399,27 @@ export function exportStlLikeContent(entities: CadEntityLike[]): string {
     const { positions, indices } = tessellateEntity3D(solid);
     for (let i = 0; i + 2 < indices.length; i += 3) {
       const i0 = indices[i] * 3, i1 = indices[i + 1] * 3, i2 = indices[i + 2] * 3;
-      const p0: [number, number, number] = [positions[i0], positions[i0 + 1], positions[i0 + 2]];
-      const p1: [number, number, number] = [positions[i1], positions[i1 + 1], positions[i1 + 2]];
-      const p2: [number, number, number] = [positions[i2], positions[i2 + 1], positions[i2 + 2]];
-      const n = computeTriNormal(p0, p1, p2);
+      const x0 = positions[i0], y0 = positions[i0 + 1], z0 = positions[i0 + 2];
+      const x1 = positions[i1], y1 = positions[i1 + 1], z1 = positions[i1 + 2];
+      const x2 = positions[i2], y2 = positions[i2 + 1], z2 = positions[i2 + 2];
+      const ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
+      const bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
+      const cnx = ay * bz - az * by, cny = az * bx - ax * bz, cnz = ax * by - ay * bx;
+      const len = Math.hypot(cnx, cny, cnz);
+      let nx = 0, ny = 0, nz = 1;
+      if (len > 1e-12) {
+        nx = snapZero(cnx / len);
+        ny = snapZero(cny / len);
+        nz = snapZero(cnz / len);
+      }
       lines.push(
-        `  facet normal ${fmtNum(n[0])} ${fmtNum(n[1])} ${fmtNum(n[2])}`,
-        "    outer loop",
-        `      vertex ${fmtNum(p0[0])} ${fmtNum(p0[1])} ${fmtNum(p0[2])}`,
-        `      vertex ${fmtNum(p1[0])} ${fmtNum(p1[1])} ${fmtNum(p1[2])}`,
-        `      vertex ${fmtNum(p2[0])} ${fmtNum(p2[1])} ${fmtNum(p2[2])}`,
-        "    endloop",
-        "  endfacet",
+        `  facet normal ${fmtNum(nx)} ${fmtNum(ny)} ${fmtNum(nz)}\n` +
+        `    outer loop\n` +
+        `      vertex ${fmtNum(x0)} ${fmtNum(y0)} ${fmtNum(z0)}\n` +
+        `      vertex ${fmtNum(x1)} ${fmtNum(y1)} ${fmtNum(z1)}\n` +
+        `      vertex ${fmtNum(x2)} ${fmtNum(y2)} ${fmtNum(z2)}\n` +
+        `    endloop\n` +
+        `  endfacet`,
       );
     }
   }
@@ -333,19 +437,32 @@ export function exportObjContent(entities: CadEntityLike[]): string {
     lines.push(`o ${solid.type}_${solid.id ?? idx}`);
     const vCount = Math.floor(positions.length / 3);
     for (let i = 0; i < vCount; i++) {
-      lines.push(`v ${fmtNum(positions[i * 3])} ${fmtNum(positions[i * 3 + 1])} ${fmtNum(positions[i * 3 + 2])}`);
+      const i3 = i * 3;
+      lines.push(`v ${fmtNum(positions[i3])} ${fmtNum(positions[i3 + 1])} ${fmtNum(positions[i3 + 2])}`);
     }
     const tCount = Math.floor(indices.length / 3);
     for (let t = 0; t < tCount; t++) {
-      const a = indices[t * 3], b = indices[t * 3 + 1], c = indices[t * 3 + 2];
-      const n = computeTriNormal(
-        [positions[a * 3], positions[a * 3 + 1], positions[a * 3 + 2]],
-        [positions[b * 3], positions[b * 3 + 1], positions[b * 3 + 2]],
-        [positions[c * 3], positions[c * 3 + 1], positions[c * 3 + 2]],
-      );
+      const t3 = t * 3;
+      const a = indices[t3], b = indices[t3 + 1], c = indices[t3 + 2];
+      const a3 = a * 3, b3 = b * 3, c3 = c * 3;
+      const x0 = positions[a3], y0 = positions[a3 + 1], z0 = positions[a3 + 2];
+      const x1 = positions[b3], y1 = positions[b3 + 1], z1 = positions[b3 + 2];
+      const x2 = positions[c3], y2 = positions[c3 + 1], z2 = positions[c3 + 2];
+      const ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
+      const bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
+      const cnx = ay * bz - az * by, cny = az * bx - ax * bz, cnz = ax * by - ay * bx;
+      const len = Math.hypot(cnx, cny, cnz);
+      let nx = 0, ny = 0, nz = 1;
+      if (len > 1e-12) {
+        nx = snapZero(cnx / len);
+        ny = snapZero(cny / len);
+        nz = snapZero(cnz / len);
+      }
       const vn = nOff + t + 1;
-      lines.push(`vn ${fmtNum(n[0])} ${fmtNum(n[1])} ${fmtNum(n[2])}`);
-      lines.push(`f ${vOff + a + 1}//${vn} ${vOff + b + 1}//${vn} ${vOff + c + 1}//${vn}`);
+      lines.push(
+        `vn ${fmtNum(nx)} ${fmtNum(ny)} ${fmtNum(nz)}\n` +
+        `f ${vOff + a + 1}//${vn} ${vOff + b + 1}//${vn} ${vOff + c + 1}//${vn}`,
+      );
     }
     vOff += vCount; nOff += tCount; idx++;
   }
@@ -353,48 +470,96 @@ export function exportObjContent(entities: CadEntityLike[]): string {
 }
 
 export function parseObjContent(content: string): NewEntity3D[] {
-  if (!content.trim()) return [];
-  const allV: [number, number, number][] = [];
-  const groups: Array<{ name: string; faces: [number, number, number][] }> = [];
-  let cur: { name: string; faces: [number, number, number][] } | null = null;
-  for (const raw of content.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    const p = line.split(/\s+/);
-    if (p[0] === "o" || p[0] === "g") {
-      cur = { name: p.slice(1).join(" ") || `obj_mesh_${groups.length + 1}`, faces: [] };
-      groups.push(cur);
-    } else if (p[0] === "v" && p.length >= 4) {
-      const x = Number(p[1]), y = Number(p[2]), z = Number(p[3]);
-      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) allV.push([x, y, z]);
-    } else if (p[0] === "f" && p.length >= 4) {
-      if (!cur) { cur = { name: `obj_mesh_${groups.length + 1}`, faces: [] }; groups.push(cur); }
-      const idxs: number[] = [];
-      for (let i = 1; i < p.length; i++) {
-        const r = Number(p[i].split("/")[0]);
-        if (!Number.isInteger(r) || r === 0) continue;
-        const resolved = r > 0 ? r - 1 : allV.length + r;
-        if (resolved >= 0 && resolved < allV.length) idxs.push(resolved);
+  const len = content.length;
+  if (skipWs(content, 0, len) >= len) return [];
+  const allV: number[] = [];
+  const groups: Array<{ name: string; faces: number[] }> = [];
+  let cur: { name: string; faces: number[] } | null = null;
+  const faceIdxs: number[] = [];
+  let pos = 0;
+  while (pos < len) {
+    const nl = content.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? len : nl;
+    let e = lineEnd;
+    if (e > pos && content.charCodeAt(e - 1) === 13) e--;
+    const s = skipWs(content, pos, e);
+    while (e > s && isWsCode(content.charCodeAt(e - 1))) e--;
+    pos = nl === -1 ? len : nl + 1;
+    if (s >= e) continue;
+
+    const c0 = content.charCodeAt(s);
+    if (c0 === 35) continue; // '#' comment
+    if (c0 === 118) { // 'v' (skip 'vn', 'vt', 'vp', etc. before tokenizing)
+      if (s + 1 >= e || !isWsCode(content.charCodeAt(s + 1))) continue;
+      const p1 = skipWs(content, s + 2, e);
+      if (p1 < e) {
+        const e1 = skipNonWs(content, p1, e);
+        const p2 = skipWs(content, e1, e);
+        if (p2 < e) {
+          const e2 = skipNonWs(content, p2, e);
+          const p3 = skipWs(content, e2, e);
+          if (p3 < e) {
+            const e3 = skipNonWs(content, p3, e);
+            const x = Number(content.slice(p1, e1));
+            const y = Number(content.slice(p2, e2));
+            const z = Number(content.slice(p3, e3));
+            if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+              allV.push(x, y, z);
+            }
+          }
+        }
       }
-      for (let k = 1; k + 1 < idxs.length; k++) cur.faces.push([idxs[0], idxs[k], idxs[k + 1]]);
+    } else if (c0 === 102) { // 'f'
+      if (s + 1 >= e || !isWsCode(content.charCodeAt(s + 1))) continue;
+      faceIdxs.length = 0;
+      const vCount = allV.length / 3;
+      let tokCount = 0;
+      let p = skipWs(content, s + 2, e);
+      while (p < e) {
+        const tokEnd = skipNonWs(content, p, e);
+        tokCount++;
+        const r = parseObjFaceIndex(content, p, tokEnd);
+        if (Number.isInteger(r) && r !== 0) {
+          const resolved = r > 0 ? r - 1 : vCount + r;
+          if (resolved >= 0 && resolved < vCount) faceIdxs.push(resolved);
+        }
+        p = skipWs(content, tokEnd, e);
+      }
+      if (tokCount >= 3) {
+        if (!cur) {
+          cur = { name: `obj_mesh_${groups.length + 1}`, faces: [] };
+          groups.push(cur);
+        }
+        for (let k = 1; k + 1 < faceIdxs.length; k++) {
+          cur.faces.push(faceIdxs[0], faceIdxs[k], faceIdxs[k + 1]);
+        }
+      }
+    } else if ((c0 === 111 || c0 === 103) && (s + 1 === e || isWsCode(content.charCodeAt(s + 1)))) { // 'o' or 'g'
+      const rawName = s + 1 < e ? content.slice(s + 1, e).trim().replace(/\s+/g, " ") : "";
+      cur = { name: rawName || `obj_mesh_${groups.length + 1}`, faces: [] };
+      groups.push(cur);
     }
   }
   const nonEmpty = groups.filter((g) => g.faces.length > 0);
   if (nonEmpty.length === 0) throw new Error("Invalid OBJ content: no valid vertices and faces found");
+  const totalVerts = allV.length / 3;
+  const remap = new Int32Array(totalVerts);
   return nonEmpty.map((g) => {
-    const map = new Map<number, number>();
-    const positions: number[] = [], indices: number[] = [];
-    const getIdx = (gi: number): number => {
-      let li = map.get(gi);
-      if (li === undefined) {
+    remap.fill(-1);
+    const positions: number[] = [];
+    const faces = g.faces;
+    const indices = new Array<number>(faces.length);
+    for (let i = 0; i < faces.length; i++) {
+      const gi = faces[i];
+      let li = remap[gi];
+      if (li === -1) {
         li = positions.length / 3;
-        const v = allV[gi];
-        positions.push(v[0], v[1], v[2]);
-        map.set(gi, li);
+        remap[gi] = li;
+        const v3 = gi * 3;
+        positions.push(allV[v3], allV[v3 + 1], allV[v3 + 2]);
       }
-      return li;
-    };
-    for (const [a, b, c] of g.faces) indices.push(getIdx(a), getIdx(b), getIdx(c));
+      indices[i] = li;
+    }
     return meshToImportedEntity({ positions, indices }, "obj-import", g.name);
   });
 }
@@ -474,13 +639,43 @@ export function exportGltfContent(entities: CadEntityLike[]): string {
   );
 }
 
+function isSafeWeldGridBounds(
+  gx0: number,
+  gx1: number,
+  gy0: number,
+  gy1: number,
+  gz0: number,
+  gz1: number,
+  invCell: number,
+): boolean {
+  return (
+    Number.isFinite(invCell) &&
+    invCell > 0 &&
+    Number.isSafeInteger(gx0) &&
+    Number.isSafeInteger(gx1) &&
+    Number.isSafeInteger(gy0) &&
+    Number.isSafeInteger(gy1) &&
+    Number.isSafeInteger(gz0) &&
+    Number.isSafeInteger(gz1) &&
+    gx0 <= gx1 &&
+    gy0 <= gy1 &&
+    gz0 <= gz1 &&
+    gx1 < Number.MAX_SAFE_INTEGER &&
+    gy1 < Number.MAX_SAFE_INTEGER &&
+    gz1 < Number.MAX_SAFE_INTEGER &&
+    gx1 - gx0 <= 2 &&
+    gy1 - gy0 <= 2 &&
+    gz1 - gz0 <= 2
+  );
+}
+
 /** Fast zero-alloc typed-array spatial-hash mesh welder with NaN/Infinity guard (INV-15). */
 export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): TriangleMesh {
   const pos = mesh.positions, idx = mesh.indices;
   const vertCount = Math.floor(pos.length / 3);
   if (vertCount === 0 || idx.length < 3) return { positions: [], indices: [] };
 
-  const tol = Math.max(tolerance, 1e-9), tolSq = tol * tol;
+  const tol = Number.isFinite(tolerance) ? Math.max(tolerance, 1e-9) : 1e-5, tolSq = tol * tol;
   const invCell = 1 / (tol * 4);
   let cellTableSize = 16;
   const targetCellSize = vertCount * 2;
@@ -502,19 +697,22 @@ export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): Triangle
     const gx0 = Math.floor((x - tol) * invCell), gx1 = Math.floor((x + tol) * invCell);
     const gy0 = Math.floor((y - tol) * invCell), gy1 = Math.floor((y + tol) * invCell);
     const gz0 = Math.floor((z - tol) * invCell), gz1 = Math.floor((z + tol) * invCell);
+    const canHash = isSafeWeldGridBounds(gx0, gx1, gy0, gy1, gz0, gz1, invCell);
     let matched = -1;
-    outer: for (let gx = gx0; gx <= gx1; gx++) {
-      const hx = Math.imul(gx, 73856093);
-      for (let gy = gy0; gy <= gy1; gy++) {
-        const hxy = hx ^ Math.imul(gy, 19349663);
-        for (let gz = gz0; gz <= gz1; gz++) {
-          const hash = hxy ^ Math.imul(gz, 83492791);
-          const slot = hash & cellMask;
-          for (let c = cellHead[slot]; c !== -1; c = cellNext[c]) {
-            if (cellHashes[c] !== hash) continue;
-            const c3 = c * 3;
-            const dx = x - weldedPos[c3], dy = y - weldedPos[c3 + 1], dz = z - weldedPos[c3 + 2];
-            if (dx * dx + dy * dy + dz * dz <= tolSq) { matched = c; break outer; }
+    if (canHash) {
+      outer: for (let gx = gx0; gx <= gx1; gx++) {
+        const hx = Math.imul(gx, 73856093);
+        for (let gy = gy0; gy <= gy1; gy++) {
+          const hxy = hx ^ Math.imul(gy, 19349663);
+          for (let gz = gz0; gz <= gz1; gz++) {
+            const hash = hxy ^ Math.imul(gz, 83492791);
+            const slot = hash & cellMask;
+            for (let c = cellHead[slot]; c !== -1; c = cellNext[c]) {
+              if (cellHashes[c] !== hash) continue;
+              const c3 = c * 3;
+              const dx = x - weldedPos[c3], dy = y - weldedPos[c3 + 1], dz = z - weldedPos[c3 + 2];
+              if (dx * dx + dy * dy + dz * dz <= tolSq) { matched = c; break outer; }
+            }
           }
         }
       }
@@ -528,17 +726,19 @@ export function weldTriangleMesh(mesh: TriangleMesh, tolerance = 1e-5): Triangle
       weldedPos[w3 + 1] = y;
       weldedPos[w3 + 2] = z;
       remap[i] = nextIdx;
-      const gx = Math.floor(x * invCell), gy = Math.floor(y * invCell), gz = Math.floor(z * invCell);
-      const hash = Math.imul(gx, 73856093) ^ Math.imul(gy, 19349663) ^ Math.imul(gz, 83492791);
-      cellHashes[nextIdx] = hash;
-      const slot = hash & cellMask;
-      const tail = cellTail[slot];
-      if (tail === -1) {
-        cellHead[slot] = nextIdx;
-      } else {
-        cellNext[tail] = nextIdx;
+      if (canHash) {
+        const gx = Math.floor(x * invCell), gy = Math.floor(y * invCell), gz = Math.floor(z * invCell);
+        const hash = Math.imul(gx, 73856093) ^ Math.imul(gy, 19349663) ^ Math.imul(gz, 83492791);
+        cellHashes[nextIdx] = hash;
+        const slot = hash & cellMask;
+        const tail = cellTail[slot];
+        if (tail === -1) {
+          cellHead[slot] = nextIdx;
+        } else {
+          cellNext[tail] = nextIdx;
+        }
+        cellTail[slot] = nextIdx;
       }
-      cellTail[slot] = nextIdx;
     }
   }
 

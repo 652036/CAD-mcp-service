@@ -10,7 +10,17 @@ import {
   parseCsvPointsWithStats,
   parseCsvRows,
 } from "../src/parsers/CsvParser.js";
-import { weldTriangleMesh, type TriangleMesh } from "../src/parsers/StlParser.js";
+import {
+  export3mfBuffer,
+  exportGltfContent,
+  exportObjContent,
+  exportStlLikeContent,
+  parseObjContent,
+  parseStlLikeContent,
+  weldTriangleMesh,
+  type CadEntityLike,
+  type TriangleMesh,
+} from "../src/parsers/StlParser.js";
 import { CadSession } from "../src/session/CadSession.js";
 import { registerAdvanced2dTools } from "../src/tools/advanced2dTools.js";
 import { registerGisIoTools } from "../src/tools/gisIoTools.js";
@@ -1016,4 +1026,204 @@ test("regression guards: offsetPolylinePoints sub-quadratic scaling, trim single
     globalThis.Float64Array = OrigFloat64Array;
     Array.from = origArrayFrom;
   }
+});
+
+test("StlParser hot loops: fmtNum, STL/OBJ/3MF export exact string parity and glTF compatibility", () => {
+  const refFmt = (n: number): string => {
+    const v = !Number.isFinite(n) || Math.abs(n) < 1e-11 ? 0 : n;
+    return Number.isInteger(v) ? String(v) : Number(v.toFixed(6)).toString();
+  };
+
+  // Mesh containing integers, -0, tiny <1e-11 values, midpoint ties, >1e9 values, and a degenerate triangle
+  const trickyMesh: TriangleMesh = {
+    positions: [
+      0, -0, 1e-12,
+      5e-7, -5e-7, 0.1234565,
+      -0.1234565, 1.0000005, 1e9 + 0.1234567,
+      10, 20, 30,
+      10, 20, 30,
+      10, 20, 30,
+    ],
+    indices: [0, 1, 2, 3, 4, 5],
+  };
+
+  const trickyEntity: CadEntityLike = {
+    id: "tricky_1",
+    type: "boolean_result",
+    coords: [0, 0, 0, 10, 20, 30],
+    properties: {
+      occtMetrics: {
+        volume: 1,
+        surfaceArea: 1,
+        centroid: [0, 0, 0],
+        bbox: { min: [0, 0, 0], max: [10, 20, 30] },
+        mesh: trickyMesh,
+      },
+    },
+  };
+
+  const boxEntity: CadEntityLike = { id: "box_1", type: "box", coords: [0, 0, 0, 10, 20, 30] };
+  const sphereEntity: CadEntityLike = { id: "sph_1", type: "sphere", coords: [5.1234567, -2.5, 0, 3.3333333] };
+
+  // Build reference STL for trickyEntity
+  const stlOut = exportStlLikeContent([trickyEntity]);
+  const p = trickyMesh.positions;
+  const ax = p[3] - p[0], ay = p[4] - p[1], az = p[5] - p[2];
+  const bx = p[6] - p[0], by = p[7] - p[1], bz = p[8] - p[2];
+  const cnx = ay * bz - az * by, cny = az * bx - ax * bz, cnz = ax * by - ay * bx;
+  const nLen = Math.hypot(cnx, cny, cnz);
+  const expectedStl = [
+    "solid cad_mcp",
+    `  facet normal ${refFmt(cnx / nLen)} ${refFmt(cny / nLen)} ${refFmt(cnz / nLen)}`,
+    "    outer loop",
+    `      vertex ${refFmt(p[0])} ${refFmt(p[1])} ${refFmt(p[2])}`,
+    `      vertex ${refFmt(p[3])} ${refFmt(p[4])} ${refFmt(p[5])}`,
+    `      vertex ${refFmt(p[6])} ${refFmt(p[7])} ${refFmt(p[8])}`,
+    "    endloop",
+    "  endfacet",
+    "  facet normal 0 0 1",
+    "    outer loop",
+    "      vertex 10 20 30",
+    "      vertex 10 20 30",
+    "      vertex 10 20 30",
+    "    endloop",
+    "  endfacet",
+    "endsolid cad_mcp",
+  ].join("\n");
+  assert.equal(stlOut, expectedStl);
+
+  // Verify exact midpoint ties and >1e9 fallback in OBJ output
+  const objOut = exportObjContent([trickyEntity]);
+  assert.ok(objOut.includes(`v ${refFmt(p[0])} ${refFmt(p[1])} ${refFmt(p[2])}\n`));
+  assert.ok(objOut.includes(`v ${refFmt(p[3])} ${refFmt(p[4])} ${refFmt(p[5])}\n`));
+  assert.ok(objOut.includes(`v ${refFmt(p[6])} ${refFmt(p[7])} ${refFmt(p[8])}\n`));
+  assert.ok(objOut.includes("vn 0 0 1\nf 4//2 5//2 6//2"));
+
+  // Verify 3MF and glTF exports remain intact
+  const buf3mf = export3mfBuffer([boxEntity, sphereEntity]);
+  assert.ok(buf3mf.byteLength > 100);
+  const gltfJson = JSON.parse(exportGltfContent([boxEntity, sphereEntity]));
+  assert.equal(gltfJson.meshes.length, 2);
+});
+
+test("StlParser hot loops: parseStlLikeContent edge cases and Latin-1 Buffer guard", () => {
+  assert.deepEqual(parseStlLikeContent("   \r\n\t  "), []);
+
+  // Multi-solid ASCII STL with CRLF, mixed case, solid_ prefix exclusion, quad fan triangulation, and leading whitespace
+  const asciiStl = [
+    "   ",
+    "  SOLID part_a",
+    "    solid_ignored_line",
+    "    Facet Normal 0 0 1",
+    "      outer loop",
+    "        Vertex 0 0 0",
+    "        Vertex 10 0 0",
+    "        Vertex 10 10 0",
+    "        Vertex 0 10 0",
+    "      ENDLOOP",
+    "    ENDFACET",
+    "  ENDSOLID part_a",
+    "  facet normal 0 1 0",
+    "    outer loop",
+    "      vertex 0 0 0",
+    "      vertex 5 0 0",
+    "      vertex 0 0 5",
+    "    endloop",
+    "  endfacet",
+  ].join("\r\n");
+
+  // Guard check: ASCII STL starting with optional whitespace + solid must NOT call Buffer.from(..., "latin1")
+  const origBufferFrom = Buffer.from;
+  let latin1Calls = 0;
+  Buffer.from = ((...args: unknown[]) => {
+    if (args[1] === "latin1") latin1Calls++;
+    return (origBufferFrom as (...a: unknown[]) => Buffer).apply(Buffer, args);
+  }) as typeof Buffer.from;
+
+  let parsedAscii: ReturnType<typeof parseStlLikeContent>;
+  try {
+    parsedAscii = parseStlLikeContent(asciiStl);
+  } finally {
+    Buffer.from = origBufferFrom;
+  }
+  assert.equal(latin1Calls, 0, "ASCII STL starting with whitespace + solid must skip Buffer.from(..., 'latin1')");
+  assert.equal(parsedAscii.length, 2);
+  assert.equal(parsedAscii[0].properties?.name, "part_a");
+  assert.equal(parsedAscii[0].properties?.source, "stl-ascii-import");
+  assert.equal(parsedAscii[0].properties?.triangleCount, 2); // quad fanned into 2 triangles
+  assert.equal(parsedAscii[1].properties?.name, "stl_solid_2"); // facet normal without solid header
+  assert.equal(parsedAscii[1].properties?.triangleCount, 1);
+
+  // Empty facet header -> stl-empty-mesh
+  const emptyMesh = parseStlLikeContent("solid empty_part\nfacet normal 0 0 1\nendsolid empty_part");
+  assert.equal(emptyMesh.length, 1);
+  assert.equal(emptyMesh[0].properties?.source, "stl-empty-mesh");
+  assert.equal(emptyMesh[0].properties?.name, "empty_part");
+
+  // Binary STL as Buffer and as non-solid Latin-1 string (>= 84 bytes)
+  const binBuf = Buffer.alloc(84 + 50, 0);
+  binBuf.write("binary_mesh_header", 0, "ascii");
+  binBuf.writeUInt32LE(1, 80);
+  // normal (0,0,1) + 3 vertices (0,0,0), (2,0,0), (0,3,0)
+  binBuf.writeFloatLE(1, 92);
+  binBuf.writeFloatLE(2, 108);
+  binBuf.writeFloatLE(3, 124);
+  const fromBuf = parseStlLikeContent(binBuf);
+  assert.equal(fromBuf.length, 1);
+  assert.equal(fromBuf[0].properties?.source, "stl-binary-import");
+  assert.equal(fromBuf[0].properties?.triangleCount, 1);
+
+  const fromLatin1Str = parseStlLikeContent(binBuf.toString("latin1"));
+  assert.equal(fromLatin1Str.length, 1);
+  assert.equal(fromLatin1Str[0].properties?.source, "stl-binary-import");
+  assert.equal(fromLatin1Str[0].properties?.triangleCount, 1);
+
+  assert.throws(
+    () => parseStlLikeContent("not valid stl"),
+    /^Error: Invalid STL content: no ASCII STL facets\/vertices or valid binary STL triangles found$|Invalid STL content: no ASCII STL facets\/vertices or valid binary STL triangles found/,
+  );
+});
+
+test("StlParser hot loops: parseObjContent edge cases, negative indices, n-gons, and Int32Array compaction", () => {
+  assert.deepEqual(parseObjContent("  \n\t "), []);
+
+  const objText = [
+    "# Leading comment",
+    "mtllib test.mtl",
+    "o   First   Group  ",
+    "v 0 0 0",
+    "v 10 0 0",
+    "v 10 10 0",
+    "v 0 10 0",
+    "vt 0.0 0.0",
+    "vn 0 0 1",
+    "# Quad face with v/vt/vn and extra whitespace",
+    "f 1/1/1   2/1/1 3/1/1 4/1/1",
+    "g",
+    "v 20 0 0",
+    "v 30 0 0",
+    "v 30 10 0",
+    "v 20 10 0",
+    "v 25 15 0",
+    "# Pentagon with negative relative indices and v//vn format",
+    "f -5//1 -4//1 -3//1 -2//1 -1//1",
+  ].join("\r\n");
+
+  const parsed = parseObjContent(objText);
+  assert.equal(parsed.length, 2);
+
+  assert.equal(parsed[0].properties?.name, "First Group");
+  assert.equal(parsed[0].properties?.source, "obj-import");
+  assert.equal(parsed[0].properties?.triangleCount, 2);
+  assert.equal(parsed[0].properties?.vertexCount, 4); // compacted to only its 4 vertices
+
+  assert.equal(parsed[1].properties?.name, "obj_mesh_2");
+  assert.equal(parsed[1].properties?.triangleCount, 3); // pentagon -> 3 fan triangles
+  assert.equal(parsed[1].properties?.vertexCount, 5); // compacted to only its 5 vertices
+  assert.deepEqual(parsed[1].coords, [20, 0, 0, 10, 15, 0]);
+
+  assert.throws(
+    () => parseObjContent("# only comments\nv 1 2 3\n"),
+    /Invalid OBJ content: no valid vertices and faces found/,
+  );
 });

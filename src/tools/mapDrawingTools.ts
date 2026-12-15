@@ -9,7 +9,7 @@ import { readDrawingTemplate } from "../resources/templates.js";
 import { assertLayerUnlocked, createPointSchema, escapeXml, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWriteDir, resolveSafeWritePath } from "../utils/pathConfinement.js";
-import { buildPdfFromSvg } from "../utils/pdfWriter.js";
+import { assertPdfSvgByteBudget, buildPdfFromSvg, MAX_PDF_SVG_BYTES } from "../utils/pdfWriter.js";
 import { computeBBox, type BBox } from "./preview/svgPreview.js";
 import { mcpJson } from "./mcpJson.js";
 
@@ -19,8 +19,11 @@ const SAFE_TEMPLATE_FILENAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]*\.json$/;
 const MAX_GRID_LINES_PER_AXIS = 200;
 const MAX_TOTAL_GRID_LINES = 400;
 export const MAX_BATCH_DRAWINGS = 50;
+export const MAX_BATCH_PDF_SVG_BYTES = 32 * 1024 * 1024;
 export const BATCH_DRAWING_LIMITS = Object.freeze({
   maxDrawings: MAX_BATCH_DRAWINGS,
+  maxPdfSvgBytesPerDrawing: MAX_PDF_SVG_BYTES,
+  maxBatchPdfSvgBytes: MAX_BATCH_PDF_SVG_BYTES,
 });
 
 function assertDrawingExists(session: CadSession, drawingId: string): DrawingRecord {
@@ -89,6 +92,7 @@ interface BatchSelectionContext {
   annotationsByDrawing: Map<string, Set<string>>;
   allAnnotations: Set<string>;
   entityBBoxes: Map<string, BBox | null>;
+  totalPdfSvgBytes: number;
 }
 
 function buildBatchSelectionContext(
@@ -106,7 +110,7 @@ function buildBatchSelectionContext(
     annotationsByDrawing.set(d.id, annSet);
     for (const id of d.annotations) allAnnotations.add(id);
   }
-  return { visibleEntities, annotationsByDrawing, allAnnotations, entityBBoxes: new Map() };
+  return { visibleEntities, annotationsByDrawing, allAnnotations, entityBBoxes: new Map(), totalPdfSvgBytes: 0 };
 }
 
 function selectEntitiesForDrawing(
@@ -304,7 +308,12 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
     "add_coordinate_grid", "Add a coordinate grid using the provided extent and spacing.",
     {
       drawing_id: reqId("Target drawing ID."),
-      extent: z.object({ minX: z.number(), minY: z.number(), maxX: z.number(), maxY: z.number() }).optional().describe("Optional grid extent ({minX, minY, maxX, maxY}); defaults to project map extent."),
+      extent: z.object({
+        minX: z.number().describe("Minimum X bound of the grid extent."),
+        minY: z.number().describe("Minimum Y bound of the grid extent."),
+        maxX: z.number().describe("Maximum X bound of the grid extent."),
+        maxY: z.number().describe("Maximum Y bound of the grid extent."),
+      }).optional().describe("Optional grid extent ({minX, minY, maxX, maxY}); defaults to project map extent."),
       spacing: z.number().positive().describe("Grid line spacing along X and Y."),
       layer: optStr('Optional target layer name (default "map_layout").'),
     },
@@ -355,6 +364,13 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
       if (args.drawing_ids.length > MAX_BATCH_DRAWINGS) {
         throw new Error(`Batch export exceeds maximum drawing limit (${args.drawing_ids.length} > ${MAX_BATCH_DRAWINGS}); split into smaller batches.`);
       }
+      const seenDrawingIds = new Set<string>();
+      for (const id of args.drawing_ids) {
+        if (seenDrawingIds.has(id)) {
+          throw new Error(`Duplicate drawing_ids are not permitted in ${name}: "${id}"`);
+        }
+        seenDrawingIds.add(id);
+      }
       const safeOutputDir = await resolveSafeWriteDir(args.output_dir);
       const allDrawings = session.drawingManager.listDrawings();
       const drawingsById = new Map(allDrawings.map((d) => [d.id, d]));
@@ -400,13 +416,24 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
   );
 
   regBatch("batch_generate_svg", "svg", async (drawing, batchContext) => renderDrawingSummarySvg(session, drawing, batchContext));
-  regBatch("batch_generate_pdf", "pdf", async (drawing, batchContext) => buildPdfFromSvg({
-    title: drawing.name,
-    svg: renderDrawingContentSvg(session, drawing, batchContext),
-    sheetSize: drawing.sheetSize,
-    summaryLines: [
-      `Template: ${drawing.template ?? "none"}`, `Sheet: ${drawing.sheetSize ?? "unspecified"}`,
-      `Views: ${drawing.views.length}`, `Annotations: ${drawing.annotations.length}`,
-    ],
-  }));
+  regBatch("batch_generate_pdf", "pdf", async (drawing, batchContext) => {
+    const svg = renderDrawingContentSvg(session, drawing, batchContext);
+    const svgBytes = assertPdfSvgByteBudget(svg, MAX_PDF_SVG_BYTES, `drawing "${drawing.name}" SVG`);
+    const nextTotalBytes = batchContext.totalPdfSvgBytes + svgBytes;
+    if (nextTotalBytes > MAX_BATCH_PDF_SVG_BYTES) {
+      throw new Error(
+        `Batch PDF export aborted: aggregate SVG size (${nextTotalBytes} bytes) exceeds maximum batch budget (${MAX_BATCH_PDF_SVG_BYTES} bytes).`,
+      );
+    }
+    batchContext.totalPdfSvgBytes = nextTotalBytes;
+    return buildPdfFromSvg({
+      title: drawing.name,
+      svg,
+      sheetSize: drawing.sheetSize,
+      summaryLines: [
+        `Template: ${drawing.template ?? "none"}`, `Sheet: ${drawing.sheetSize ?? "unspecified"}`,
+        `Views: ${drawing.views.length}`, `Annotations: ${drawing.annotations.length}`,
+      ],
+    });
+  });
 }

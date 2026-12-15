@@ -24,6 +24,65 @@ export const createPointSchema = (description = "2D point with x and y coordinat
     y: z.number().describe("Y coordinate."),
   }).describe(description);
 
+export const createPoint3dSchema = (description = "2D/3D point with x, y, and optional z coordinates.") =>
+  z.object({
+    x: z.number().describe("X coordinate."),
+    y: z.number().describe("Y coordinate."),
+    z: z.number().optional().describe("Optional Z coordinate / elevation."),
+  }).describe(description);
+
+export const DEFAULT_PAGE_LIMIT = 200;
+export const MAX_PAGE_LIMIT = 1000;
+
+export function createPaginationSchema(
+  defaultLimit = DEFAULT_PAGE_LIMIT,
+  maxLimit = MAX_PAGE_LIMIT,
+) {
+  return {
+    limit: z
+      .number()
+      .int()
+      .positive()
+      .max(maxLimit)
+      .optional()
+      .describe(`Maximum number of entities to return per page (default ${defaultLimit}, max ${maxLimit}).`),
+    offset: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe("Zero-based starting index into the matching entity list (default 0)."),
+  };
+}
+
+export interface PaginationResult<T> {
+  items: T[];
+  count: number;
+  total_count: number;
+  offset: number;
+  limit: number;
+  has_more: boolean;
+}
+
+export function paginateItems<T>(
+  items: readonly T[],
+  options: { limit?: number; offset?: number; defaultLimit?: number } = {},
+): PaginationResult<T> {
+  const total_count = items.length;
+  const offset = options.offset ?? 0;
+  const limit = options.limit ?? options.defaultLimit ?? DEFAULT_PAGE_LIMIT;
+  const page = items.slice(offset, offset + limit);
+  const has_more = offset + page.length < total_count;
+  return {
+    items: page,
+    count: page.length,
+    total_count,
+    offset,
+    limit,
+    has_more,
+  };
+}
+
 export const createJsonValueSchema = (description?: string) => {
   const leaf = () => z.union([z.string(), z.number(), z.boolean(), z.null()]);
   const level1 = () => z.union([

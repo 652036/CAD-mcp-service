@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Entity, Entity3D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { createPointSchema, toolError } from "../utils/common.js";
+import { createPoint3dSchema, createPointSchema, toolError } from "../utils/common.js";
 import { is3dEntity } from "../utils/entityKinds.js";
 import { getBoundingBox3D, getCentroid, getInertiaTensorSI, getSurfaceArea, getVolume, projectInertiaTensor } from "../utils/solidMetrics.js";
 import { listAssemblyCollisionsAsync, measureExactTargetDistanceAsync, resolveAnalysisTarget } from "../utils/assemblyAnalysis.js";
@@ -11,7 +11,6 @@ import { getCurveLengthValue } from "./queryTools.js";
 import { mcpJson } from "./mcpJson.js";
 
 const reqId = (desc: string) => z.string().min(1).describe(desc);
-const createPt3Schema = (desc: string) => z.object({ x: z.number(), y: z.number(), z: z.number().optional() }).describe(desc);
 
 function getEntity(session: CadSession, id: string): Entity {
   const entity = session.sceneGraph.getEntity(id);
@@ -120,8 +119,8 @@ export function registerAnalysisTools(server: McpServer, session: CadSession): v
   };
 
   reg("measure_distance", "Measure distance between two points.", {
-    point_a: createPt3Schema("First 2D/3D point ({x, y, z?}) in millimetres."),
-    point_b: createPt3Schema("Second 2D/3D point ({x, y, z?}) in millimetres."),
+    point_a: createPoint3dSchema("First 2D/3D point ({x, y, z?}) in millimetres."),
+    point_b: createPoint3dSchema("Second 2D/3D point ({x, y, z?}) in millimetres."),
   }, (a) => ({
     success: true,
     data: { distance: Math.hypot(a.point_a.x - a.point_b.x, a.point_a.y - a.point_b.y, (a.point_a.z ?? 0) - (a.point_b.z ?? 0)) },
