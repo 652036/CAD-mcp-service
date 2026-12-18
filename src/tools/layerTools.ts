@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { CadSession } from "../session/index.js";
-import { DEFAULT_LAYER, toolError } from "../utils/common.js";
+import { capEntityIds, DEFAULT_LAYER, toolError } from "../utils/common.js";
 import { mcpJson, type ToolPayload } from "./mcpJson.js";
 
 export const LAYER_TOOL_NAMES = [
@@ -28,7 +28,7 @@ export function registerLayerTools(server: McpServer, session: CadSession): void
       const moved = idsOnLayer(name);
       sceneGraph.deleteLayer(name);
       return {
-        success: true, entity_ids: moved,
+        success: true, ...capEntityIds(moved),
         data: { deleted: name, moved_to_layer: DEFAULT_LAYER, moved_entity_count: moved.length },
       };
     }),
@@ -47,7 +47,7 @@ export function registerLayerTools(server: McpServer, session: CadSession): void
       const moved = idsOnLayer(old_name);
       sceneGraph.renameLayer(old_name, new_name);
       return {
-        success: true, entity_ids: moved,
+        success: true, ...capEntityIds(moved),
         data: { old_name, new_name, updated_entity_count: moved.length },
       };
     }),

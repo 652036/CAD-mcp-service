@@ -87,6 +87,15 @@ test("buildBinaryExportPayload defaults to metadata-only on disk and enforces in
     () => buildBinaryExportPayload(buf, { base64Field: "base64", maxInlineBytes: 4 }),
     /exceeds inline limit/i,
   );
+  // 5 raw bytes encode to 8 Base64 bytes: passes at 8, fails at 7 even though raw byteLength (5) <= 7
+  assert.deepEqual(buildBinaryExportPayload(buf, { base64Field: "base64", maxInlineBytes: 8 }), {
+    base64: b64,
+    byte_length: 5,
+  });
+  assert.throws(
+    () => buildBinaryExportPayload(buf, { base64Field: "base64", maxInlineBytes: 7 }),
+    /8 Base64 bytes, 5 raw bytes.*exceeds inline limit of 7 bytes/i,
+  );
   // Disk metadata-only write is allowed even when buffer exceeds inline cap
   const largeDisk = buildBinaryExportPayload(buf, {
     base64Field: "base64",
@@ -95,6 +104,18 @@ test("buildBinaryExportPayload defaults to metadata-only on disk and enforces in
   });
   assert.deepEqual(largeDisk, { byte_length: 5, path: "/tmp/large.bin" });
   assert.equal(DEFAULT_MAX_INLINE_BINARY_BYTES, 8 * 1024 * 1024);
+
+  // 8 MiB raw buffer encodes to 11,184,812 Base64 bytes (> 8 MiB maxInlineBytes) and must be rejected inline
+  const eightMiB = Buffer.alloc(DEFAULT_MAX_INLINE_BINARY_BYTES);
+  assert.throws(
+    () => buildBinaryExportPayload(eightMiB, { base64Field: "base64" }),
+    /11184812 Base64 bytes, 8388608 raw bytes.*exceeds inline limit of 8388608 bytes/i,
+  );
+  // Disk-only export of 8 MiB buffer succeeds without Base64 encoding
+  assert.deepEqual(
+    buildBinaryExportPayload(eightMiB, { base64Field: "base64", path: "/tmp/8mib.bin" }),
+    { byte_length: DEFAULT_MAX_INLINE_BINARY_BYTES, path: "/tmp/8mib.bin" },
+  );
 });
 
 test("all nine text export tools default to utf8 inline and metadata-only on disk", async () => {

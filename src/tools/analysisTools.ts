@@ -170,7 +170,6 @@ export function registerAnalysisTools(server: McpServer, session: CadSession): v
   for (const [name, desc, getter] of solidMeasures) {
     reg(name, desc, {
       solid_id: reqId("Entity ID of the 3D solid to measure."),
-      axis: z.array(z.number()).optional().describe("Optional reference axis vector."),
     }, (a) => ({
       success: true, data: { value: getter(getSolid(session, a.solid_id, name)) },
     }));

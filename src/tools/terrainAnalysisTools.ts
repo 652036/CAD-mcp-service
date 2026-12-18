@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Entity, Entity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { createLengthUnitSchema, isUnsafePropertyKey, toolError } from "../utils/common.js";
+import { createLengthUnitSchema, DEFAULT_PAGE_LIMIT, isUnsafePropertyKey, MAX_PAGE_LIMIT, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import {
   computeCutFillVolumeFromSamples, computeGridSurfaceVolume, computeSectionArea,
@@ -127,13 +127,15 @@ export function registerTerrainAnalysisTools(server: McpServer, session: CadSess
 
   reg(
     "compute_section_area",
-    "Sample elevated points along a profile line and compute the section area against a baseline elevation.",
+    "Sample elevated points along a profile line and compute the section area against a baseline elevation. Omits per-point samples by default to keep responses compact; pass include_samples: true to return up to max_samples projected samples.",
     {
       profile_line_id: z.string().min(1).describe("Entity ID of the profile line or polyline."),
       sample_point_ids: z.array(z.string()).optional().describe("Optional subset of elevated point entity IDs to sample (defaults to all points)."),
       baseline_elevation: z.number().describe("Reference baseline elevation for section area integration."),
       max_offset: z.number().nonnegative().optional().describe("Optional maximum perpendicular distance from the profile line to include points."),
       unit: createLengthUnitSchema("Length unit for station, offset, and area output (inferred or default mm)."),
+      include_samples: z.boolean().optional().describe("Include projected per-point sample records in the response (defaults to false; capped by max_samples when true)."),
+      max_samples: z.number().int().positive().max(MAX_PAGE_LIMIT).optional().describe(`Maximum number of sample records to return when include_samples is true (default ${DEFAULT_PAGE_LIMIT}, max ${MAX_PAGE_LIMIT}).`),
     },
     (args) => {
       const profile = getEntity2D(session, args.profile_line_id);
@@ -149,11 +151,21 @@ export function registerTerrainAnalysisTools(server: McpServer, session: CadSess
           elevation: pt ? convertElevationToUnit(s.elevation, pt, unit) : s.elevation,
         };
       });
+      const includeSamples = args.include_samples === true;
+      const sampleCap = args.max_samples ?? DEFAULT_PAGE_LIMIT;
+      const samplesTruncated = includeSamples && samples.length > sampleCap;
       return mcpJson({
         success: true,
         data: {
           profile_line_id: profile.id, baseline_elevation: args.baseline_elevation,
-          sample_count: samples.length, samples, unit, area_unit: `${unit}^2`,
+          sample_count: samples.length,
+          ...(includeSamples
+            ? {
+                samples: samplesTruncated ? samples.slice(0, sampleCap) : samples,
+                ...(samplesTruncated ? { samples_truncated: true } : {}),
+              }
+            : {}),
+          unit, area_unit: `${unit}^2`,
           ...computeSectionArea(samples, args.baseline_elevation),
         },
       });

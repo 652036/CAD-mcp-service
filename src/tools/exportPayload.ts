@@ -157,9 +157,10 @@ export function buildBinaryExportPayload<
   const payload: Record<string, unknown> = {};
 
   if (shouldInclude) {
-    if (byteLength > maxInlineBytes) {
+    const base64ByteLength = Math.ceil(byteLength / 3) * 4;
+    if (base64ByteLength > maxInlineBytes) {
       throw new Error(
-        `Binary export payload (${byteLength} bytes) exceeds inline limit of ${maxInlineBytes} bytes. Pass \`${pathField}\` and omit the include_content option for a disk-only export.`,
+        `Binary export payload (${base64ByteLength} Base64 bytes, ${byteLength} raw bytes) exceeds inline limit of ${maxInlineBytes} bytes. Pass \`${pathField}\` and omit the include_content option for a disk-only export.`,
       );
     }
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);

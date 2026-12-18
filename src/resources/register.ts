@@ -7,6 +7,7 @@ import {
   isoStandardResource, linetypesLibrary, materialsLibraryPlaceholder, textStylesLibrary,
 } from "./libraries.js";
 import { listDrawingTemplates, readDrawingTemplate } from "./templates.js";
+import { summarizeBlockDefinition } from "../tools/organizationTools.js";
 import { SERVER_VERSION } from "../version.js";
 
 export const DEFAULT_RESOURCE_ENTITY_LIMIT = DEFAULT_PAGE_LIMIT;
@@ -72,8 +73,30 @@ export function registerResources(server: McpServer, session: CadSession): void 
       () => ({ parameters: session.parametricEngine.listParameters(), constraints: session.constraintSolver.listConstraints() })],
     ["cad-history-undo-stack", "cad://history/undo_stack", "Undo / redo stack depths", "Current undo and redo stack sizes (JSON)",
       () => { const d = session.getUndoRedoDepths(); return { undo_depth: d.undo, redo_depth: d.redo }; }],
-    ["cad-blocks-library", "cad://blocks/library", "Block library", "Static block catalog placeholder (JSON)",
-      () => ({ ...blocksLibraryPlaceholder, blocks: [...blocksLibraryPlaceholder.blocks, ...session.organizationManager.listBlocks()] })],
+    ["cad-blocks-library", "cad://blocks/library", "Block library", `Block catalog summaries (JSON, omitting entityTemplates and capped at ${DEFAULT_RESOURCE_ENTITY_LIMIT} items)`,
+      () => {
+        const allBlocks = [
+          ...blocksLibraryPlaceholder.blocks,
+          ...session.organizationManager.listBlocks().map((b) => summarizeBlockDefinition(b, false)),
+        ];
+        if (allBlocks.length <= DEFAULT_RESOURCE_ENTITY_LIMIT) {
+          return {
+            ...blocksLibraryPlaceholder,
+            blocks: allBlocks,
+            count: allBlocks.length,
+            total_count: allBlocks.length,
+          };
+        }
+        return {
+          ...blocksLibraryPlaceholder,
+          blocks: allBlocks.slice(0, DEFAULT_RESOURCE_ENTITY_LIMIT),
+          count: DEFAULT_RESOURCE_ENTITY_LIMIT,
+          total_count: allBlocks.length,
+          truncated: true,
+          limit: DEFAULT_RESOURCE_ENTITY_LIMIT,
+          note: `Results truncated to first ${DEFAULT_RESOURCE_ENTITY_LIMIT} of ${allBlocks.length} blocks. Use list_blocks with limit and offset to paginate all results.`,
+        };
+      }],
     ["cad-materials-library", "cad://materials/library", "Materials library", "Static materials catalog placeholder (JSON)",
       () => materialsLibraryPlaceholder],
     ["cad-linetypes-list", "cad://linetypes/list", "Linetypes", "Built-in line type definitions (JSON)",

@@ -8,7 +8,7 @@ import { exportEntitiesToGeoJsonWithReport, parseGeoJsonToEntities } from "../pa
 import { exportEntitiesToShapefileZipWithReport, parseShapefileToEntities } from "../parsers/ShapefileParser.js";
 import type { CadSession } from "../session/index.js";
 import { decodeInlineTextBounded, readTextFileBounded } from "../utils/boundedRead.js";
-import { assertLayerUnlocked, createLengthUnitSchema, ensureLayerForCreate, fastClone, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, capEntityIds, createLengthUnitSchema, ensureLayerForCreate, fastClone, toolError } from "../utils/common.js";
 import { transformBetweenLocalAndWorld } from "../utils/crs.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
@@ -152,7 +152,7 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
         kind: args.kind, layer: args.layer && args.layer !== "" ? args.layer : undefined,
       });
       const ids = scaleAndCommit(session, entities, args.unit, args.layer);
-      return { entity_ids: ids, data: { imported: ids.length, skipped, kind: args.kind ?? "sampling_point" } };
+      return { ...capEntityIds(ids), data: { imported: ids.length, skipped, kind: args.kind ?? "sampling_point" } };
     },
   );
 
@@ -166,7 +166,7 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
     },
     async (args) => {
       const ids = scaleAndCommit(session, parseGeoJsonToEntities(await loadInput(args)), args.unit, args.layer);
-      return { entity_ids: ids, data: { imported: ids.length } };
+      return { ...capEntityIds(ids), data: { imported: ids.length } };
     },
   );
 
@@ -182,7 +182,7 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
     async (args) => {
       const parsed = await parseShapefileToEntities({ shpPath: args.shp_path, dbfPath: args.dbf_path });
       const ids = scaleAndCommit(session, parsed, args.unit, args.layer);
-      return { entity_ids: ids, data: { imported: ids.length } };
+      return { ...capEntityIds(ids), data: { imported: ids.length } };
     },
   );
 
@@ -210,7 +210,7 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
         await writeFile(safePath, content, "utf8");
       }
       return {
-        entity_ids: report.exportedIds,
+        ...capEntityIds(report.exportedIds),
         data: {
           ...payload,
           exported_count: report.exportedIds.length, skipped_ids: report.skippedIds, skipped_count: report.skippedIds.length,
@@ -246,7 +246,7 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
         await writeFile(safePath, zip);
       }
       return {
-        entity_ids: exportedIds,
+        ...capEntityIds(exportedIds),
         data: {
           ...payload,
           skipped_ids: skippedIds, skipped_count: skippedIds.length,

@@ -33,6 +33,25 @@ export const createPoint3dSchema = (description = "2D/3D point with x, y, and op
 
 export const DEFAULT_PAGE_LIMIT = 200;
 export const MAX_PAGE_LIMIT = 1000;
+export const DEFAULT_ENTITY_IDS_LIMIT = DEFAULT_PAGE_LIMIT;
+
+export function capEntityIds(
+  entityIds: readonly string[],
+  limit = DEFAULT_ENTITY_IDS_LIMIT,
+): {
+  entity_ids: string[];
+  entity_ids_truncated?: true;
+  entity_ids_total?: number;
+} {
+  if (entityIds.length <= limit) {
+    return { entity_ids: [...entityIds] };
+  }
+  return {
+    entity_ids: entityIds.slice(0, limit),
+    entity_ids_truncated: true,
+    entity_ids_total: entityIds.length,
+  };
+}
 
 export function createPaginationSchema(
   defaultLimit = DEFAULT_PAGE_LIMIT,

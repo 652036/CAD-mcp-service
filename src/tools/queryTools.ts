@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Entity, Entity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
 import {
+  capEntityIds,
   createJsonValueSchema,
   createPaginationSchema,
   DEFAULT_LAYER,
@@ -234,7 +235,7 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
         .listEntities()
         .filter((e): e is Entity2D => is2dEntity(e) && (includeHidden || isVisible(e)) && (!selected || selected.has(e.id)));
       return mcpJson({
-        success: true, entity_ids: entities.map((e) => e.id),
+        success: true, ...capEntityIds(entities.map((e) => e.id)),
         data: { bbox: computeBBox(entities), entity_count: entities.length },
       });
     },

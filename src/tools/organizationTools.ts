@@ -1,9 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import type { BlockDefinitionWithTemplates } from "../core/OrganizationManager.js";
 import type { SceneGraph } from "../core/SceneGraph.js";
 import type { Entity, Entity2D, NewEntity, NewEntity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { assertLayerUnlocked, createPoint3dSchema, createPointSchema, DEFAULT_LAYER, isUnsafePropertyKey, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, createPaginationSchema, createPoint3dSchema, createPointSchema, DEFAULT_LAYER, isUnsafePropertyKey, paginateItems, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { mcpJson, type ToolPayload } from "./mcpJson.js";
 import { rotateEntity2D, translateEntity2D } from "./modify2dTools.js";
@@ -58,6 +59,24 @@ function resolveEntities(sceneGraph: SceneGraph, ids: readonly string[]): Entity
     if (!entity) throw new Error(`Entity not found: ${id}`);
     return entity;
   });
+}
+
+export function summarizeBlockDefinition(
+  block: BlockDefinitionWithTemplates,
+  includeTemplates = false,
+): Record<string, unknown> {
+  const { entityTemplates, ...rest } = block;
+  const templateCount = entityTemplates?.length ?? block.entities.length;
+  if (includeTemplates) {
+    return {
+      ...block,
+      template_count: templateCount,
+    };
+  }
+  return {
+    ...rest,
+    template_count: templateCount,
+  };
 }
 
 export const ORGANIZATION_TOOL_NAMES = [
@@ -153,8 +172,31 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
 
   server.registerTool(
     "list_blocks",
-    { description: "List block definitions.", inputSchema: {} },
-    async () => mcpJson({ success: true, data: { blocks: org.listBlocks() } }),
+    {
+      description: "List block definitions with pagination (default 200, max 1000). Omits entityTemplates by default and returns template_count; pass include_templates: true to embed full template geometry.",
+      inputSchema: {
+        ...createPaginationSchema(),
+        include_templates: z
+          .boolean()
+          .optional()
+          .describe("Include full entityTemplates geometry arrays for each block (defaults to false; omit for compact summaries with template_count)."),
+      },
+    },
+    async ({ limit, offset, include_templates }) => {
+      const page = paginateItems(org.listBlocks(), { limit, offset });
+      const includeTemplates = include_templates === true;
+      return mcpJson({
+        success: true,
+        data: {
+          blocks: page.items.map((block) => summarizeBlockDefinition(block, includeTemplates)),
+          count: page.count,
+          total_count: page.total_count,
+          offset: page.offset,
+          limit: page.limit,
+          has_more: page.has_more,
+        },
+      });
+    },
   );
 
   server.registerTool(
