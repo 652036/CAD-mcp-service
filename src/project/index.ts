@@ -6,4 +6,4 @@ export {
   sceneSnapshotV1Schema,
   serializeProjectFile,
 } from "./codec.js";
-export { readProjectFile, writeProjectFile } from "./io.js";
+export { readProjectFile, writeProjectFile, type WriteProjectFileOptions } from "./io.js";

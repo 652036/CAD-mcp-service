@@ -301,6 +301,31 @@ test("safeJsonParse, fastClone, GeoJSON parser, and project codec strip unsafe p
   assert.equal(Object.prototype.hasOwnProperty.call(entities[0].properties, "prototype"), false);
 });
 
+test("safeJsonParse strips Unicode-escaped unsafe keys at any depth while preserving Unicode strings and numeric arrays", () => {
+  const payload =
+    '{"\\u005f\\u005fproto\\u005f\\u005f":{"polluted":true},' +
+    '"label":"\\u4e2d\\u6587",' +
+    '"coords":[1,2.5,-3,0],' +
+    '"items":[{"\\u0063onstructor":{"bad":1},"\\u0070rototype":"drop","ok":true},[10,20,30]]}';
+  const parsed = safeJsonParse<Record<string, unknown>>(payload);
+  assert.equal(parsed.label, "中文");
+  assert.deepEqual(parsed.coords, [1, 2.5, -3, 0]);
+  assert.equal(Object.prototype.hasOwnProperty.call(parsed, "__proto__"), false);
+  assert.equal(({} as { polluted?: unknown }).polluted, undefined);
+  const items = parsed.items as Array<unknown>;
+  assert.equal(items.length, 2);
+  const first = items[0] as Record<string, unknown>;
+  assert.deepEqual(first, { ok: true });
+  assert.equal(Object.prototype.hasOwnProperty.call(first, "constructor"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(first, "prototype"), false);
+  assert.deepEqual(items[1], [10, 20, 30]);
+
+  // Primitive JSON values pass through unchanged
+  assert.equal(safeJsonParse("42"), 42);
+  assert.equal(safeJsonParse("null"), null);
+  assert.equal(safeJsonParse('"__proto__"'), "__proto__");
+});
+
 test("set_entity_property, patchEntityProperties, and insert_block reject unsafe property keys", async () => {
   await withMcpClient(
     (server, session) => {

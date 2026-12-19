@@ -1227,3 +1227,104 @@ test("StlParser hot loops: parseObjContent edge cases, negative indices, n-gons,
     /Invalid OBJ content: no valid vertices and faces found/,
   );
 });
+
+test("exportGltfContent emits compact non-indexed TRIANGLES with byte-accurate POSITION/NORMAL buffers and degenerate fallback", () => {
+  // 1. Mesh with one valid right triangle (XY plane, normal +Z) and one degenerate collinear triangle (fallback [0,0,1])
+  //    plus one triangle with normal -Y to verify exact cross-product orientation
+  const mesh: TriangleMesh = {
+    positions: [
+      // Tri 0: (0,0,0), (1000,0,0), (0,500,0) -> metres: (0,0,0), (1,0,0), (0,0.5,0), normal (0,0,1)
+      0, 0, 0,
+      1000, 0, 0,
+      0, 500, 0,
+      // Tri 1: (0,0,0), (0,0,250), (1000,0,0) -> metres: (0,0,0), (0,0,0.25), (1,0,0), normal (0,1,0)
+      0, 0, 250,
+      // Tri 2: degenerate collinear triangle at (100,200,300)
+      100, 200, 300,
+      100, 200, 300,
+      100, 200, 300,
+    ],
+    indices: [
+      0, 1, 2,
+      0, 3, 1,
+      4, 5, 6,
+    ],
+  };
+  const solid: CadEntityLike = {
+    id: "gltf_reg_1",
+    type: "boolean_result",
+    coords: [0, 0, 0, 1000, 500, 300],
+    properties: {
+      occtMetrics: {
+        volume: 1,
+        surfaceArea: 1,
+        centroid: [0, 0, 0],
+        bbox: { min: [0, 0, 0], max: [1000, 500, 300] },
+        mesh,
+      },
+    },
+  };
+
+  const gltfText = exportGltfContent([solid]);
+  // Compact JSON (no pretty-print newlines/indentation)
+  assert.equal(gltfText.includes("\n"), false, "exportGltfContent must emit compact JSON");
+  const gltf = JSON.parse(gltfText) as Record<string, any>;
+  assert.equal(gltfText, JSON.stringify(gltf));
+
+  // Non-indexed TRIANGLES primitive with only POSITION and NORMAL accessors/bufferViews
+  assert.equal(gltf.accessors.length, 2);
+  assert.equal(gltf.bufferViews.length, 2);
+  assert.equal(gltf.meshes.length, 1);
+  const prim = gltf.meshes[0].primitives[0];
+  assert.equal(prim.mode, 4);
+  assert.equal("indices" in prim, false);
+  assert.deepEqual(prim.attributes, { POSITION: 0, NORMAL: 1 });
+
+  // Verify min/max bounds in metres
+  const posAcc = gltf.accessors[0];
+  const normAcc = gltf.accessors[1];
+  assert.equal(posAcc.count, 9);
+  assert.equal(normAcc.count, 9);
+  assert.deepEqual(posAcc.min, [0, 0, 0]);
+  assert.deepEqual(posAcc.max, [1, 0.5, 0.3]);
+
+  // Decode binary buffer and verify byte-accurate Float32 POSITION and NORMAL arrays
+  const b64 = String(gltf.buffers[0].uri).replace(/^data:application\/octet-stream;base64,/, "");
+  const bin = Buffer.from(b64, "base64");
+  const posView = gltf.bufferViews[posAcc.bufferView];
+  const normView = gltf.bufferViews[normAcc.bufferView];
+  assert.equal(posView.target, 34962);
+  assert.equal(normView.target, 34962);
+  assert.equal(bin.byteLength, posView.byteLength + normView.byteLength);
+
+  const posFloats = new Float32Array(bin.buffer, bin.byteOffset + posView.byteOffset, posView.byteLength / 4);
+  const normFloats = new Float32Array(bin.buffer, bin.byteOffset + normView.byteOffset, normView.byteLength / 4);
+
+  const expectedPos = new Float32Array([
+    0, 0, 0, 1, 0, 0, 0, 0.5, 0,
+    0, 0, 0, 0, 0, 0.25, 1, 0, 0,
+    0.1, 0.2, 0.3, 0.1, 0.2, 0.3, 0.1, 0.2, 0.3,
+  ]);
+  const expectedNorm = new Float32Array([
+    0, 0, 1, 0, 0, 1, 0, 0, 1,
+    0, 1, 0, 0, 1, 0, 0, 1, 0,
+    0, 0, 1, 0, 0, 1, 0, 0, 1,
+  ]);
+  assert.deepEqual(Array.from(posFloats), Array.from(expectedPos));
+  assert.deepEqual(Array.from(normFloats), Array.from(expectedNorm));
+
+  // Empty entity list and degenerate/too-small meshes produce buffers: [] and empty scenes
+  const emptyGltf = JSON.parse(exportGltfContent([]));
+  assert.deepEqual(emptyGltf.buffers, []);
+  assert.deepEqual(emptyGltf.meshes, []);
+  assert.deepEqual(emptyGltf.scenes[0].nodes, []);
+
+  const tinySolid: CadEntityLike = {
+    id: "tiny",
+    type: "box",
+    coords: [0, 0, 0, 0, 0, 0],
+  };
+  const tinyGltf = JSON.parse(exportGltfContent([tinySolid]));
+  assert.deepEqual(tinyGltf.buffers, []);
+  assert.deepEqual(tinyGltf.meshes, []);
+});
