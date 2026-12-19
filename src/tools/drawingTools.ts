@@ -394,7 +394,7 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
     cut_line: z.array(createPointSchema("Section cut-line vertex.")).optional().describe("Section cut line points for section views."),
     center: createPointSchema("Detail view center point.").optional(),
     direction: z.string().optional().describe("Projection direction vector or label for auxiliary views."),
-    compact_snapshot: z.boolean().optional().describe("Store compact digests instead of full per-entity geometry snapshots."),
+    compact_snapshot: z.boolean().optional().describe("Store compact SHA-256 digests instead of full per-entity geometry snapshots (defaults to true; pass false for full per-entity geometry)."),
   });
   const viewSpecs: Array<[string, (a: Record<string, unknown>) => Record<string, unknown>]> = [
     ["add_view", (a) => ({ viewType: a.view_type ?? "front" })],
@@ -403,7 +403,7 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
     ["add_auxiliary_view", (a) => ({ direction: a.direction, viewKind: "auxiliary" })],
   ];
   for (const [name, buildOptions] of viewSpecs) {
-    reg(name, "Add a view with a projected 2D geometry snapshot. Set `compact_snapshot` to store digests in place of per-entity geometry.", createViewSchema(), (args) => {
+    reg(name, "Add a view with a projected 2D geometry snapshot. Defaults to compact digests (`compact_snapshot: true`); pass `compact_snapshot: false` to embed full per-entity geometry.", createViewSchema(), (args) => {
       const drawing = requireDrawing(args.drawing_id);
       if (drawing.views.length >= MAX_DRAWING_VIEWS) {
         throw new Error(`Drawing "${drawing.id}" exceeds maximum view limit (${MAX_DRAWING_VIEWS})`);
@@ -420,20 +420,20 @@ export function registerDrawingTools(server: McpServer, session: CadSession): vo
       const [viewType, scale, pos] = [args.view_type ?? name, args.scale ?? 1, [args.position?.x ?? 0, args.position?.y ?? 0] as [number, number]];
       const view = session.drawingManager.addView(args.drawing_id, sourceId, viewType, scale, pos, {
         ...buildOptions(args as Record<string, unknown>), parentViewId: args.parent_view_id,
-        ...computeViewProjectionSnapshot(session, sourceId, viewType, scale, pos, args.compact_snapshot ?? false),
+        ...computeViewProjectionSnapshot(session, sourceId, viewType, scale, pos, args.compact_snapshot ?? true),
       });
       return { success: true, data: { view } };
     });
   }
 
-  reg("update_drawing_views", "Recompute drawing views from the current scene. Set `compact_snapshot` to store digests in place of per-entity geometry.", {
+  reg("update_drawing_views", "Recompute drawing views from the current scene. Defaults to compact digests (`compact_snapshot: true`); pass `compact_snapshot: false` to embed full per-entity geometry.", {
     drawing_id: z.string().min(1).describe("Drawing sheet ID whose views will be refreshed."),
-    compact_snapshot: z.boolean().optional().describe("Store compact digests instead of full per-entity geometry snapshots."),
+    compact_snapshot: z.boolean().optional().describe("Store compact SHA-256 digests instead of full per-entity geometry snapshots (defaults to true; pass false for full per-entity geometry)."),
   }, (args) => {
     const existing = requireDrawing(args.drawing_id);
     const visibleScene = getVisibleEntities(session);
     const prevRev = typeof existing.layoutOptions?.viewRevision === "number" ? existing.layoutOptions.viewRevision : 0;
-    const compact = args.compact_snapshot ?? false;
+    const compact = args.compact_snapshot ?? true;
     const drawing = session.drawingManager.refreshDrawingViews(
       args.drawing_id,
       (v) => computeViewProjectionSnapshot(session, v.sourceId, v.viewType, v.scale, v.position, compact, visibleScene),

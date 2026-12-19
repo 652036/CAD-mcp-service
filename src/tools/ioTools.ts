@@ -18,7 +18,7 @@ import {
   readFileBounded,
   readTextFileBounded,
 } from "../utils/boundedRead.js";
-import { DEFAULT_LAYER, ensureLayerForCreate, getLayerColorMap, toolError, unescapeXml } from "../utils/common.js";
+import { capEntityIds, DEFAULT_LAYER, ensureLayerForCreate, getLayerColorMap, toolError, unescapeXml } from "../utils/common.js";
 import { is3dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
@@ -663,7 +663,7 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
           if (rec.layer) ensureLayerForCreate(session.sceneGraph, rec.layer);
           return session.sceneGraph.addEntity(e as never);
         });
-        return mcpJson({ success: true, entity_ids: ids, data: { imported: ids.length } });
+        return mcpJson({ success: true, ...capEntityIds(ids), data: { imported: ids.length } });
       } catch (err) { return toolError(err); }
     });
   }
@@ -785,7 +785,7 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
       if (!res.success) return mcpJson({ success: false, error: res.error ?? "DXF parse failed after DWG conversion", data: { skippedTypes: res.skippedTypes } });
       for (const n of res.layerNames) { try { const c = res.layerColors?.[n]; session.sceneGraph.createLayer(n, c ? { color: c } : {}); } catch { /* dup */ } }
       const ids = res.newEntities.map((e) => session.sceneGraph.addEntity(e));
-      return mcpJson({ success: true, entity_ids: ids, warnings: res.warnings.length ? res.warnings : undefined, data: { imported: res.imported, skippedTypes: res.skippedTypes } });
+      return mcpJson({ success: true, ...capEntityIds(ids), warnings: res.warnings.length ? res.warnings : undefined, data: { imported: res.imported, skippedTypes: res.skippedTypes } });
     });
   });
   server.registerTool("export_dwg", {

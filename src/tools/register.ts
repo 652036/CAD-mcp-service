@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { MAX_PREVIEW_SVG_BYTES } from "../core/Renderer.js";
 import type { SceneGraph } from "../core/SceneGraph.js";
@@ -10,6 +11,7 @@ import { exportDxfSelection } from "../parsers/dxfWriter.js";
 import type { CadSession } from "../session/index.js";
 import { decodeInlineTextBounded, readTextFileBounded } from "../utils/boundedRead.js";
 import {
+  capEntityIds,
   createLengthUnitSchema,
   createPaginationSchema,
   createPointSchema,
@@ -128,7 +130,371 @@ export const REGISTERED_TOOL_NAMES = [
   ...MAP_DRAWING_TOOL_NAMES, ...TERRAIN_ANALYSIS_TOOL_NAMES, ...RASTER_TOOL_NAMES,
 ] as const;
 
-export function registerTools(server: McpServer, session: CadSession): void {
+export type RegisteredToolName = (typeof REGISTERED_TOOL_NAMES)[number];
+export type ToolSafetyAnnotations = Required<
+  Pick<ToolAnnotations, "readOnlyHint" | "destructiveHint" | "idempotentHint" | "openWorldHint">
+>;
+
+const READ_ONLY: ToolSafetyAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+const READ_ONLY_OPEN_WORLD: ToolSafetyAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: true,
+};
+const ADDITIVE: ToolSafetyAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+const ADDITIVE_OPEN_WORLD: ToolSafetyAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: true,
+};
+const UPDATE_IDEMPOTENT: ToolSafetyAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+const UPDATE_IDEMPOTENT_OPEN_WORLD: ToolSafetyAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: true,
+};
+const DESTRUCTIVE: ToolSafetyAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+const DESTRUCTIVE_IDEMPOTENT: ToolSafetyAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+const DESTRUCTIVE_IDEMPOTENT_OPEN_WORLD: ToolSafetyAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: true,
+  openWorldHint: true,
+};
+const DESTRUCTIVE_OPEN_WORLD: ToolSafetyAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: true,
+};
+
+export const TOOL_ANNOTATIONS: Record<RegisteredToolName, ToolSafetyAnnotations> = {
+  // Core 2D creation & scene management
+  create_point: ADDITIVE,
+  create_line: ADDITIVE,
+  create_circle: ADDITIVE,
+  create_arc: ADDITIVE,
+  create_rectangle: ADDITIVE,
+  create_polygon: ADDITIVE,
+  create_polyline: ADDITIVE,
+  create_layer: UPDATE_IDEMPOTENT,
+  set_entity_layer: UPDATE_IDEMPOTENT,
+  list_entities: READ_ONLY,
+  list_layers: READ_ONLY,
+  get_entity_properties: READ_ONLY,
+  delete_entity: DESTRUCTIVE,
+  render_preview_svg: DESTRUCTIVE_IDEMPOTENT,
+  import_dxf: ADDITIVE,
+  export_dxf: DESTRUCTIVE_IDEMPOTENT,
+  begin_transaction: ADDITIVE,
+  commit_transaction: ADDITIVE,
+  rollback_transaction: DESTRUCTIVE,
+  push_undo_checkpoint: ADDITIVE,
+  undo: DESTRUCTIVE,
+  redo: DESTRUCTIVE,
+  new_project: DESTRUCTIVE_IDEMPOTENT,
+  get_project_info: READ_ONLY,
+  save_project: DESTRUCTIVE_IDEMPOTENT,
+  load_project: DESTRUCTIVE_IDEMPOTENT,
+  open_project: DESTRUCTIVE_IDEMPOTENT,
+  geometry_backend_status: READ_ONLY,
+
+  // Layer tools
+  delete_layer: DESTRUCTIVE,
+  rename_layer: DESTRUCTIVE,
+  set_layer_visible: UPDATE_IDEMPOTENT,
+  set_layer_locked: UPDATE_IDEMPOTENT,
+  set_layer_color: UPDATE_IDEMPOTENT,
+  get_layer_list: READ_ONLY,
+
+  // Query & property tools
+  get_entity_type: READ_ONLY,
+  find_entities_by_layer: READ_ONLY,
+  find_entities_in_region: READ_ONLY,
+  find_entities_by_property: READ_ONLY,
+  get_bounding_box: READ_ONLY,
+  get_curve_length: READ_ONLY,
+  set_entity_property: UPDATE_IDEMPOTENT,
+  set_entity_color: UPDATE_IDEMPOTENT,
+  set_entity_linetype: UPDATE_IDEMPOTENT,
+  set_entity_lineweight: UPDATE_IDEMPOTENT,
+
+  // Modify 2D tools
+  mirror_2d: ADDITIVE,
+  array_rectangular: ADDITIVE,
+  array_polar: ADDITIVE,
+  offset: ADDITIVE,
+
+  // 3D geometry tools
+  create_box: ADDITIVE,
+  create_sphere: ADDITIVE,
+  create_cylinder: ADDITIVE,
+  create_cone: ADDITIVE,
+  create_torus: ADDITIVE,
+  create_prism: ADDITIVE,
+  create_revolution: ADDITIVE,
+
+  // Boolean & 3D feature tools
+  boolean_union: DESTRUCTIVE,
+  boolean_subtract: DESTRUCTIVE,
+  boolean_intersect: DESTRUCTIVE,
+  fillet_3d: DESTRUCTIVE,
+  chamfer_3d: DESTRUCTIVE,
+  shell: DESTRUCTIVE,
+  draft_angle: DESTRUCTIVE,
+  loft: ADDITIVE,
+  sweep: ADDITIVE,
+
+  // Parameter & constraint tools
+  set_parameter: UPDATE_IDEMPOTENT,
+  get_parameter: READ_ONLY,
+  list_parameters: READ_ONLY,
+  update_parameter: UPDATE_IDEMPOTENT,
+  add_constraint_coincident: ADDITIVE,
+  add_constraint_parallel: ADDITIVE,
+  add_constraint_perpendicular: ADDITIVE,
+  add_constraint_tangent: ADDITIVE,
+  add_constraint_concentric: ADDITIVE,
+  add_constraint_equal: ADDITIVE,
+  add_constraint_symmetric: ADDITIVE,
+  add_constraint_horizontal: ADDITIVE,
+  add_constraint_vertical: ADDITIVE,
+  add_constraint_fixed: ADDITIVE,
+  add_constraint_midpoint: ADDITIVE,
+  add_dimension_linear: ADDITIVE,
+  add_dimension_angular: ADDITIVE,
+  add_dimension_radial: ADDITIVE,
+  add_dimension_diameter: ADDITIVE,
+
+  // Organization tools
+  create_block: UPDATE_IDEMPOTENT,
+  insert_block: ADDITIVE,
+  explode_block: DESTRUCTIVE,
+  list_blocks: READ_ONLY,
+  edit_block: UPDATE_IDEMPOTENT,
+  define_attribute: UPDATE_IDEMPOTENT,
+  create_group: ADDITIVE,
+  ungroup: DESTRUCTIVE,
+  select_group: READ_ONLY,
+
+  // Assembly tools
+  create_assembly: ADDITIVE,
+  add_component: ADDITIVE,
+  remove_component: DESTRUCTIVE,
+  mate_coincident: ADDITIVE,
+  mate_concentric: ADDITIVE,
+  mate_parallel: ADDITIVE,
+  mate_distance: ADDITIVE,
+  mate_angle: ADDITIVE,
+  set_component_flexible: UPDATE_IDEMPOTENT,
+  create_exploded_view: ADDITIVE,
+  add_explode_step: ADDITIVE,
+  animate_explode: READ_ONLY,
+
+  // Analysis tools
+  measure_distance: READ_ONLY,
+  measure_angle: READ_ONLY,
+  measure_area: READ_ONLY,
+  measure_perimeter: READ_ONLY,
+  measure_volume: READ_ONLY,
+  measure_surface_area: READ_ONLY,
+  measure_centroid: READ_ONLY,
+  measure_moment_of_inertia: READ_ONLY,
+  measure_bounding_box: READ_ONLY,
+  measure_minimum_distance: READ_ONLY,
+  check_interference: READ_ONLY,
+  check_clearance: READ_ONLY,
+  set_material: UPDATE_IDEMPOTENT,
+  get_mass_properties: READ_ONLY,
+
+  // Annotation tools
+  add_linear_dimension: ADDITIVE,
+  add_aligned_dimension: ADDITIVE,
+  add_angular_dimension: ADDITIVE,
+  add_radius_dimension: ADDITIVE,
+  add_diameter_dimension: ADDITIVE,
+  add_ordinate_dimension: ADDITIVE,
+  add_baseline_dimension: ADDITIVE,
+  add_continued_dimension: ADDITIVE,
+  add_text: ADDITIVE,
+  add_mtext: ADDITIVE,
+  add_leader: ADDITIVE,
+  add_multileader: ADDITIVE,
+  create_table: ADDITIVE,
+  set_table_cell: UPDATE_IDEMPOTENT,
+  add_surface_finish_symbol: ADDITIVE,
+  add_weld_symbol: ADDITIVE,
+  add_gdt_frame: ADDITIVE,
+  add_center_mark: ADDITIVE,
+  add_center_line: ADDITIVE,
+
+  // Drawing tools
+  create_viewport: ADDITIVE,
+  set_view_standard: UPDATE_IDEMPOTENT,
+  set_visual_style: UPDATE_IDEMPOTENT,
+  create_drawing: ADDITIVE,
+  add_view: ADDITIVE,
+  add_section_view: ADDITIVE,
+  add_detail_view: ADDITIVE,
+  add_auxiliary_view: ADDITIVE,
+  update_drawing_views: UPDATE_IDEMPOTENT,
+  render_preview: DESTRUCTIVE_IDEMPOTENT,
+  generate_pdf: DESTRUCTIVE_IDEMPOTENT,
+  generate_svg: READ_ONLY,
+
+  // IO tools
+  import_step: ADDITIVE,
+  import_iges: ADDITIVE,
+  import_obj: ADDITIVE,
+  import_svg: ADDITIVE,
+  import_stl: ADDITIVE,
+  import_pdf_as_underlay: ADDITIVE,
+  export_step: DESTRUCTIVE_IDEMPOTENT,
+  export_iges: DESTRUCTIVE_IDEMPOTENT,
+  export_stl: DESTRUCTIVE_IDEMPOTENT,
+  export_obj: DESTRUCTIVE_IDEMPOTENT,
+  export_gltf: DESTRUCTIVE_IDEMPOTENT,
+  export_svg: DESTRUCTIVE_IDEMPOTENT,
+  export_3mf: DESTRUCTIVE_IDEMPOTENT,
+  import_dwg: ADDITIVE_OPEN_WORLD,
+  export_dwg: DESTRUCTIVE_IDEMPOTENT_OPEN_WORLD,
+  dwg_tools_status: READ_ONLY_OPEN_WORLD,
+
+  // Advanced 2D tools
+  create_ellipse: ADDITIVE,
+  create_spline: ADDITIVE,
+  trim: DESTRUCTIVE,
+  extend: DESTRUCTIVE,
+  fillet_2d: DESTRUCTIVE,
+  chamfer_2d: DESTRUCTIVE,
+
+  // Topology tools
+  get_face_normal: READ_ONLY,
+  get_edge_list: READ_ONLY,
+  get_face_list: READ_ONLY,
+  get_vertex_list: READ_ONLY,
+  get_topology: READ_ONLY,
+
+  // AutoCAD COM host tools
+  autocad_status: READ_ONLY_OPEN_WORLD,
+  autocad_list_documents: READ_ONLY_OPEN_WORLD,
+  autocad_attach: UPDATE_IDEMPOTENT_OPEN_WORLD,
+  autocad_detach: UPDATE_IDEMPOTENT_OPEN_WORLD,
+  autocad_activate_document: UPDATE_IDEMPOTENT_OPEN_WORLD,
+  autocad_get_variables: READ_ONLY_OPEN_WORLD,
+  autocad_list_layers: READ_ONLY_OPEN_WORLD,
+  autocad_list_modelspace_entities: READ_ONLY_OPEN_WORLD,
+  autocad_send_command: DESTRUCTIVE_OPEN_WORLD,
+
+  // GIS & CRS tools
+  set_project_crs: UPDATE_IDEMPOTENT,
+  get_project_crs: READ_ONLY,
+  set_map_extent: UPDATE_IDEMPOTENT,
+  set_drawing_scale: UPDATE_IDEMPOTENT,
+  transform_coords: READ_ONLY,
+  reproject_point: READ_ONLY,
+  reproject_points: READ_ONLY,
+  register_crs_definition: UPDATE_IDEMPOTENT,
+  list_known_crs: READ_ONLY,
+
+  // GIS IO tools
+  import_csv_points: ADDITIVE,
+  import_geojson: ADDITIVE,
+  import_shapefile: ADDITIVE,
+  export_geojson: DESTRUCTIVE_IDEMPOTENT,
+  export_shapefile: DESTRUCTIVE_IDEMPOTENT,
+
+  // Field survey tools
+  create_sampling_point: ADDITIVE,
+  create_monitoring_well: ADDITIVE,
+  create_profile_line: ADDITIVE,
+  create_boundary_polygon: ADDITIVE,
+  list_entities_by_domain_kind: READ_ONLY,
+
+  // Map drawing tools
+  create_map_layout: ADDITIVE,
+  apply_thesis_template: UPDATE_IDEMPOTENT,
+  add_north_arrow: ADDITIVE,
+  add_scale_bar: ADDITIVE,
+  add_legend: ADDITIVE,
+  add_coordinate_grid: ADDITIVE,
+  batch_generate_svg: DESTRUCTIVE_IDEMPOTENT,
+  batch_generate_pdf: DESTRUCTIVE_IDEMPOTENT,
+
+  // Terrain analysis tools
+  measure_polygon_area_stats: READ_ONLY,
+  measure_profile_length: READ_ONLY,
+  compute_section_area: READ_ONLY,
+  compute_cut_fill_volume: READ_ONLY,
+  compute_grid_surface_volume: READ_ONLY,
+
+  // Raster tools
+  import_geotiff_metadata: READ_ONLY,
+  attach_raster_layer: UPDATE_IDEMPOTENT,
+  list_raster_layers: READ_ONLY,
+  get_raster_layer: READ_ONLY,
+  remove_raster_layer: DESTRUCTIVE,
+  set_raster_layer_visible: UPDATE_IDEMPOTENT,
+  rename_raster_layer: UPDATE_IDEMPOTENT,
+  render_raster_layer_png: DESTRUCTIVE_IDEMPOTENT,
+};
+
+function createAnnotatedServerProxy(server: McpServer): McpServer {
+  return new Proxy(server, {
+    get(target, prop) {
+      if (prop === "registerTool") {
+        return (name: string, config: Record<string, unknown>, cb: unknown) => {
+          const defaultAnnotations = Object.prototype.hasOwnProperty.call(TOOL_ANNOTATIONS, name)
+            ? TOOL_ANNOTATIONS[name as RegisteredToolName]
+            : undefined;
+          const mergedConfig = defaultAnnotations
+            ? {
+                ...config,
+                annotations: {
+                  ...defaultAnnotations,
+                  ...(config.annotations as ToolAnnotations | undefined),
+                },
+              }
+            : config;
+          return (target.registerTool as Function).call(target, name, mergedConfig, cb);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+export function registerTools(rawServer: McpServer, session: CadSession): void {
+  const server = createAnnotatedServerProxy(rawServer);
   const { sceneGraph } = session;
   const run = async (fn: () => Promise<ReturnType<typeof mcpJson>> | ReturnType<typeof mcpJson>) => {
     try { return await fn(); } catch (err) { return toolError(err); }
@@ -469,7 +835,7 @@ export function registerTools(server: McpServer, session: CadSession): void {
       }
       const entity_ids = result.newEntities.map((ent) => sceneGraph.addEntity(ent));
       return mcpJson({
-        success: true, entity_ids, warnings: result.warnings.length ? result.warnings : undefined,
+        success: true, ...capEntityIds(entity_ids), warnings: result.warnings.length ? result.warnings : undefined,
         data: { imported: result.imported, skippedTypes: result.skippedTypes, ...(path ? { path } : {}) },
       });
     }),
@@ -549,9 +915,9 @@ export function registerTools(server: McpServer, session: CadSession): void {
   }
   const autoCadBridge = new AutoCadComBridge();
   registerAutoCadTools(server, autoCadBridge);
-  if (typeof server.close === "function") {
-    const origClose = server.close.bind(server);
-    server.close = async () => {
+  if (typeof rawServer.close === "function") {
+    const origClose = rawServer.close.bind(rawServer);
+    rawServer.close = async () => {
       try {
         await origClose();
       } finally {

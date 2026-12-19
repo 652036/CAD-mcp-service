@@ -3,6 +3,8 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 export type ToolPayload = {
   success: boolean;
   entity_ids?: string[];
+  entity_ids_truncated?: boolean;
+  entity_ids_total?: number;
   data?: unknown;
   error?: string;
   warnings?: string[];

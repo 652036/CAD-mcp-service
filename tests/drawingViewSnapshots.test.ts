@@ -34,7 +34,7 @@ async function createConnectedClient(session = new CadSession()) {
   };
 }
 
-test("drawing tools preserve full snapshots by default and support compact snapshots when requested", async () => {
+test("drawing tools default to compact snapshots and support full snapshots when compact_snapshot is false", async () => {
   const session = new CadSession();
   const ctx = await createConnectedClient(session);
   try {
@@ -49,7 +49,6 @@ test("drawing tools preserve full snapshots by default and support compact snaps
       view_type: "front",
       scale: 1,
       position: { x: 0, y: 0 },
-      compact_snapshot: true,
     });
     assert.equal(baseView.success, true);
 
@@ -57,19 +56,16 @@ test("drawing tools preserve full snapshots by default and support compact snaps
       drawing_id: drawingId,
       parent_view_id: baseView.data.view.id,
       cut_line: [{ x: 0, y: 10 }, { x: 50, y: 10 }],
-      compact_snapshot: true,
     });
     const detailView = await ctx.callTool("add_detail_view", {
       drawing_id: drawingId,
       parent_view_id: baseView.data.view.id,
       center: { x: 10, y: 15 },
       scale: 2,
-      compact_snapshot: true,
     });
     const auxView = await ctx.callTool("add_auxiliary_view", {
       drawing_id: drawingId,
       direction: "isometric",
-      compact_snapshot: true,
     });
 
     for (const res of [baseView, secView, detailView, auxView]) {
@@ -87,7 +83,7 @@ test("drawing tools preserve full snapshots by default and support compact snaps
       assert.match(String(opts.projectedDigest), SHA256_HEX);
     }
 
-    const beforeSync = await ctx.callTool("update_drawing_views", { drawing_id: drawingId, compact_snapshot: true });
+    const beforeSync = await ctx.callTool("update_drawing_views", { drawing_id: drawingId });
     assert.equal(beforeSync.success, true);
     const beforeLayout = beforeSync.data.drawing.layoutOptions as Record<string, unknown>;
     assert.equal("sceneEntityIds" in beforeLayout, false);
@@ -106,7 +102,7 @@ test("drawing tools preserve full snapshots by default and support compact snaps
     session.sceneGraph.replaceEntity({ ...moved, coords: [5, 10, 80, 45] });
     assert.ok(session.sceneGraph.getEntity(circleId));
 
-    const afterSync = await ctx.callTool("update_drawing_views", { drawing_id: drawingId, compact_snapshot: true });
+    const afterSync = await ctx.callTool("update_drawing_views", { drawing_id: drawingId });
     assert.equal(afterSync.success, true);
     const afterLayout = afterSync.data.drawing.layoutOptions as Record<string, unknown>;
     const afterViewOpts = afterSync.data.drawing.views[0].options as Record<string, unknown>;
@@ -117,21 +113,30 @@ test("drawing tools preserve full snapshots by default and support compact snaps
     assert.notEqual(afterViewOpts.sourceDigest, beforeViewOpts.sourceDigest);
     assert.notEqual(afterViewOpts.projectedDigest, beforeViewOpts.projectedDigest);
 
-    const fullView = await ctx.callTool("add_view", { drawing_id: drawingId, view_type: "front" });
+    // Explicit compact_snapshot: false opts into full per-entity geometry snapshots
+    const fullView = await ctx.callTool("add_view", {
+      drawing_id: drawingId,
+      view_type: "front",
+      compact_snapshot: false,
+    });
     assert.equal(fullView.success, true);
     assert.deepEqual(fullView.data.view.options.sourceEntityIds, [lineId, circleId]);
     assert.equal(fullView.data.view.options.sourceCoordsSignature.length, 2);
     assert.ok(fullView.data.view.options.projectedPreview.length > 0);
     assert.equal("sourceDigest" in fullView.data.view.options, false);
 
-    const full = await ctx.callTool("update_drawing_views", { drawing_id: drawingId });
+    const full = await ctx.callTool("update_drawing_views", {
+      drawing_id: drawingId,
+      compact_snapshot: false,
+    });
     assert.equal(full.success, true);
     assert.deepEqual(full.data.drawing.layoutOptions.sceneEntityIds, [lineId, circleId]);
     assert.equal("sceneDigest" in full.data.drawing.layoutOptions, false);
     assert.deepEqual(full.data.drawing.views[0].options.sourceEntityIds, [lineId, circleId]);
     assert.equal("projectedDigest" in full.data.drawing.views[0].options, false);
 
-    const compact = await ctx.callTool("update_drawing_views", { drawing_id: drawingId, compact_snapshot: true });
+    // Default call again strips legacy full-snapshot fields and restores compact digests
+    const compact = await ctx.callTool("update_drawing_views", { drawing_id: drawingId });
     assert.equal(compact.success, true);
     assert.equal("sceneEntityIds" in compact.data.drawing.layoutOptions, false);
     assert.equal("sourceCoordsSignature" in compact.data.drawing.views[0].options, false);
@@ -252,11 +257,13 @@ test("2,000-entity 4-view drawing stays compact and pushUndoCheckpoint stays O(1
     const drv = await ctx.callTool("create_drawing", { name: "Large Assembly Sheet" });
     const drawingId = drv.data.drawing.id as string;
     for (const viewType of ["top", "front", "right", "isometric"]) {
-      const res = await ctx.callTool("add_view", { drawing_id: drawingId, view_type: viewType, compact_snapshot: true });
+      const res = await ctx.callTool("add_view", { drawing_id: drawingId, view_type: viewType });
       assert.equal(res.success, true);
     }
-    const sync = await ctx.callTool("update_drawing_views", { drawing_id: drawingId, compact_snapshot: true });
+    const sync = await ctx.callTool("update_drawing_views", { drawing_id: drawingId });
     assert.equal(sync.success, true);
+    const syncResponseBytes = Buffer.byteLength(JSON.stringify(sync), "utf8");
+    assert.ok(syncResponseBytes < 10_000, `Expected default 4-view update_drawing_views response < 10,000 B, got ${syncResponseBytes} B`);
 
     const drawingBytes = Buffer.byteLength(JSON.stringify(session.drawingManager.exportState()), "utf8");
     const withViewsProjectBytes = Buffer.byteLength(serializeProjectFile(session.exportSnapshot()), "utf8");
