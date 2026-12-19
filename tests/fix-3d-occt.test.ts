@@ -548,8 +548,10 @@ test("CRIT-06 & CRIT-07: Compliant STEP, IGES, STL, OBJ, glTF 2.0, and 3MF expor
   assert.equal(gltf.nodes.length, 1);
   assert.equal("type" in gltf.nodes[0], false, "glTF node must not have illegal type field");
   assert.equal(gltf.meshes.length, 1);
-  assert.ok(gltf.accessors.length >= 3);
-  assert.ok(gltf.bufferViews.length >= 3);
+  assert.ok(gltf.accessors.length >= 2);
+  assert.ok(gltf.bufferViews.length >= 2);
+  assert.equal("indices" in gltf.meshes[0].primitives[0], false, "glTF primitive should omit redundant identity indices");
+  assert.equal(gltf.meshes[0].primitives[0].mode, 4);
   assert.equal(gltf.buffers.length, 1);
   assert.ok(gltf.buffers[0].uri.startsWith("data:application/octet-stream;base64,"));
 

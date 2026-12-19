@@ -1135,7 +1135,7 @@ test("save_project writes pretty-printed JSON identical to codec round-trip and 
 
     const diskText = await readFile(filePath, "utf8");
     const savedParsed = JSON.parse(diskText) as { savedAt: string };
-    assert.equal(diskText, JSON.stringify(savedParsed, null, 2));
+    assert.equal(diskText, JSON.stringify(savedParsed));
     const expectedObject = parseProjectFileJson(
       serializeProjectFile(snapshotBeforeSave, new Date(savedParsed.savedAt)),
     );

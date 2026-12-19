@@ -162,8 +162,46 @@ export function hasUnsafePropertyKeyDeep(value: unknown, seen = new WeakSet<obje
   return Object.prototype.hasOwnProperty.call(obj, "__proto__");
 }
 
+function mayContainUnsafeJsonKey(text: string): boolean {
+  return (
+    text.includes("__proto__") ||
+    text.includes("constructor") ||
+    text.includes("prototype") ||
+    text.includes("\\u")
+  );
+}
+
+function sanitizeParsedJsonInPlace(value: unknown): void {
+  if (value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      if (item !== null && typeof item === "object") {
+        sanitizeParsedJsonInPlace(item);
+      }
+    }
+    return;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const key in obj) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+    if (isUnsafePropertyKey(key)) {
+      delete obj[key];
+      continue;
+    }
+    const child = obj[key];
+    if (child !== null && typeof child === "object") {
+      sanitizeParsedJsonInPlace(child);
+    }
+  }
+}
+
 export function safeJsonParse<T = unknown>(text: string): T {
-  return JSON.parse(text, (key, value) => (isUnsafePropertyKey(key) ? undefined : value)) as T;
+  const parsed = JSON.parse(text) as T;
+  if (parsed !== null && typeof parsed === "object" && mayContainUnsafeJsonKey(text)) {
+    sanitizeParsedJsonInPlace(parsed);
+  }
+  return parsed;
 }
 
 export function sanitizeJsonValue<T>(value: T): T {

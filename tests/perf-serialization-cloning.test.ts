@@ -15,6 +15,7 @@ import {
 import {
   createProjectFile,
   readProjectFile,
+  serializeProjectFile,
   writeProjectFile,
 } from "../src/project/index.js";
 import { CadSession } from "../src/session/index.js";
@@ -72,6 +73,47 @@ test("save_project leaves the existing file intact when the serialized snapshot 
     assert.deepEqual(await fs.readdir(dir), ["valid.cad.json"]);
     assert.equal((await call("load_project", { path: filePath })).success, true);
     assert.equal(session.sceneGraph.listEntities().length, 0);
+  });
+});
+
+test("writeProjectFile emits compact JSON by default, supports optional pretty output, and rejects nested custom toJSON hooks", async () => {
+  await withMcpClient(registerProjectFileTools, async (session, _call, dir) => {
+    const compactPath = path.join(dir, "compact.cad.json");
+    const prettyPath = path.join(dir, "pretty.cad.json");
+    session.sceneGraph.setProjectName("CompactCheck");
+    session.sceneGraph.createPolyline([0, 0, 10, 0, 10, 10], { closed: true });
+
+    const fixedDate = new Date("2026-01-01T00:00:00.000Z");
+    const snapshot = session.exportSnapshot();
+    const projectFile = createProjectFile(snapshot, fixedDate);
+
+    const expectedLoaded = JSON.parse(serializeProjectFile(snapshot, fixedDate));
+    await writeProjectFile(compactPath, projectFile);
+    const compactDisk = await fs.readFile(compactPath, "utf8");
+    assert.equal(compactDisk.includes("\n"), false, "default writeProjectFile must emit compact JSON");
+    assert.equal(compactDisk, serializeProjectFile(snapshot, fixedDate));
+    assert.deepEqual(await readProjectFile(compactPath), expectedLoaded);
+
+    await writeProjectFile(prettyPath, projectFile, { pretty: true });
+    const prettyDisk = await fs.readFile(prettyPath, "utf8");
+    assert.equal(prettyDisk, JSON.stringify(projectFile, null, 2));
+    assert.deepEqual(await readProjectFile(prettyPath), expectedLoaded);
+
+    // Custom prototype toJSON nested in properties must be rejected atomically without touching disk
+    class CustomHook {
+      toJSON() {
+        return "mutated";
+      }
+    }
+    const beforeBytes = await fs.readFile(compactPath);
+    const badSnapshot = session.exportSnapshot();
+    badSnapshot.scene.entities[0].properties = { nested: { hook: new CustomHook() } };
+    await assert.rejects(
+      () => writeProjectFile(compactPath, createProjectFile(badSnapshot, fixedDate)),
+      /toJSON/i,
+    );
+    assert.deepEqual(await fs.readFile(compactPath), beforeBytes);
+    assert.deepEqual((await fs.readdir(dir)).sort(), ["compact.cad.json", "pretty.cad.json"]);
   });
 });
 

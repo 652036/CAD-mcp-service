@@ -79,18 +79,6 @@ function parseObjFaceIndex(str: string, start: number, end: number): number {
   return neg ? -val : val;
 }
 
-function computeTriNormal(
-  p0: [number, number, number],
-  p1: [number, number, number],
-  p2: [number, number, number],
-): [number, number, number] {
-  const ax = p1[0] - p0[0], ay = p1[1] - p0[1], az = p1[2] - p0[2];
-  const bx = p2[0] - p0[0], by = p2[1] - p0[1], bz = p2[2] - p0[2];
-  const nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
-  const len = Math.hypot(nx, ny, nz);
-  return len <= 1e-12 ? [0, 0, 1] : [snapZero(nx / len), snapZero(ny / len), snapZero(nz / len)];
-}
-
 function makeBoxMesh(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number): TriangleMesh {
   return {
     positions: [
@@ -591,52 +579,65 @@ export function exportGltfContent(entities: CadEntityLike[]): string {
     const triCount = Math.floor(mesh.indices.length / 3), vertCount = triCount * 3;
     const posArr = new Float32Array(vertCount * 3);
     const normArr = new Float32Array(vertCount * 3);
-    const idxArr = new Uint32Array(vertCount);
+    const positions = mesh.positions;
+    const indices = mesh.indices;
     let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
     for (let t = 0; t < triCount; t++) {
-      const a = mesh.indices[t * 3] * 3, b = mesh.indices[t * 3 + 1] * 3, c = mesh.indices[t * 3 + 2] * 3;
-      const p0: [number, number, number] = [mesh.positions[a], mesh.positions[a + 1], mesh.positions[a + 2]];
-      const p1: [number, number, number] = [mesh.positions[b], mesh.positions[b + 1], mesh.positions[b + 2]];
-      const p2: [number, number, number] = [mesh.positions[c], mesh.positions[c + 1], mesh.positions[c + 2]];
-      const n = computeTriNormal(p0, p1, p2);
-      const pts = [p0, p1, p2];
-      for (let k = 0; k < 3; k++) {
-        const vi = t * 3 + k;
-        const px = snapZero(pts[k][0] * 0.001), py = snapZero(pts[k][1] * 0.001), pz = snapZero(pts[k][2] * 0.001);
-        posArr[vi * 3] = px; posArr[vi * 3 + 1] = py; posArr[vi * 3 + 2] = pz;
-        normArr[vi * 3] = n[0]; normArr[vi * 3 + 1] = n[1]; normArr[vi * 3 + 2] = n[2];
-        idxArr[vi] = vi;
-        if (px < minX) minX = px; if (px > maxX) maxX = px;
-        if (py < minY) minY = py; if (py > maxY) maxY = py;
-        if (pz < minZ) minZ = pz; if (pz > maxZ) maxZ = pz;
+      const t3 = t * 3;
+      const a = indices[t3] * 3, b = indices[t3 + 1] * 3, c = indices[t3 + 2] * 3;
+      const x0 = positions[a], y0 = positions[a + 1], z0 = positions[a + 2];
+      const x1 = positions[b], y1 = positions[b + 1], z1 = positions[b + 2];
+      const x2 = positions[c], y2 = positions[c + 1], z2 = positions[c + 2];
+      const ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
+      const bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
+      const cnx = ay * bz - az * by, cny = az * bx - ax * bz, cnz = ax * by - ay * bx;
+      const len = Math.hypot(cnx, cny, cnz);
+      let nx = 0, ny = 0, nz = 1;
+      if (len > 1e-12) {
+        nx = snapZero(cnx / len);
+        ny = snapZero(cny / len);
+        nz = snapZero(cnz / len);
       }
+      const px0 = snapZero(x0 * 0.001), py0 = snapZero(y0 * 0.001), pz0 = snapZero(z0 * 0.001);
+      const px1 = snapZero(x1 * 0.001), py1 = snapZero(y1 * 0.001), pz1 = snapZero(z1 * 0.001);
+      const px2 = snapZero(x2 * 0.001), py2 = snapZero(y2 * 0.001), pz2 = snapZero(z2 * 0.001);
+      const base = t * 9;
+      posArr[base] = px0; posArr[base + 1] = py0; posArr[base + 2] = pz0;
+      posArr[base + 3] = px1; posArr[base + 4] = py1; posArr[base + 5] = pz1;
+      posArr[base + 6] = px2; posArr[base + 7] = py2; posArr[base + 8] = pz2;
+      normArr[base] = nx; normArr[base + 1] = ny; normArr[base + 2] = nz;
+      normArr[base + 3] = nx; normArr[base + 4] = ny; normArr[base + 5] = nz;
+      normArr[base + 6] = nx; normArr[base + 7] = ny; normArr[base + 8] = nz;
+      if (px0 < minX) minX = px0; if (px0 > maxX) maxX = px0;
+      if (py0 < minY) minY = py0; if (py0 > maxY) maxY = py0;
+      if (pz0 < minZ) minZ = pz0; if (pz0 > maxZ) maxZ = pz0;
+      if (px1 < minX) minX = px1; if (px1 > maxX) maxX = px1;
+      if (py1 < minY) minY = py1; if (py1 > maxY) maxY = py1;
+      if (pz1 < minZ) minZ = pz1; if (pz1 > maxZ) maxZ = pz1;
+      if (px2 < minX) minX = px2; if (px2 > maxX) maxX = px2;
+      if (py2 < minY) minY = py2; if (py2 > maxY) maxY = py2;
+      if (pz2 < minZ) minZ = pz2; if (pz2 > maxZ) maxZ = pz2;
     }
     const posBv = appendBv(Buffer.from(posArr.buffer, posArr.byteOffset, posArr.byteLength), 34962);
     const normBv = appendBv(Buffer.from(normArr.buffer, normArr.byteOffset, normArr.byteLength), 34962);
-    const idxBv = appendBv(Buffer.from(idxArr.buffer, idxArr.byteOffset, idxArr.byteLength), 34963);
     const posAcc = accessors.push({ bufferView: posBv, componentType: 5126, count: vertCount, type: "VEC3", min: [snapZero(minX), snapZero(minY), snapZero(minZ)], max: [snapZero(maxX), snapZero(maxY), snapZero(maxZ)] }) - 1;
     const normAcc = accessors.push({ bufferView: normBv, componentType: 5126, count: vertCount, type: "VEC3" }) - 1;
-    const idxAcc = accessors.push({ bufferView: idxBv, componentType: 5125, count: vertCount, type: "SCALAR" }) - 1;
     const name = `${solid.type}_${solid.id ?? idx}`;
-    const meshIndex = meshes.push({ name, primitives: [{ attributes: { POSITION: posAcc, NORMAL: normAcc }, indices: idxAcc, mode: 4 }] }) - 1;
+    const meshIndex = meshes.push({ name, primitives: [{ attributes: { POSITION: posAcc, NORMAL: normAcc }, mode: 4 }] }) - 1;
     rootNodes.push(nodes.push({ name, mesh: meshIndex }) - 1);
     idx++;
   }
   const combined = chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
-  return JSON.stringify(
-    {
-      asset: { version: "2.0", generator: "cad-mcp-server" },
-      scene: 0,
-      scenes: [{ name: "Scene", nodes: rootNodes }],
-      nodes,
-      meshes,
-      accessors,
-      bufferViews,
-      buffers: combined.byteLength > 0 ? [{ byteLength: combined.byteLength, uri: `data:application/octet-stream;base64,${combined.toString("base64")}` }] : [],
-    },
-    null,
-    2,
-  );
+  return JSON.stringify({
+    asset: { version: "2.0", generator: "cad-mcp-server" },
+    scene: 0,
+    scenes: [{ name: "Scene", nodes: rootNodes }],
+    nodes,
+    meshes,
+    accessors,
+    bufferViews,
+    buffers: combined.byteLength > 0 ? [{ byteLength: combined.byteLength, uri: `data:application/octet-stream;base64,${combined.toString("base64")}` }] : [],
+  });
 }
 
 function isSafeWeldGridBounds(
