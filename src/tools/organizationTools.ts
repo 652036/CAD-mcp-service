@@ -4,8 +4,9 @@ import type { BlockDefinitionWithTemplates } from "../core/OrganizationManager.j
 import type { SceneGraph } from "../core/SceneGraph.js";
 import type { Entity, Entity2D, NewEntity, NewEntity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { assertLayerUnlocked, createPaginationSchema, createPoint3dSchema, createPointSchema, DEFAULT_LAYER, isUnsafePropertyKey, paginateItems, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, capEntityIds, createPaginationSchema, createPoint3dSchema, createPointSchema, DEFAULT_LAYER, isUnsafePropertyKey, paginateItems, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
+import { sanitizeEntitiesForMcp } from "../utils/mcpEntitySerializer.js";
 import { mcpJson, type ToolPayload } from "./mcpJson.js";
 import { rotateEntity2D, translateEntity2D } from "./modify2dTools.js";
 
@@ -69,7 +70,8 @@ export function summarizeBlockDefinition(
   const templateCount = entityTemplates?.length ?? block.entities.length;
   if (includeTemplates) {
     return {
-      ...block,
+      ...rest,
+      ...(entityTemplates ? { entityTemplates: sanitizeEntitiesForMcp(entityTemplates) } : {}),
       template_count: templateCount,
     };
   }
@@ -151,7 +153,11 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
       });
       const entityIds = toAdd.map((item) => sceneGraph.addEntity(item));
       const group = org.createGroup(entityIds, `block:${block_name}`);
-      return { success: true, entity_ids: entityIds, data: { group_id: group.id, block_name, attributes: resolvedAttributes } };
+      return {
+        success: true,
+        ...capEntityIds(entityIds),
+        data: { group_id: group.id, block_name, entity_count: entityIds.length, attributes: resolvedAttributes },
+      };
     }),
   );
 
@@ -166,7 +172,11 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
       if (!group) return { success: false, error: `Block instance not found: ${instance_id}` };
       if (!group.name?.startsWith("block:")) return { success: false, error: `Group "${instance_id}" is not a block instance` };
       org.removeGroup(instance_id);
-      return { success: true, entity_ids: group.entityIds, data: { exploded: instance_id } };
+      return {
+        success: true,
+        ...capEntityIds(group.entityIds),
+        data: { exploded: instance_id, entity_count: group.entityIds.length },
+      };
     }),
   );
 
@@ -279,9 +289,13 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
     },
     async ({ group_id }) => {
       const group = org.pruneGroupEntities(group_id, (id) => sceneGraph.getEntityRef(id) !== undefined);
-      return group
-        ? mcpJson({ success: true, entity_ids: group.entityIds, data: { group } })
-        : mcpJson({ success: false, error: `Group not found: ${group_id}` });
+      if (!group) return mcpJson({ success: false, error: `Group not found: ${group_id}` });
+      const { entityIds, ...groupSummary } = group;
+      return mcpJson({
+        success: true,
+        ...capEntityIds(entityIds),
+        data: { group: { ...groupSummary, entity_count: entityIds.length } },
+      });
     },
   );
 }

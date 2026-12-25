@@ -10,6 +10,7 @@ import {
   paginateItems,
   toolError,
 } from "../utils/common.js";
+import { sanitizeEntitiesForMcp } from "../utils/mcpEntitySerializer.js";
 import { mcpJson } from "./mcpJson.js";
 import { normalizeLengthUnit, toMillimetres, type LengthUnit } from "./units.js";
 
@@ -149,7 +150,7 @@ export function registerFieldSurveyTools(server: McpServer, session: CadSession)
         success: true,
         entity_ids: page.items.map((e) => e.id),
         data: {
-          entities: page.items,
+          entities: sanitizeEntitiesForMcp(page.items),
           count: page.count,
           total_count: page.total_count,
           offset: page.offset,
