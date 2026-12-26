@@ -1,6 +1,7 @@
 import { open, stat, type FileHandle } from "node:fs/promises";
 import proj4 from "proj4";
 import * as shapefile from "shapefile";
+import shpwrite from "shp-write";
 import type { Entity2D, ProjectCrs } from "../core/types.js";
 import { getConfiguredMaxReadBytes, readFileBounded } from "../utils/boundedRead.js";
 import { buildStoreZipAsync } from "../utils/common.js";
@@ -384,223 +385,14 @@ function orientShapefilePolygonRings(rings: number[][][]): number[][][] {
   });
 }
 
-const SHP_HEADER_BYTES = 100;
-const SHP_FILE_CODE = 9994;
-const SHP_VERSION = 1000;
-const SHP_TYPE_CODES: Record<"POINT" | "POLYLINE" | "POLYGON", number> = {
-  POINT: 1,
-  POLYLINE: 3,
-  POLYGON: 5,
-};
-
-function writeShpHeader(
-  view: DataView,
-  byteLength: number,
-  shapeType: number,
-  minX: number,
-  minY: number,
-  maxX: number,
-  maxY: number,
-): void {
-  view.setInt32(0, SHP_FILE_CODE, false); // File code (BE)
-  view.setInt32(24, byteLength / 2, false); // File length in 16-bit words (BE)
-  view.setInt32(28, SHP_VERSION, true); // Version (LE)
-  view.setInt32(32, shapeType, true); // Shape type (LE)
-  view.setFloat64(36, minX, true); // Xmin (LE)
-  view.setFloat64(44, minY, true); // Ymin (LE)
-  view.setFloat64(52, maxX, true); // Xmax (LE)
-  view.setFloat64(60, maxY, true); // Ymax (LE)
-}
-
-export function writeShpShx(
-  geomType: "POINT" | "POLYLINE" | "POLYGON",
-  geoms: readonly unknown[],
-): { shp: Uint8Array; shx: Uint8Array } {
-  const n = geoms.length;
-  const shapeType = SHP_TYPE_CODES[geomType];
-  const shxBytes = SHP_HEADER_BYTES + n * 8;
-
-  let gMinX = Infinity;
-  let gMinY = Infinity;
-  let gMaxX = -Infinity;
-  let gMaxY = -Infinity;
-  let hasGlobalCoords = false;
-
-  if (geomType === "POINT") {
-    const contentBytes = 20; // shapeType (4) + x (8) + y (8)
-    const contentWords = contentBytes / 2;
-    const shpBytes = SHP_HEADER_BYTES + n * (8 + contentBytes);
-
-    for (let i = 0; i < n; i++) {
-      const pt = geoms[i] as number[] | undefined;
-      if (Array.isArray(pt) && pt.length >= 2) {
-        const x = pt[0];
-        const y = pt[1];
-        if (Number.isFinite(x) && Number.isFinite(y)) {
-          if (x < gMinX) gMinX = x;
-          if (y < gMinY) gMinY = y;
-          if (x > gMaxX) gMaxX = x;
-          if (y > gMaxY) gMaxY = y;
-          hasGlobalCoords = true;
-        }
-      }
-    }
-
-    if (!hasGlobalCoords) {
-      gMinX = 0;
-      gMinY = 0;
-      gMaxX = 0;
-      gMaxY = 0;
-    }
-
-    const shpBuf = new ArrayBuffer(shpBytes);
-    const shxBuf = new ArrayBuffer(shxBytes);
-    const shpView = new DataView(shpBuf);
-    const shxView = new DataView(shxBuf);
-
-    writeShpHeader(shpView, shpBytes, shapeType, gMinX, gMinY, gMaxX, gMaxY);
-    writeShpHeader(shxView, shxBytes, shapeType, gMinX, gMinY, gMaxX, gMaxY);
-
-    let shpOffset = SHP_HEADER_BYTES;
-    let shxOffset = SHP_HEADER_BYTES;
-    for (let i = 0; i < n; i++) {
-      const pt = geoms[i] as number[] | undefined;
-      const x = Array.isArray(pt) && typeof pt[0] === "number" && Number.isFinite(pt[0]) ? pt[0] : 0;
-      const y = Array.isArray(pt) && typeof pt[1] === "number" && Number.isFinite(pt[1]) ? pt[1] : 0;
-
-      shxView.setInt32(shxOffset, shpOffset / 2, false);
-      shxView.setInt32(shxOffset + 4, contentWords, false);
-      shxOffset += 8;
-
-      shpView.setInt32(shpOffset, i + 1, false);
-      shpView.setInt32(shpOffset + 4, contentWords, false);
-      shpView.setInt32(shpOffset + 8, shapeType, true);
-      shpView.setFloat64(shpOffset + 12, x, true);
-      shpView.setFloat64(shpOffset + 20, y, true);
-      shpOffset += 28;
-    }
-
-    return { shp: new Uint8Array(shpBuf), shx: new Uint8Array(shxBuf) };
-  }
-
-  // POLYLINE (3) or POLYGON (5)
-  const featureBboxes = new Float64Array(n * 4);
-  const featureNumParts = new Int32Array(n);
-  const featureNumPoints = new Int32Array(n);
-  let shpBytes = SHP_HEADER_BYTES;
-
-  // Pass 1: linear O(N * v) count of parts/points, per-feature bboxes, global bbox, and exact byte length.
-  for (let i = 0; i < n; i++) {
-    const parts = geoms[i] as number[][][] | undefined;
-    let numParts = 0;
-    let numPoints = 0;
-    let fMinX = Infinity;
-    let fMinY = Infinity;
-    let fMaxX = -Infinity;
-    let fMaxY = -Infinity;
-
-    if (Array.isArray(parts)) {
-      for (let p = 0; p < parts.length; p++) {
-        const part = parts[p];
-        if (!Array.isArray(part) || part.length === 0) continue;
-        numParts++;
-        numPoints += part.length;
-        for (let k = 0; k < part.length; k++) {
-          const pt = part[k];
-          const x = pt[0];
-          const y = pt[1];
-          if (x < fMinX) fMinX = x;
-          if (y < fMinY) fMinY = y;
-          if (x > fMaxX) fMaxX = x;
-          if (y > fMaxY) fMaxY = y;
-        }
-      }
-    }
-
-    const bOff = i * 4;
-    if (numPoints > 0 && Number.isFinite(fMinX) && Number.isFinite(fMinY) && Number.isFinite(fMaxX) && Number.isFinite(fMaxY)) {
-      featureBboxes[bOff] = fMinX;
-      featureBboxes[bOff + 1] = fMinY;
-      featureBboxes[bOff + 2] = fMaxX;
-      featureBboxes[bOff + 3] = fMaxY;
-      if (fMinX < gMinX) gMinX = fMinX;
-      if (fMinY < gMinY) gMinY = fMinY;
-      if (fMaxX > gMaxX) gMaxX = fMaxX;
-      if (fMaxY > gMaxY) gMaxY = fMaxY;
-      hasGlobalCoords = true;
-    }
-
-    featureNumParts[i] = numParts;
-    featureNumPoints[i] = numPoints;
-    // Record header (8) + shapeType (4) + bbox (32) + numParts (4) + numPoints (4) + parts (4*P) + points (16*V)
-    shpBytes += 52 + 4 * numParts + 16 * numPoints;
-  }
-
-  if (!hasGlobalCoords) {
-    gMinX = 0;
-    gMinY = 0;
-    gMaxX = 0;
-    gMaxY = 0;
-  }
-
-  const shpBuf = new ArrayBuffer(shpBytes);
-  const shxBuf = new ArrayBuffer(shxBytes);
-  const shpView = new DataView(shpBuf);
-  const shxView = new DataView(shxBuf);
-
-  writeShpHeader(shpView, shpBytes, shapeType, gMinX, gMinY, gMaxX, gMaxY);
-  writeShpHeader(shxView, shxBytes, shapeType, gMinX, gMinY, gMaxX, gMaxY);
-
-  // Pass 2: single linear O(N * v) write pass with O(P) running-counter part offsets.
-  let shpOffset = SHP_HEADER_BYTES;
-  let shxOffset = SHP_HEADER_BYTES;
-  for (let i = 0; i < n; i++) {
-    const numParts = featureNumParts[i];
-    const numPoints = featureNumPoints[i];
-    const contentBytes = 44 + 4 * numParts + 16 * numPoints;
-    const contentWords = contentBytes / 2;
-
-    shxView.setInt32(shxOffset, shpOffset / 2, false);
-    shxView.setInt32(shxOffset + 4, contentWords, false);
-    shxOffset += 8;
-
-    shpView.setInt32(shpOffset, i + 1, false);
-    shpView.setInt32(shpOffset + 4, contentWords, false);
-
-    const pos = shpOffset + 8;
-    const bOff = i * 4;
-    shpView.setInt32(pos, shapeType, true);
-    shpView.setFloat64(pos + 4, featureBboxes[bOff], true);
-    shpView.setFloat64(pos + 12, featureBboxes[bOff + 1], true);
-    shpView.setFloat64(pos + 20, featureBboxes[bOff + 2], true);
-    shpView.setFloat64(pos + 28, featureBboxes[bOff + 3], true);
-    shpView.setInt32(pos + 36, numParts, true);
-    shpView.setInt32(pos + 40, numPoints, true);
-
-    let partPos = pos + 44;
-    let ptPos = partPos + 4 * numParts;
-    if (numParts > 0) {
-      const parts = geoms[i] as number[][][];
-      let runningPointOffset = 0;
-      for (let p = 0; p < parts.length; p++) {
-        const part = parts[p];
-        if (!Array.isArray(part) || part.length === 0) continue;
-        shpView.setInt32(partPos, runningPointOffset, true);
-        partPos += 4;
-        runningPointOffset += part.length;
-        for (let k = 0; k < part.length; k++) {
-          const pt = part[k];
-          shpView.setFloat64(ptPos, pt[0], true);
-          shpView.setFloat64(ptPos + 8, pt[1], true);
-          ptPos += 16;
-        }
-      }
-    }
-
-    shpOffset += 8 + contentBytes;
-  }
-
-  return { shp: new Uint8Array(shpBuf), shx: new Uint8Array(shxBuf) };
+function writeShpShx(rows: Array<Record<string, unknown>>, geomType: "POINT" | "POLYLINE" | "POLYGON", geoms: unknown[]) {
+  return new Promise<{ shp: Uint8Array; shx: Uint8Array }>((resolve, reject) =>
+    shpwrite.write(rows, geomType, geoms, (err: unknown, r: { shp: DataView; shx: DataView }) =>
+      err ? reject(err) : resolve({
+        shp: new Uint8Array(r.shp.buffer, r.shp.byteOffset, r.shp.byteLength),
+        shx: new Uint8Array(r.shx.buffer, r.shx.byteOffset, r.shx.byteLength),
+      })),
+  );
 }
 
 export interface ShapefileZipExportReport {
@@ -627,7 +419,7 @@ export async function exportEntitiesToShapefileZipWithReport(
     const feats = featureCollection.features.filter((f) => f.geometry?.type === ft);
     if (!feats.length) continue;
     const rows = feats.map((f) => ({ ...(f.properties ?? {}) }));
-    const { shp, shx } = writeShpShx(geomType, feats.map((f) => get(f.geometry)));
+    const { shp, shx } = await writeShpShx(rows, geomType, feats.map((f) => get(f.geometry)));
     const pfx = folder ? `${folder}/${name}` : name;
     zipEntries.push({ name: `${pfx}.shp`, data: shp }, { name: `${pfx}.shx`, data: shx }, { name: `${pfx}.dbf`, data: buildUtf8Dbf(rows) }, { name: `${pfx}.prj`, data: prjBytes }, { name: `${pfx}.cpg`, data: cpgBytes });
   }

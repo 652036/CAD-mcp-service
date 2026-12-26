@@ -5,6 +5,7 @@ import type { CadSession } from "../session/index.js";
 import {
   capEntityIds,
   capNotFoundIds,
+  DEFAULT_ENTITY_IDS_LIMIT,
   createJsonValueSchema,
   createPaginationSchema,
   DEFAULT_LAYER,
@@ -348,7 +349,7 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
             return mcpJson({
               success: false,
               error: `No matching entities found: ${cappedNotFound.not_found.join(", ")}${cappedNotFound.not_found_truncated ? ` (and ${notFound.length - cappedNotFound.not_found.length} more)` : ""}`,
-              data: { updated_count: 0, ...cappedNotFound },
+              data: { updated: [], updated_count: 0, ...cappedNotFound },
             });
           }
           sceneGraph.replaceEntities(updated);
@@ -356,7 +357,7 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
           return mcpJson({
             success: true,
             ...capEntityIds(ids),
-            data: { updated_count: ids.length, ...capNotFoundIds(notFound) },
+            data: { updated_count: ids.length, ...(ids.length <= DEFAULT_ENTITY_IDS_LIMIT ? { updated: ids } : {}), ...capNotFoundIds(notFound) },
             warnings: notFound.length > 0 ? [formatUnknownEntityIdsWarning(notFound)] : undefined,
           });
         } catch (err) {

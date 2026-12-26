@@ -13,6 +13,7 @@ import { decodeInlineTextBounded, readTextFileBounded } from "../utils/boundedRe
 import {
   capEntityIds,
   capNotFoundIds,
+  DEFAULT_ENTITY_IDS_LIMIT,
   createLengthUnitSchema,
   createPaginationSchema,
   createPointSchema,
@@ -700,7 +701,7 @@ export function registerTools(rawServer: McpServer, session: CadSession): void {
       return mcpJson({
         success: true,
         ...capEntityIds(r.updated),
-        data: { updated_count: r.updated.length, ...capNotFoundIds(r.notFound) },
+        data: { updated_count: r.updated.length, ...(r.updated.length <= DEFAULT_ENTITY_IDS_LIMIT ? { updated: r.updated } : {}), ...capNotFoundIds(r.notFound) },
         warnings: r.notFound.length ? [formatUnknownEntityIdsWarning(r.notFound)] : undefined,
       });
     }),

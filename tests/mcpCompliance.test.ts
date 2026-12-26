@@ -508,6 +508,9 @@ test("3D STL and OCCT entities are sanitized at MCP boundaries (< 5 KB) while pr
       // Check summarizeBlockDefinition with include_templates: true on a 3D STL block
       const blkCreate = await callRaw("create_block", { name: "blk_3d_stl", entities: [stlId], base_point: { x: 0, y: 0, z: 0 } });
       assert.equal(blkCreate.json.success, true);
+      assert.ok(blkCreate.bytes < 5_000, "create_block should not echo the full STL mesh");
+      const createdBlock = (blkCreate.json.data as Record<string, unknown>).block as Record<string, unknown>;
+      assertSanitizedStlEntity((createdBlock.entityTemplates as Array<Record<string, unknown>>)[0], "create_block.entityTemplates");
       const blkList = await callRaw("list_blocks", { limit: 1, include_templates: true });
       assert.equal(blkList.json.success, true);
       assert.ok(blkList.bytes < 5_000, `list_blocks(include_templates=true) response too large: ${blkList.bytes} bytes`);
@@ -714,6 +717,15 @@ test("Bulk array, styling, block, group, and grid tools cap entity_ids at 200 wi
     assert.equal(selGroup.id, groupId);
     assert.equal(selGroup.entity_count, 250);
     assert.equal("entityIds" in selGroup, false, "select_group must not duplicate group.entityIds");
+
+    // Keep the existing response shape for small selections.
+    const smallIds = bulkIds.slice(0, 2);
+    const smallColor = await callJson("set_entity_color", { entity_ids: smallIds, color: "#0000ff" });
+    assert.deepEqual((smallColor.data as Record<string, unknown>).updated, smallIds);
+    const smallGroup = await callJson("create_group", { entity_ids: smallIds, name: "pair" });
+    const pairId = ((smallGroup.data as Record<string, unknown>).group as { id: string }).id;
+    const selected = await callJson("select_group", { group_id: pairId });
+    assert.deepEqual(((selected.data as Record<string, unknown>).group as { entityIds: string[] }).entityIds, smallIds);
 
     // 11. add_coordinate_grid (> 200 entities: 101 x-lines + 101 y-lines + 202 labels = 404 entities)
     const layoutRes = await callJson("create_map_layout", { name: "grid_test_layout" });

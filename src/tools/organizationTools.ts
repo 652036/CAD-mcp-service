@@ -104,7 +104,8 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
     },
     async ({ name, entities, base_point }) => run(() => {
       const entityTemplates = resolveEntities(sceneGraph, entities);
-      return { success: true, data: { block: org.createBlock({ name, entities: [...entities], entityTemplates, basePoint: base_point }) } };
+      const block = org.createBlock({ name, entities: [...entities], entityTemplates, basePoint: base_point });
+      return { success: true, data: { block: summarizeBlockDefinition(block, true) } };
     }),
   );
 
@@ -233,7 +234,7 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
       const block = hasEdits
         ? org.updateBlock(block_name, { entities, entityTemplates, basePoint: base_point, attributes: mappedAttrs })
         : existing;
-      return { success: true, data: { block } };
+      return { success: true, data: { block: summarizeBlockDefinition(block, true) } };
     }),
   );
 
@@ -250,7 +251,7 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
     },
     async ({ block_name, tag, prompt, default_value }) => run(() => ({
       success: true,
-      data: { block: org.defineAttribute(block_name, tag, prompt, default_value) },
+      data: { block: summarizeBlockDefinition(org.defineAttribute(block_name, tag, prompt, default_value), true) },
     })),
   );
 
@@ -291,10 +292,11 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
       const group = org.pruneGroupEntities(group_id, (id) => sceneGraph.getEntityRef(id) !== undefined);
       if (!group) return mcpJson({ success: false, error: `Group not found: ${group_id}` });
       const { entityIds, ...groupSummary } = group;
+      const capped = capEntityIds(entityIds);
       return mcpJson({
         success: true,
-        ...capEntityIds(entityIds),
-        data: { group: { ...groupSummary, entity_count: entityIds.length } },
+        ...capped,
+        data: { group: { ...(capped.entity_ids_truncated ? groupSummary : group), entity_count: entityIds.length } },
       });
     },
   );
