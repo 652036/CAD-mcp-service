@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { SceneGraph } from "../core/SceneGraph.js";
 import type { Entity2D, NewEntity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { assertLayerUnlocked, createLengthUnitSchema, createPointSchema, lengthUnitSchema, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, capEntityIds, capNotFoundIds, createLengthUnitSchema, createPointSchema, formatUnknownEntityIdsWarning, lengthUnitSchema, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import {
   coordsFromPoints, mirrorPointAcrossLine, normalizeAngle, offsetPolylinePoints,
@@ -199,9 +199,10 @@ export function registerModify2dTools(server: McpServer, session: CadSession): v
   const batchReply = (toCreate: NewEntity2D[], missing: string[], extra?: Record<string, unknown>) => {
     const created = toCreate.map((next) => sceneGraph.addEntity(next));
     return {
-      success: true, entity_ids: created,
-      data: { created_count: created.length, ...extra, not_found: missing },
-      warnings: missing.length > 0 ? [`Unknown entity ids: ${missing.join(", ")}`] : undefined,
+      success: true,
+      ...capEntityIds(created),
+      data: { created_count: created.length, ...extra, ...capNotFoundIds(missing) },
+      warnings: missing.length > 0 ? [formatUnknownEntityIdsWarning(missing)] : undefined,
     };
   };
 

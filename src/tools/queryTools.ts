@@ -4,9 +4,12 @@ import type { Entity, Entity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
 import {
   capEntityIds,
+  capNotFoundIds,
+  DEFAULT_ENTITY_IDS_LIMIT,
   createJsonValueSchema,
   createPaginationSchema,
   DEFAULT_LAYER,
+  formatUnknownEntityIdsWarning,
   hasUnsafePropertyKeyDeep,
   isUnsafePropertyKey,
   paginateItems,
@@ -15,6 +18,7 @@ import {
 } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { arcSweepAngle, distance, ellipsePerimeter, pointsFromCoords, splineArcLength } from "../utils/math2d.js";
+import { sanitizeEntitiesForMcp, sanitizeEntityForMcp } from "../utils/mcpEntitySerializer.js";
 import { validateTableLayout } from "../utils/tableLimits.js";
 import { mcpJson } from "./mcpJson.js";
 import { computeBBox } from "./preview/svgPreview.js";
@@ -140,7 +144,7 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
         success: true,
         entity_ids: page.items.map((e) => e.id),
         data: {
-          entities: page.items,
+          entities: sanitizeEntitiesForMcp(page.items),
           count: page.count,
           total_count: page.total_count,
           offset: page.offset,
@@ -173,7 +177,7 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
         success: true,
         entity_ids: page.items.map((e) => e.id),
         data: {
-          entities: page.items,
+          entities: sanitizeEntitiesForMcp(page.items),
           count: page.count,
           total_count: page.total_count,
           offset: page.offset,
@@ -206,7 +210,7 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
         success: true,
         entity_ids: page.items.map((e) => e.id),
         data: {
-          entities: page.items,
+          entities: sanitizeEntitiesForMcp(page.items),
           count: page.count,
           total_count: page.total_count,
           offset: page.offset,
@@ -310,7 +314,7 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
           if (next.type === "table") validateTableLayout(next.properties);
           sceneGraph.replaceEntity(next);
         }
-        return mcpJson({ success: true, entity_ids: [entity_id], data: { entity: next } });
+        return mcpJson({ success: true, entity_ids: [entity_id], data: { entity: sanitizeEntityForMcp(next) } });
       } catch (err) {
         return toolError(err);
       }
@@ -341,13 +345,20 @@ export function registerQueryTools(server: McpServer, session: CadSession): void
             else updated.push(patchEntityProperties(entity, { [prop]: args[prop] }));
           }
           if (updated.length === 0) {
-            return mcpJson({ success: false, error: `No matching entities found: ${notFound.join(", ")}`, data: { updated: [], not_found: notFound } });
+            const cappedNotFound = capNotFoundIds(notFound);
+            return mcpJson({
+              success: false,
+              error: `No matching entities found: ${cappedNotFound.not_found.join(", ")}${cappedNotFound.not_found_truncated ? ` (and ${notFound.length - cappedNotFound.not_found.length} more)` : ""}`,
+              data: { updated: [], updated_count: 0, ...cappedNotFound },
+            });
           }
           sceneGraph.replaceEntities(updated);
           const ids = updated.map((e) => e.id);
           return mcpJson({
-            success: true, entity_ids: ids, data: { updated: ids, not_found: notFound },
-            warnings: notFound.length > 0 ? [`Unknown entity ids: ${notFound.join(", ")}`] : undefined,
+            success: true,
+            ...capEntityIds(ids),
+            data: { updated_count: ids.length, ...(ids.length <= DEFAULT_ENTITY_IDS_LIMIT ? { updated: ids } : {}), ...capNotFoundIds(notFound) },
+            warnings: notFound.length > 0 ? [formatUnknownEntityIdsWarning(notFound)] : undefined,
           });
         } catch (err) {
           return toolError(err);

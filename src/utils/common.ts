@@ -53,6 +53,34 @@ export function capEntityIds(
   };
 }
 
+export function capNotFoundIds(
+  notFound: readonly string[],
+  limit = DEFAULT_ENTITY_IDS_LIMIT,
+): {
+  not_found: string[];
+  not_found_truncated?: true;
+  not_found_total?: number;
+} {
+  if (notFound.length <= limit) {
+    return { not_found: [...notFound] };
+  }
+  return {
+    not_found: notFound.slice(0, limit),
+    not_found_truncated: true,
+    not_found_total: notFound.length,
+  };
+}
+
+export function formatUnknownEntityIdsWarning(
+  notFound: readonly string[],
+  limit = DEFAULT_ENTITY_IDS_LIMIT,
+): string {
+  if (notFound.length <= limit) {
+    return `Unknown entity ids: ${notFound.join(", ")}`;
+  }
+  return `Unknown entity ids (showing first ${limit} of ${notFound.length}): ${notFound.slice(0, limit).join(", ")}`;
+}
+
 export function createPaginationSchema(
   defaultLimit = DEFAULT_PAGE_LIMIT,
   maxLimit = MAX_PAGE_LIMIT,

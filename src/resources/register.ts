@@ -1,7 +1,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { assertPreviewSvgSize } from "../core/Renderer.js";
+import type { Entity } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
 import { DEFAULT_LAYER, DEFAULT_PAGE_LIMIT } from "../utils/common.js";
+import { sanitizeEntitiesForMcp } from "../utils/mcpEntitySerializer.js";
 import {
   ansiStandardResource, blocksLibraryPlaceholder, dimensionStylesLibrary,
   isoStandardResource, linetypesLibrary, materialsLibraryPlaceholder, textStylesLibrary,
@@ -12,11 +14,11 @@ import { SERVER_VERSION } from "../version.js";
 
 export const DEFAULT_RESOURCE_ENTITY_LIMIT = DEFAULT_PAGE_LIMIT;
 
-function boundEntityResource<T>(
+function boundEntityResource<T extends Entity>(
   items: readonly T[],
   toolHint: string,
   limit = DEFAULT_RESOURCE_ENTITY_LIMIT,
-): readonly T[] | {
+): T[] | {
   entities: T[];
   count: number;
   total_count: number;
@@ -24,9 +26,9 @@ function boundEntityResource<T>(
   limit: number;
   note: string;
 } {
-  if (items.length <= limit) return items;
+  if (items.length <= limit) return sanitizeEntitiesForMcp(items);
   return {
-    entities: items.slice(0, limit),
+    entities: sanitizeEntitiesForMcp(items.slice(0, limit)),
     count: limit,
     total_count: items.length,
     truncated: true,

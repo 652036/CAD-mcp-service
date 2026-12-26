@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { DrawingRecord, Entity, ProjectExtent } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
 import { readDrawingTemplate } from "../resources/templates.js";
-import { assertLayerUnlocked, createPointSchema, escapeXml, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, capEntityIds, createPointSchema, escapeXml, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWriteDir, resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { assertPdfSvgByteBudget, buildPdfFromSvg, MAX_PDF_SVG_BYTES } from "../utils/pdfWriter.js";
@@ -186,7 +186,7 @@ export function registerMapDrawingTools(server: McpServer, session: CadSession):
 
   const attachAnnotations = (drawingId: string, ids: string[], data?: Record<string, unknown>) => {
     session.drawingManager.addAnnotations(drawingId, ids);
-    return { success: true, entity_ids: ids, ...(data ? { data } : {}) };
+    return { success: true, ...capEntityIds(ids), ...(data ? { data } : {}) };
   };
 
   reg(

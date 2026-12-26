@@ -12,18 +12,22 @@ import type { CadSession } from "../session/index.js";
 import { decodeInlineTextBounded, readTextFileBounded } from "../utils/boundedRead.js";
 import {
   capEntityIds,
+  capNotFoundIds,
+  DEFAULT_ENTITY_IDS_LIMIT,
   createLengthUnitSchema,
   createPaginationSchema,
   createPointSchema,
   DEFAULT_LAYER,
   DEFAULT_PAGE_LIMIT,
   ensureLayerForCreate,
+  formatUnknownEntityIdsWarning,
   MAX_PAGE_LIMIT,
   paginateItems,
   toolError,
 } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { coordsFromPoints } from "../utils/math2d.js";
+import { sanitizeEntitiesForMcp, sanitizeEntityForMcp } from "../utils/mcpEntitySerializer.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
 import { ADVANCED_2D_TOOL_NAMES, registerAdvanced2dTools } from "./advanced2dTools.js";
@@ -687,10 +691,18 @@ export function registerTools(rawServer: McpServer, session: CadSession): void {
     },
     ({ entity_ids, layer_name }) => run(() => {
       const r = sceneGraph.setEntityLayer(entity_ids, layer_name);
-      if (r.missingLayer) return mcpJson({ success: false, error: `Layer not found: ${layer_name}`, data: { not_found: r.notFound } });
+      if (r.missingLayer) {
+        return mcpJson({
+          success: false,
+          error: `Layer not found: ${layer_name}`,
+          data: { ...capNotFoundIds(r.notFound) },
+        });
+      }
       return mcpJson({
-        success: true, entity_ids: r.updated, data: { updated: r.updated, not_found: r.notFound },
-        warnings: r.notFound.length ? [`Unknown entity ids: ${r.notFound.join(", ")}`] : undefined,
+        success: true,
+        ...capEntityIds(r.updated),
+        data: { updated_count: r.updated.length, ...(r.updated.length <= DEFAULT_ENTITY_IDS_LIMIT ? { updated: r.updated } : {}), ...capNotFoundIds(r.notFound) },
+        warnings: r.notFound.length ? [formatUnknownEntityIdsWarning(r.notFound)] : undefined,
       });
     }),
   );
@@ -716,7 +728,7 @@ export function registerTools(rawServer: McpServer, session: CadSession): void {
       return mcpJson({
         success: true,
         data: {
-          entities: page.items,
+          entities: sanitizeEntitiesForMcp(page.items),
           count: page.count,
           total_count: page.total_count,
           offset: page.offset,
@@ -744,7 +756,9 @@ export function registerTools(rawServer: McpServer, session: CadSession): void {
     },
     async ({ entity_id }) => {
       const entity = sceneGraph.getEntity(entity_id);
-      return entity ? mcpJson({ success: true, data: { entity } }) : mcpJson({ success: false, error: `Entity not found: ${entity_id}` });
+      return entity
+        ? mcpJson({ success: true, data: { entity: sanitizeEntityForMcp(entity) } })
+        : mcpJson({ success: false, error: `Entity not found: ${entity_id}` });
     },
   );
 

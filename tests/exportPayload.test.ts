@@ -421,3 +421,108 @@ test("MCP text export tools reject oversized inline exports before writing to di
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("export_geojson defaults to compact JSON, supports pretty: true, preserves FeatureCollection parity, and enforces inline limits", async () => {
+  const server = await createCadMcpServer();
+  const client = new Client({ name: "export-geojson-compact-test", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-geojson-compact-")));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
+  try {
+    async function callRaw(name: string, args: Record<string, unknown>) {
+      const response = await client.callTool({ name, arguments: args });
+      const [content] = response.content as { text: string }[];
+      return JSON.parse(content.text) as {
+        success: boolean;
+        error?: string;
+        data?: Record<string, unknown>;
+        entity_ids?: string[];
+      };
+    }
+
+    assert.equal((await callRaw("create_point", { x: 10, y: 20 })).success, true);
+    assert.equal((await callRaw("create_line", { x1: 0, y1: 0, x2: 50, y2: 25 })).success, true);
+
+    // 1. Default inline export -> compact JSON (no newlines)
+    const compactInline = await callRaw("export_geojson", {});
+    assert.equal(compactInline.success, true, compactInline.error);
+    const compactText = compactInline.data!.content as string;
+    assert.equal(compactText.includes("\n"), false, "default export_geojson must emit compact JSON without newlines");
+    const parsedCompact = JSON.parse(compactText);
+    assert.equal(compactText, JSON.stringify(parsedCompact));
+    assert.equal(compactInline.data!.byte_length, Buffer.byteLength(compactText, "utf8"));
+
+    // 2. Explicit pretty: false -> compact JSON
+    const explicitCompact = await callRaw("export_geojson", { pretty: false });
+    assert.equal(explicitCompact.success, true);
+    assert.equal(explicitCompact.data!.content, compactText);
+
+    // 3. Explicit pretty: true -> 2-space indented JSON with identical FeatureCollection
+    const prettyInline = await callRaw("export_geojson", { pretty: true });
+    assert.equal(prettyInline.success, true, prettyInline.error);
+    const prettyText = prettyInline.data!.content as string;
+    assert.equal(prettyText.includes("\n"), true, "pretty: true must emit indented JSON with newlines");
+    assert.equal(prettyText, JSON.stringify(parsedCompact, null, 2));
+    assert.deepEqual(JSON.parse(prettyText), parsedCompact);
+    assert.equal(prettyInline.data!.byte_length, Buffer.byteLength(prettyText, "utf8"));
+    assert.ok(prettyText.length > compactText.length);
+
+    // 4. Disk exports match compact default and pretty: true with FeatureCollection parity
+    const compactDiskPath = path.join(tmpDir, "compact.geojson");
+    const compactDiskRes = await callRaw("export_geojson", { path: compactDiskPath });
+    assert.equal(compactDiskRes.success, true);
+    const compactDiskText = await readFile(compactDiskPath, "utf8");
+    assert.equal(compactDiskText, compactText);
+    assert.equal(compactDiskRes.data!.byte_length, Buffer.byteLength(compactDiskText, "utf8"));
+
+    const prettyDiskPath = path.join(tmpDir, "pretty.geojson");
+    const prettyDiskRes = await callRaw("export_geojson", { path: prettyDiskPath, pretty: true });
+    assert.equal(prettyDiskRes.success, true);
+    const prettyDiskText = await readFile(prettyDiskPath, "utf8");
+    assert.equal(prettyDiskText, prettyText);
+    assert.deepEqual(JSON.parse(prettyDiskText), parsedCompact);
+    assert.equal(prettyDiskRes.data!.byte_length, Buffer.byteLength(prettyDiskText, "utf8"));
+
+    // 5. Oversized inline limit enforcement: pretty: true inflates past 8 MiB while compact stays under 8 MiB
+    const vertices = Array.from({ length: 150 }, (_, i) => {
+      const angle = (i / 150) * Math.PI * 2;
+      return { x: Number((Math.cos(angle) * 10).toFixed(4)), y: Number((Math.sin(angle) * 10).toFixed(4)) };
+    });
+    const polyRes = await callRaw("create_polygon", { points: vertices, closed: true });
+    assert.equal(polyRes.success, true, polyRes.error);
+    const arrRes = await callRaw("array_rectangular", {
+      entity_ids: [polyRes.entity_ids![0]],
+      rows: 40,
+      cols: 30,
+      dx: 25,
+      dy: 25,
+    });
+    assert.equal(arrRes.success, true, arrRes.error);
+
+    // Compact fits under 8 MiB inline ceiling
+    const compactMed = await callRaw("export_geojson", {});
+    assert.equal(compactMed.success, true, `compact export should stay under 8 MiB: ${compactMed.error}`);
+    assert.ok(Number(compactMed.data!.byte_length) < DEFAULT_MAX_INLINE_TEXT_BYTES);
+
+    // Pretty inflates > 8 MiB and is rejected inline
+    const prettyOversized = await callRaw("export_geojson", { pretty: true });
+    assert.equal(prettyOversized.success, false, "pretty: true on medium-large scene should exceed 8 MiB inline limit");
+    assert.match(prettyOversized.error ?? "", /exceeds inline limit/i);
+
+    // Disk-only pretty export succeeds even when > 8 MiB
+    const largePrettyPath = path.join(tmpDir, "large-pretty.geojson");
+    const largePrettyDisk = await callRaw("export_geojson", { path: largePrettyPath, pretty: true });
+    assert.equal(largePrettyDisk.success, true, largePrettyDisk.error);
+    assert.ok(Number(largePrettyDisk.data!.byte_length) > DEFAULT_MAX_INLINE_TEXT_BYTES);
+  } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
+    await client.close();
+    await server.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
