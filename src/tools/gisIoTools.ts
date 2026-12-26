@@ -188,16 +188,19 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
 
   reg(
     "export_geojson",
-    "Export 2D entities to a GeoJSON FeatureCollection while preserving layer and properties metadata. Optional `path` writes UTF-8 to disk and returns metadata only by default. Inline calls return UTF-8 by default; use `encoding` or `include_content` to override.",
+    "Export 2D entities to a GeoJSON FeatureCollection while preserving layer and properties metadata. Emits compact JSON by default (pass `pretty: true` for 2-space indented JSON). Optional `path` writes UTF-8 to disk and returns metadata only by default. Inline calls return UTF-8 by default; use `encoding` or `include_content` to override.",
     {
       entity_ids: z.array(z.string()).optional().describe("Optional subset of entity IDs to export (defaults to all 2D entities)."),
       path: z.string().optional().describe("Optional destination file path to write the GeoJSON file to disk."),
+      pretty: z.boolean().optional().describe("Format GeoJSON output with 2-space indentation when true (defaults to false for compact JSON)."),
       ...createDiskExportOptionsSchema(),
     },
     async (args) => {
       const safePath = args.path ? await resolveSafeWritePath(args.path) : undefined;
       const report = exportEntitiesToGeoJsonWithReport(select2dEntities(session, args.entity_ids));
-      const content = JSON.stringify(report.featureCollection, null, 2);
+      const content = args.pretty
+        ? JSON.stringify(report.featureCollection, null, 2)
+        : JSON.stringify(report.featureCollection);
       const payload = buildTextExportPayload(content, {
         textField: "content",
         base64Field: "base64",

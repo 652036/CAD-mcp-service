@@ -6,13 +6,22 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import * as shapefile from "shapefile";
+import { ZodError } from "zod";
 import { DrawingManager } from "../src/core/DrawingManager.js";
 import type { Entity2D } from "../src/core/types.js";
 import {
   exportEntitiesToShapefileZip,
   exportEntitiesToShapefileZipWithReport,
+  parseShapefileToEntities,
+  writeShpShx,
 } from "../src/parsers/ShapefileParser.js";
 import {
+  cadSessionSnapshotV1Schema,
+  sceneSnapshotV1Schema,
+} from "../src/project/codec.js";
+import {
+  cadProjectFileV1Schema,
   createProjectFile,
   readProjectFile,
   serializeProjectFile,
@@ -319,4 +328,251 @@ test("batch extent selection does not inspect annotations owned by an unrelated 
     assert.equal(batch.success, true);
     assert.equal(batch.data.count, 1);
   });
+});
+
+function extractStoredZipEntries(zip: Buffer): Map<string, Buffer> {
+  const entries = new Map<string, Buffer>();
+  let offset = 0;
+  while (offset + 30 <= zip.length && zip.readUInt32LE(offset) === 0x04034b50) {
+    const compSize = zip.readUInt32LE(offset + 18);
+    const nameLen = zip.readUInt16LE(offset + 26);
+    const extraLen = zip.readUInt16LE(offset + 28);
+    const name = zip.toString("utf8", offset + 30, offset + 30 + nameLen);
+    const dataStart = offset + 30 + nameLen + extraLen;
+    entries.set(name, zip.subarray(dataStart, dataStart + compSize));
+    offset = dataStart + compSize;
+  }
+  return entries;
+}
+
+test("writeShpShx binary writer conforms to ESRI spec for points, polylines, multi-part polygons with holes, negative coords, and edge parts", async () => {
+  // 1. Points with negative coordinates
+  const pts = [[-122.4194, 37.7749], [0, 0], [114.3055, -30.5928]];
+  const ptBin = writeShpShx("POINT", pts);
+  const ptShpView = new DataView(ptBin.shp.buffer, ptBin.shp.byteOffset, ptBin.shp.byteLength);
+  const ptShxView = new DataView(ptBin.shx.buffer, ptBin.shx.byteOffset, ptBin.shx.byteLength);
+  assert.equal(ptShpView.getInt32(0, false), 9994);
+  assert.equal(ptShpView.getInt32(24, false), ptBin.shp.byteLength / 2);
+  assert.equal(ptShpView.getInt32(28, true), 1000);
+  assert.equal(ptShpView.getInt32(32, true), 1);
+  assert.equal(ptShpView.getFloat64(36, true), -122.4194);
+  assert.equal(ptShpView.getFloat64(44, true), -30.5928);
+  assert.equal(ptShpView.getFloat64(52, true), 114.3055);
+  assert.equal(ptShpView.getFloat64(60, true), 37.7749);
+  assert.equal(ptShxView.getInt32(24, false), (100 + pts.length * 8) / 2);
+  assert.equal(ptShpView.getInt32(100, false), 1); // 1-based record number
+  assert.equal(ptShpView.getInt32(128, false), 2);
+  assert.equal(ptShpView.getInt32(156, false), 3);
+
+  const ptFc = (await shapefile.read(ptBin.shp)) as { features: Array<{ geometry: { type: string; coordinates: number[] } }> };
+  assert.equal(ptFc.features.length, 3);
+  assert.deepEqual(ptFc.features.map((f) => f.geometry.coordinates), pts);
+
+  // 2. Multi-part polylines + single-vertex and empty parts
+  const lines = [
+    [[[-10, -5], [0, 0], [10, 5]], [[20, 20], [30, 25]]],
+    [[], [[5, 5]]], // empty part skipped + single-vertex part handled safely
+    [[]], // all empty parts handled safely
+  ];
+  const lnBin = writeShpShx("POLYLINE", lines);
+  const lnShpView = new DataView(lnBin.shp.buffer, lnBin.shp.byteOffset, lnBin.shp.byteLength);
+  assert.equal(lnShpView.getInt32(0, false), 9994);
+  assert.equal(lnShpView.getInt32(32, true), 3);
+  assert.equal(lnShpView.getFloat64(36, true), -10);
+  assert.equal(lnShpView.getFloat64(44, true), -5);
+  assert.equal(lnShpView.getFloat64(52, true), 30);
+  assert.equal(lnShpView.getFloat64(60, true), 25);
+  const lnFc = (await shapefile.read(lnBin.shp)) as { features: Array<{ geometry: { type: string; coordinates: unknown } }> };
+  assert.equal(lnFc.features.length, 3);
+  assert.equal(lnFc.features[0].geometry.type, "MultiLineString");
+  assert.deepEqual(lnFc.features[0].geometry.coordinates, lines[0]);
+
+  // 3. Full ZIP export + parseShapefileToEntities round-trip with multi-ring polygon (outer + hole) and negative coords
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cad-shp-roundtrip-"));
+  const prevWorkspace = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = dir;
+  try {
+    const entities: Entity2D[] = [
+      { id: "pt-1", type: "point", layer: "0", coords: [-50.5, 25.25], properties: { name: "Origin" } },
+      { id: "ln-1", type: "polyline", layer: "0", coords: [-10, -10, 0, 15, 20, -5], properties: { name: "Path" } },
+      {
+        id: "poly-hole",
+        type: "polygon",
+        layer: "0",
+        coords: [0, 0, 100, 0, 100, 100, 0, 100],
+        closed: true,
+        properties: {
+          name: "Parcel",
+          holes: [[20, 20, 80, 20, 80, 80, 20, 80]],
+        },
+      },
+    ];
+    const report = await exportEntitiesToShapefileZipWithReport(entities);
+    assert.deepEqual(report.exportedIds, ["pt-1", "ln-1", "poly-hole"]);
+    assert.deepEqual(report.skippedIds, []);
+
+    const entries = extractStoredZipEntries(report.zip);
+    for (const kind of ["points", "lines", "polygons"]) {
+      for (const ext of ["shp", "shx", "dbf", "prj", "cpg"]) {
+        const key = `cad-mcp-shapefile/${kind}.${ext}`;
+        assert.ok(entries.has(key), `expected ${key} in ZIP`);
+        await fs.writeFile(path.join(dir, `${kind}.${ext}`), entries.get(key)!);
+      }
+    }
+
+    const roundTrippedPolys = await parseShapefileToEntities({ shpPath: path.join(dir, "polygons.shp") });
+    assert.equal(roundTrippedPolys.length, 1);
+    assert.equal(roundTrippedPolys[0].type, "polygon");
+    assert.equal(roundTrippedPolys[0].properties?.name, "Parcel");
+    assert.ok(Array.isArray(roundTrippedPolys[0].properties?.holes));
+    assert.equal((roundTrippedPolys[0].properties!.holes as unknown[]).length, 1);
+
+    const roundTrippedLines = await parseShapefileToEntities({ shpPath: path.join(dir, "lines.shp") });
+    assert.equal(roundTrippedLines.length, 1);
+    assert.deepEqual(roundTrippedLines[0].coords, [-10, -10, 0, 15, 20, -5]);
+
+    const roundTrippedPoints = await parseShapefileToEntities({ shpPath: path.join(dir, "points.shp") });
+    assert.equal(roundTrippedPoints.length, 1);
+    assert.deepEqual(roundTrippedPoints[0].coords, [-50.5, 25.25]);
+  } finally {
+    if (prevWorkspace === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspace;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("writeShpShx scales linearly on large polygon batches", async () => {
+  const count = 2000;
+  const vertices = 20;
+  const entities: Entity2D[] = [];
+  for (let i = 0; i < count; i++) {
+    const coords: number[] = [];
+    const cx = (i % 50) * 10;
+    const cy = Math.floor(i / 50) * 10;
+    for (let v = 0; v < vertices; v++) {
+      const a = (v / vertices) * Math.PI * 2;
+      coords.push(cx + Math.cos(a) * 3, cy + Math.sin(a) * 3);
+    }
+    entities.push({ id: `p-${i}`, type: "polygon", layer: "0", coords, closed: true });
+  }
+
+  const start = performance.now();
+  const report = await exportEntitiesToShapefileZipWithReport(entities);
+  const elapsedMs = performance.now() - start;
+
+  assert.equal(report.exportedIds.length, count);
+  assert.ok(elapsedMs < 5000, `Expected linear-time shapefile export for ${count} polygons, took ${elapsedMs.toFixed(1)}ms`);
+
+  const entries = extractStoredZipEntries(report.zip);
+  const shpBytes = entries.get("cad-mcp-shapefile/polygons.shp")!;
+  const shxBytes = entries.get("cad-mcp-shapefile/polygons.shx")!;
+  assert.equal(shxBytes.byteLength, 100 + count * 8);
+  const fc = (await shapefile.read(shpBytes)) as { features: unknown[] };
+  assert.equal(fc.features.length, count);
+});
+
+test("cadProjectFileV1Schema imperative entity validator preserves zero-clone identity, passthrough keys, and full ZodError parity", () => {
+  const session = new CadSession();
+  session.sceneGraph.createLine([0, 0, 10, 20], { layer: "0", properties: { color: "#ff0000" } });
+  const snap = session.exportSnapshot();
+  // Attach an unknown passthrough key to verify .passthrough() behavior
+  (snap.scene.entities[0] as unknown as Record<string, unknown>).customMeta = { tag: "keep-me" };
+  snap.organization.blocks.push({
+    name: "B1",
+    entities: ["e-tpl"],
+    entityTemplates: [
+      Object.assign(
+        { id: "e-tpl", type: "point" as const, layer: "0", coords: [1, 2], properties: { k: "v" } },
+        { extraField: 42 },
+      ),
+    ],
+    basePoint: { x: 0, y: 0 },
+  });
+
+  const file = createProjectFile(snap, new Date("2026-01-01T00:00:00.000Z"));
+  const parsed = cadProjectFileV1Schema.parse(file);
+  assert.ok("scene" in parsed.snapshot);
+  const parsedSnap = parsed.snapshot as typeof snap;
+
+  // Zero-clone identity checks for entities and entityTemplates
+  assert.equal(parsedSnap.scene.entities, snap.scene.entities);
+  assert.equal(parsedSnap.scene.entities[0], snap.scene.entities[0]);
+  assert.equal(parsedSnap.scene.entities[0].coords, snap.scene.entities[0].coords);
+  assert.equal(parsedSnap.scene.entities[0].properties, snap.scene.entities[0].properties);
+  assert.deepEqual(
+    (parsedSnap.scene.entities[0] as unknown as Record<string, unknown>).customMeta,
+    { tag: "keep-me" },
+  );
+  assert.equal(parsedSnap.organization.blocks[0].entityTemplates, snap.organization.blocks[0].entityTemplates);
+  assert.equal(parsedSnap.organization.blocks[0].entityTemplates![0], snap.organization.blocks[0].entityTemplates![0]);
+  assert.equal(
+    (parsedSnap.organization.blocks[0].entityTemplates![0] as unknown as Record<string, unknown>).extraField,
+    42,
+  );
+
+  // Validation parity: every invalid entity shape throws ZodError
+  const makeFileWithEntities = (entities: unknown) => ({
+    format: "cad-mcp-project",
+    formatVersion: 1,
+    savedAt: "2026-01-01T00:00:00.000Z",
+    snapshot: {
+      version: 1,
+      projectName: "Test",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      layers: [],
+      entities,
+    },
+  });
+
+  const invalidCases: Array<{ label: string; entities: unknown; expectedPath: Array<string | number> }> = [
+    { label: "non-array entities", entities: "not-an-array", expectedPath: ["snapshot", "entities"] },
+    { label: "null entity", entities: [null], expectedPath: ["snapshot", "entities", 0] },
+    { label: "array entity", entities: [[]], expectedPath: ["snapshot", "entities", 0] },
+    { label: "non-string id", entities: [{ id: 123, type: "line" }], expectedPath: ["snapshot", "entities", 0, "id"] },
+    { label: "unsupported type", entities: [{ id: "e1", type: "unknown_type" }], expectedPath: ["snapshot", "entities", 0, "type"] },
+    { label: "non-string layer", entities: [{ id: "e1", type: "line", layer: 5 }], expectedPath: ["snapshot", "entities", 0, "layer"] },
+    { label: "non-boolean closed", entities: [{ id: "e1", type: "polyline", closed: "yes" }], expectedPath: ["snapshot", "entities", 0, "closed"] },
+    { label: "array properties", entities: [{ id: "e1", type: "line", properties: [] }], expectedPath: ["snapshot", "entities", 0, "properties"] },
+    { label: "null properties", entities: [{ id: "e1", type: "line", properties: null }], expectedPath: ["snapshot", "entities", 0, "properties"] },
+    { label: "non-array coords", entities: [{ id: "e1", type: "line", coords: "0,0" }], expectedPath: ["snapshot", "entities", 0, "coords"] },
+    { label: "NaN coord", entities: [{ id: "e1", type: "point", coords: [1, Number.NaN] }], expectedPath: ["snapshot", "entities", 0, "coords", 1] },
+    { label: "string coord", entities: [{ id: "e1", type: "point", coords: [1, "2"] }], expectedPath: ["snapshot", "entities", 0, "coords", 1] },
+    { label: "invalid table layout", entities: [{ id: "t1", type: "table", properties: { rows: 0, cols: 2 } }], expectedPath: ["snapshot", "entities", 0, "properties"] },
+  ];
+
+  for (const tc of invalidCases) {
+    assert.throws(
+      () => cadProjectFileV1Schema.parse(makeFileWithEntities(tc.entities)),
+      (err: unknown) => {
+        assert.ok(err instanceof ZodError, `${tc.label}: expected ZodError`);
+        return true;
+      },
+      `Expected ${tc.label} to fail validation`,
+    );
+    assert.throws(
+      () => sceneSnapshotV1Schema.parse(makeFileWithEntities(tc.entities).snapshot),
+      (err: unknown) => {
+        assert.ok(err instanceof ZodError, `${tc.label}: expected ZodError on sceneSnapshotV1Schema`);
+        assert.deepEqual(err.issues[0].path, tc.expectedPath.slice(1), `${tc.label}: issue path mismatch`);
+        return true;
+      },
+    );
+  }
+
+  // Invalid table inside organization.blocks[].entityTemplates reports path [..., "entityTemplates", 0, "properties"]
+  const badBlockSnap = session.exportSnapshot();
+  badBlockSnap.organization.blocks.push({
+    name: "BadTableBlock",
+    entities: ["t-bad"],
+    entityTemplates: [{ id: "t-bad", type: "table", layer: "0", coords: [0, 0], properties: { rows: 0, cols: 2 } }],
+    basePoint: { x: 0, y: 0 },
+  });
+  assert.throws(
+    () => cadSessionSnapshotV1Schema.parse(badBlockSnap),
+    (err: unknown) => {
+      assert.ok(err instanceof ZodError);
+      assert.deepEqual(err.issues[0].path, ["organization", "blocks", 0, "entityTemplates", 0, "properties"]);
+      return true;
+    },
+  );
 });
