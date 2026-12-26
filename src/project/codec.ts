@@ -1,5 +1,5 @@
-import { z } from "zod";
-import type { SceneSnapshotV1 } from "../core/types.js";
+import { getParsedType, z } from "zod";
+import type { EntityType, SceneSnapshotV1 } from "../core/types.js";
 import type { CadProjectFileV1, CadSessionSnapshotWithRastersV1 } from "./format.js";
 import { safeJsonParse } from "../utils/common.js";
 import { validateTableLayout } from "../utils/tableLimits.js";
@@ -12,32 +12,162 @@ const rec = z.record(str, z.unknown());
 const vec2 = z.tuple([num, num]);
 const vec3 = z.tuple([num, num, num]);
 
-const entityTypeSchema = z.enum([
+const ENTITY_TYPES: readonly EntityType[] = [
   "point", "line", "circle", "arc", "ellipse", "rectangle", "polygon", "polyline", "spline",
   "box", "sphere", "cylinder", "cone", "torus", "prism", "revolution", "boolean_result",
   "text", "mtext", "leader", "multileader", "table", "dimension", "symbol", "viewport",
-]);
+];
+
+const VALID_ENTITY_TYPES: ReadonlySet<string> = new Set(ENTITY_TYPES);
+
+type ValidatedEntityRecord = {
+  id: string;
+  type: EntityType;
+  layer?: string;
+  properties?: Record<string, unknown>;
+  coords?: number[];
+  closed?: boolean;
+  [key: string]: unknown;
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function validateEntitiesArray(val: unknown, ctx: z.RefinementCtx): void {
+  if (!Array.isArray(val)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.invalid_type,
+      expected: "array",
+      received: getParsedType(val),
+    });
+    return;
+  }
+
+  for (let i = 0; i < val.length; i++) {
+    const item = val[i];
+    if (!isPlainObject(item)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.invalid_type,
+        expected: "object",
+        received: getParsedType(item),
+        path: [i],
+      });
+      continue;
+    }
+
+    let valid = true;
+
+    if (typeof item.id !== "string") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.invalid_type,
+        expected: "string",
+        received: getParsedType(item.id),
+        path: [i, "id"],
+      });
+      valid = false;
+    }
+
+    if (typeof item.type !== "string") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.invalid_type,
+        expected: "string",
+        received: getParsedType(item.type),
+        path: [i, "type"],
+      });
+      valid = false;
+    } else if (!VALID_ENTITY_TYPES.has(item.type)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.invalid_enum_value,
+        options: ENTITY_TYPES as unknown as (string | number)[],
+        received: item.type,
+        path: [i, "type"],
+      });
+      valid = false;
+    }
+
+    if (item.layer !== undefined && typeof item.layer !== "string") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.invalid_type,
+        expected: "string",
+        received: getParsedType(item.layer),
+        path: [i, "layer"],
+      });
+      valid = false;
+    }
+
+    if (item.closed !== undefined && typeof item.closed !== "boolean") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.invalid_type,
+        expected: "boolean",
+        received: getParsedType(item.closed),
+        path: [i, "closed"],
+      });
+      valid = false;
+    }
+
+    if (item.properties !== undefined && !isPlainObject(item.properties)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.invalid_type,
+        expected: "object",
+        received: getParsedType(item.properties),
+        path: [i, "properties"],
+      });
+      valid = false;
+    }
+
+    if (item.coords !== undefined) {
+      if (!Array.isArray(item.coords)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.invalid_type,
+          expected: "array",
+          received: getParsedType(item.coords),
+          path: [i, "coords"],
+        });
+        valid = false;
+      } else {
+        const coords = item.coords;
+        for (let j = 0; j < coords.length; j++) {
+          const coord = coords[j];
+          if (typeof coord !== "number" || Number.isNaN(coord)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.invalid_type,
+              expected: "number",
+              received: getParsedType(coord),
+              path: [i, "coords", j],
+            });
+            valid = false;
+          }
+        }
+      }
+    }
+
+    if (valid && item.type === "table") {
+      try {
+        validateTableLayout(item.properties as Readonly<Record<string, unknown>> | undefined);
+      } catch (err) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [i, "properties"],
+          message: err instanceof Error ? err.message : "Invalid table properties",
+        });
+      }
+    }
+  }
+}
+
+const entitiesArraySchema: z.ZodType<ValidatedEntityRecord[]> = z
+  .unknown()
+  .superRefine(validateEntitiesArray) as z.ZodType<ValidatedEntityRecord[]>;
 
 const layerSchema = z.object({ name: str, color: optStr, visible: z.boolean(), locked: z.boolean() }).strict();
 const crsSchema = z.object({ code: optStr, name: optStr, wkt: optStr, units: optStr }).strict();
 const originSchema = z.object({ x: num, y: num, z: num.optional() }).strict();
 const extentSchema = z.object({ minX: num, minY: num, maxX: num, maxY: num }).strict();
-
-const entitySchema = z.object({
-  id: str, type: entityTypeSchema, layer: optStr,
-  properties: rec.optional(), coords: z.array(num).optional(), closed: z.boolean().optional(),
-}).passthrough().superRefine((entity, ctx) => {
-  if (entity.type !== "table") return;
-  try {
-    validateTableLayout(entity.properties);
-  } catch (err) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["properties"],
-      message: err instanceof Error ? err.message : "Invalid table properties",
-    });
-  }
-});
 
 export const sceneSnapshotV1Schema = z.object({
   version: z.literal(1),
@@ -48,7 +178,7 @@ export const sceneSnapshotV1Schema = z.object({
   extent: extentSchema.optional(),
   drawingScale: num.positive().optional(),
   layers: z.array(layerSchema),
-  entities: z.array(entitySchema),
+  entities: entitiesArraySchema,
 });
 
 const parametricStateSchema = z.object({
@@ -62,7 +192,7 @@ const organizationStateSchema = z.object({
   blocks: z.array(z.object({
     name: str,
     entities: strArr,
-    entityTemplates: z.array(entitySchema).optional(),
+    entityTemplates: entitiesArraySchema.optional(),
     basePoint: z.object({ x: num, y: num, z: num.optional() }),
     attributes: z.array(z.object({ tag: str, prompt: str, defaultValue: str })).optional(),
   })),
@@ -112,7 +242,7 @@ export const cadProjectFileV1Schema = z.object({
   format: z.literal("cad-mcp-project"),
   formatVersion: z.literal(1),
   savedAt: str,
-  snapshot: z.union([sceneSnapshotV1Schema, cadSessionSnapshotV1Schema]),
+  snapshot: z.union([cadSessionSnapshotV1Schema, sceneSnapshotV1Schema]),
 });
 
 export function parseProjectFileJson(text: string): CadProjectFileV1 {

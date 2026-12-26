@@ -6,6 +6,7 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ZodError } from "zod";
 import { DrawingManager } from "../src/core/DrawingManager.js";
 import type { Entity2D } from "../src/core/types.js";
 import {
@@ -13,11 +14,13 @@ import {
   exportEntitiesToShapefileZipWithReport,
 } from "../src/parsers/ShapefileParser.js";
 import {
+  cadProjectFileV1Schema,
   createProjectFile,
   readProjectFile,
   serializeProjectFile,
   writeProjectFile,
 } from "../src/project/index.js";
+import { TABLE_LIMITS } from "../src/utils/tableLimits.js";
 import { CadSession } from "../src/session/index.js";
 import { registerGisIoTools } from "../src/tools/gisIoTools.js";
 import { registerGisTools } from "../src/tools/gisTools.js";
@@ -319,4 +322,209 @@ test("batch extent selection does not inspect annotations owned by an unrelated 
     assert.equal(batch.success, true);
     assert.equal(batch.data.count, 1);
   });
+});
+
+test("cadProjectFileV1Schema.parse enforces entity and entityTemplate validation parity, passthrough keys, and legacy key stripping", () => {
+  const makeSessionProject = (
+    entities: unknown[],
+    blocks: Array<Record<string, unknown>> = [],
+  ) => ({
+    format: "cad-mcp-project" as const,
+    formatVersion: 1 as const,
+    savedAt: "2026-01-01T00:00:00.000Z",
+    snapshot: {
+      version: 1 as const,
+      scene: {
+        version: 1 as const,
+        projectName: "Parity",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        layers: [{ name: "0", visible: true, locked: false }],
+        entities,
+      },
+      parametrics: { parameters: [], constraints: [] },
+      organization: { blocks, groups: [] },
+      assemblies: { assemblies: [] },
+      drawings: { drawings: [] },
+    },
+  });
+
+  // Invalid entity type
+  assert.throws(
+    () => cadProjectFileV1Schema.parse(makeSessionProject([{ id: "e1", type: "unknown_shape", coords: [0, 0] }])),
+    (err: unknown) => err instanceof ZodError,
+  );
+
+  // Non-string ID
+  assert.throws(
+    () => cadProjectFileV1Schema.parse(makeSessionProject([{ id: 42, type: "point", coords: [0, 0] }])),
+    (err: unknown) => err instanceof ZodError,
+  );
+
+  // NaN coordinate
+  assert.throws(
+    () => cadProjectFileV1Schema.parse(makeSessionProject([{ id: "e1", type: "polyline", coords: [0, Number.NaN, 1, 2] }])),
+    (err: unknown) => err instanceof ZodError,
+  );
+
+  // Non-object properties (array, primitive, Date)
+  for (const badProps of [[1, 2], "not-an-object", 123, null, new Date()]) {
+    assert.throws(
+      () => cadProjectFileV1Schema.parse(makeSessionProject([{ id: "e1", type: "point", coords: [0, 0], properties: badProps }])),
+      (err: unknown) => err instanceof ZodError,
+    );
+  }
+
+  // Non-string layer / non-boolean closed / non-array coords / non-object entity entry
+  assert.throws(
+    () => cadProjectFileV1Schema.parse(makeSessionProject([{ id: "e1", type: "line", layer: 0, coords: [0, 0, 1, 1] }])),
+    (err: unknown) => err instanceof ZodError,
+  );
+  assert.throws(
+    () => cadProjectFileV1Schema.parse(makeSessionProject([{ id: "e1", type: "polyline", closed: "yes", coords: [0, 0, 1, 1] }])),
+    (err: unknown) => err instanceof ZodError,
+  );
+  assert.throws(
+    () => cadProjectFileV1Schema.parse(makeSessionProject([{ id: "e1", type: "point", coords: "0,0" }])),
+    (err: unknown) => err instanceof ZodError,
+  );
+  assert.throws(
+    () => cadProjectFileV1Schema.parse(makeSessionProject([null])),
+    (err: unknown) => err instanceof ZodError,
+  );
+
+  // Over-budget table layout reports custom ZodError with properties path and message
+  assert.throws(
+    () =>
+      cadProjectFileV1Schema.parse(
+        makeSessionProject([
+          {
+            id: "t1",
+            type: "table",
+            coords: [0, 0],
+            properties: { rows: TABLE_LIMITS.maxRows + 1, cols: 1, cells: [] },
+          },
+        ]),
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof ZodError);
+      assert.match(err.message, /rows must not exceed/);
+      return true;
+    },
+  );
+
+  // Invalid entityTemplates inside organization.blocks
+  assert.throws(
+    () =>
+      cadProjectFileV1Schema.parse(
+        makeSessionProject([], [
+          {
+            name: "B1",
+            entities: ["tpl-1"],
+            entityTemplates: [{ id: "tpl-1", type: "bogus", coords: [0, 0] }],
+            basePoint: { x: 0, y: 0 },
+          },
+        ]),
+      ),
+    (err: unknown) => err instanceof ZodError,
+  );
+  assert.throws(
+    () =>
+      cadProjectFileV1Schema.parse(
+        makeSessionProject([], [
+          {
+            name: "B2",
+            entities: ["tpl-2"],
+            entityTemplates: [{ id: "tpl-2", type: "point", coords: [Number.NaN, 1] }],
+            basePoint: { x: 0, y: 0 },
+          },
+        ]),
+      ),
+    (err: unknown) => err instanceof ZodError,
+  );
+
+  // Unknown passthrough keys on valid entities are preserved
+  const withPassthrough = makeSessionProject([
+    {
+      id: "e1",
+      type: "polyline",
+      coords: [0, 0, 10, 10],
+      closed: true,
+      properties: { label: "ok" },
+      customMeta: { vendor: "cad-ext", rev: 2 },
+    },
+  ]);
+  const parsedModern = cadProjectFileV1Schema.parse(withPassthrough);
+  assert.ok("scene" in parsedModern.snapshot);
+  assert.deepEqual(
+    (parsedModern.snapshot.scene.entities[0] as Record<string, unknown>).customMeta,
+    { vendor: "cad-ext", rev: 2 },
+  );
+
+  // Legacy scene-only snapshots strip unknown metadata keys (including string "scene") while preserving entity passthrough keys
+  const legacyPayload = {
+    format: "cad-mcp-project" as const,
+    formatVersion: 1 as const,
+    savedAt: "2026-01-01T00:00:00.000Z",
+    snapshot: {
+      version: 1 as const,
+      projectName: "LegacyParity",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      layers: [{ name: "0", visible: true, locked: false }],
+      entities: [
+        { id: "e-legacy", type: "line", coords: [0, 0, 5, 5], extraTag: "keep-me" },
+      ],
+      scene: "survey notes",
+      unknownTopKey: 123,
+    },
+  };
+  const parsedLegacy = cadProjectFileV1Schema.parse(legacyPayload);
+  assert.ok(!("scene" in parsedLegacy.snapshot));
+  assert.ok(!("unknownTopKey" in parsedLegacy.snapshot));
+  assert.equal(parsedLegacy.snapshot.projectName, "LegacyParity");
+  assert.equal(
+    (parsedLegacy.snapshot.entities[0] as Record<string, unknown>).extraTag,
+    "keep-me",
+  );
+});
+
+test("cadProjectFileV1Schema.parse validates 10,000 polylines in place without cloning entity objects", () => {
+  const count = 10_000;
+  const entities = Array.from({ length: count }, (_, i) => ({
+    id: `pl-${i}`,
+    type: "polyline" as const,
+    layer: "0",
+    coords: [i, 0, i + 1, 1, i + 2, 0, i + 3, 1, i + 4, 0],
+    closed: false,
+    properties: { idx: i },
+  }));
+
+  const projectFile = {
+    format: "cad-mcp-project" as const,
+    formatVersion: 1 as const,
+    savedAt: "2026-01-01T00:00:00.000Z",
+    snapshot: {
+      version: 1 as const,
+      scene: {
+        version: 1 as const,
+        projectName: "IdentityCheck",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        layers: [{ name: "0", visible: true, locked: false }],
+        entities,
+      },
+      parametrics: { parameters: [], constraints: [] },
+      organization: { blocks: [], groups: [] },
+      assemblies: { assemblies: [] },
+      drawings: { drawings: [] },
+    },
+  };
+
+  const parsed = cadProjectFileV1Schema.parse(projectFile);
+  assert.ok("scene" in parsed.snapshot);
+  assert.strictEqual(parsed.snapshot.scene.entities, entities);
+  assert.equal(parsed.snapshot.scene.entities.length, count);
+  for (let i = 0; i < count; i++) {
+    assert.strictEqual(parsed.snapshot.scene.entities[i], entities[i]);
+    assert.strictEqual(parsed.snapshot.scene.entities[i].coords, entities[i].coords);
+    assert.strictEqual(parsed.snapshot.scene.entities[i].properties, entities[i].properties);
+  }
 });
