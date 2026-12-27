@@ -15,7 +15,7 @@ import { registerGisTools } from "../src/tools/gisTools.js";
 import { registerGisIoTools } from "../src/tools/gisIoTools.js";
 import { registerFieldSurveyTools } from "../src/tools/fieldSurveyTools.js";
 import { registerTerrainAnalysisTools } from "../src/tools/terrainAnalysisTools.js";
-import { registerRasterTools } from "../src/tools/rasterTools.js";
+import { encodeRasterBandsToRgba, PIXEL_YIELD_CHUNK, registerRasterTools } from "../src/tools/rasterTools.js";
 import { registerMapDrawingTools } from "../src/tools/mapDrawingTools.js";
 import { validateGeoTiffPreviewRead, withGeoTiffImage } from "../src/utils/geoTiffRead.js";
 
@@ -1904,4 +1904,135 @@ test("validateGeoTiffPreviewRead bulk-loads strip/tile tag tables in <= 2 fetchS
     validateGeoTiffPreviewRead(badOffImg, badOffSource),
     /Invalid GeoTIFF source block range\./,
   );
+});
+
+test("encodeRasterBandsToRgba preserves byte-for-byte RGBA parity, edge cases, and multi-chunk yielding", async () => {
+  // Reference implementation matching the original per-pixel NoData + closure stretch semantics
+  const referenceEncode = (
+    raster: ArrayLike<number>[],
+    pixelCount: number,
+    samplesPerPixel: number,
+    noData: number | null,
+  ) => {
+    const isNoDataRef = (v: number) => {
+      if (!Number.isFinite(v)) return true;
+      if (noData === null || !Number.isFinite(noData)) return false;
+      return Math.abs(v - noData) <= Math.max(1e-6, Math.abs(noData) * 1e-6);
+    };
+    const makeStretchRef = (band: ArrayLike<number>) => {
+      let min = Infinity, max = -Infinity;
+      for (let i = 0; i < pixelCount; i += 1) {
+        const v = band[i];
+        if (!isNoDataRef(v)) {
+          if (v < min) min = v;
+          if (v > max) max = v;
+        }
+      }
+      if (!Number.isFinite(min) || !Number.isFinite(max)) return () => 0;
+      if (max === min) {
+        const c = min >= 0 && min <= 255 ? Math.round(min) : 128;
+        return () => c;
+      }
+      const range = max - min;
+      return (v: number) => Math.max(0, Math.min(255, Math.round(((v - min) / range) * 255)));
+    };
+    const rgba = new Uint8Array(pixelCount * 4);
+    let noDataPixelCount = 0;
+    const isRgb = Math.min(samplesPerPixel, 3) >= 3;
+    const stretches = isRgb
+      ? [makeStretchRef(raster[0]), makeStretchRef(raster[1]), makeStretchRef(raster[2])]
+      : [makeStretchRef(raster[0])];
+    for (let i = 0; i < pixelCount; i += 1) {
+      if (isRgb) {
+        const v0 = raster[0][i], v1 = raster[1][i], v2 = raster[2][i];
+        const invalid = !Number.isFinite(v0) || !Number.isFinite(v1) || !Number.isFinite(v2) ||
+          (noData !== null && isNoDataRef(v0) && isNoDataRef(v1) && isNoDataRef(v2));
+        if (invalid) { noDataPixelCount += 1; continue; }
+        const o = i * 4;
+        rgba[o] = stretches[0](v0); rgba[o + 1] = stretches[1](v1); rgba[o + 2] = stretches[2](v2); rgba[o + 3] = 255;
+      } else {
+        const raw = raster[0][i];
+        if (isNoDataRef(raw)) { noDataPixelCount += 1; continue; }
+        const v = stretches[0](raw), o = i * 4;
+        rgba[o] = v; rgba[o + 1] = v; rgba[o + 2] = v; rgba[o + 3] = 255;
+      }
+    }
+    return { rgba, noDataPixelCount };
+  };
+
+  // 1. Single-band grayscale with NoData, tolerance boundary, and non-finite pixels
+  const grayBand = new Float32Array([-9999, -9999.005, 10, 50, 90, NaN, Infinity, -Infinity]);
+  const grayActual = await encodeRasterBandsToRgba([grayBand], grayBand.length, 1, -9999);
+  const grayExpected = referenceEncode([grayBand], grayBand.length, 1, -9999);
+  assert.deepEqual(grayActual.rgba, grayExpected.rgba);
+  assert.equal(grayActual.noDataPixelCount, grayExpected.noDataPixelCount);
+  assert.equal(grayActual.noDataPixelCount, 5); // -9999, -9999.005 (within tol ~0.01), NaN, +Inf, -Inf
+
+  // 2. Three-band RGB with partial-band NoData, full NoData, and non-finite pixels
+  const rgb0 = new Float32Array([-9999, -9999, 10, 50, 90, NaN, 30, 70]);
+  const rgb1 = new Float32Array([-9999, 20, -9999, 60, 100, 40, Infinity, 80]);
+  const rgb2 = new Float32Array([-9999, 30, 40, -9999, 110, 50, 60, -Infinity]);
+  const rgbActual = await encodeRasterBandsToRgba([rgb0, rgb1, rgb2], rgb0.length, 3, -9999);
+  const rgbExpected = referenceEncode([rgb0, rgb1, rgb2], rgb0.length, 3, -9999);
+  assert.deepEqual(rgbActual.rgba, rgbExpected.rgba);
+  assert.equal(rgbActual.noDataPixelCount, rgbExpected.noDataPixelCount);
+  assert.equal(rgbActual.noDataPixelCount, 4); // idx 0 (all NoData), idx 5 (NaN), idx 6 (+Inf), idx 7 (-Inf)
+  // Partial-band NoData pixels (idx 1, 2, 3) remain opaque while excluded from their own band's min-max
+  assert.equal(rgbActual.rgba[1 * 4 + 3], 255);
+  assert.equal(rgbActual.rgba[2 * 4 + 3], 255);
+  assert.equal(rgbActual.rgba[3 * 4 + 3], 255);
+
+  // 3. All-NoData single-band and RGB rasters
+  const allNoData = new Float32Array([-9999, -9999, NaN, -9999]);
+  const allNdGray = await encodeRasterBandsToRgba([allNoData], 4, 1, -9999);
+  assert.equal(allNdGray.noDataPixelCount, 4);
+  assert.ok(allNdGray.rgba.every((b) => b === 0));
+  const allNdRgb = await encodeRasterBandsToRgba([allNoData, allNoData, allNoData], 4, 3, -9999);
+  assert.equal(allNdRgb.noDataPixelCount, 4);
+  assert.ok(allNdRgb.rgba.every((b) => b === 0));
+
+  // 4. Constant-value bands: in-range [0..255] -> Math.round(min), out-of-range -> 128
+  const constIn = new Float32Array([42.6, 42.6, -9999, 42.6]);
+  const constOut = new Float32Array([1000, 1000, 1000, 1000]);
+  const constNeg = new Float32Array([-5, -5, -5, -5]);
+  const constRgb = await encodeRasterBandsToRgba([constIn, constOut, constNeg], 4, 3, -9999);
+  const constExpected = referenceEncode([constIn, constOut, constNeg], 4, 3, -9999);
+  assert.deepEqual(constRgb.rgba, constExpected.rgba);
+  assert.equal(constRgb.rgba[0], 43);
+  assert.equal(constRgb.rgba[1], 128);
+  assert.equal(constRgb.rgba[2], 128);
+  assert.equal(constRgb.rgba[3], 255);
+
+  // 5. Null noData (only non-finite pixels are transparent)
+  const nullNdBand = new Float32Array([0, 127.5, 255, NaN]);
+  const nullNdRes = await encodeRasterBandsToRgba([nullNdBand], 4, 1, null);
+  const nullNdExp = referenceEncode([nullNdBand], 4, 1, null);
+  assert.deepEqual(nullNdRes.rgba, nullNdExp.rgba);
+  assert.equal(nullNdRes.noDataPixelCount, 1);
+
+  // 6. Multi-chunk RGB image (> PIXEL_YIELD_CHUNK) verifies exact RGBA parity and event-loop yielding
+  const multiCount = PIXEL_YIELD_CHUNK + 137;
+  const mb0 = new Float32Array(multiCount);
+  const mb1 = new Float32Array(multiCount);
+  const mb2 = new Float32Array(multiCount);
+  for (let i = 0; i < multiCount; i += 1) {
+    if (i % 997 === 0) {
+      mb0[i] = -9999; mb1[i] = -9999; mb2[i] = -9999;
+    } else if (i % 1511 === 0) {
+      mb0[i] = -9999; mb1[i] = (i % 256) * 0.5; mb2[i] = (i % 128) * 1.25;
+    } else {
+      mb0[i] = (i * 0.013) % 500;
+      mb1[i] = (i * 0.029) % 300 - 50;
+      mb2[i] = (i * 0.041) % 1000;
+    }
+  }
+  let yields = 0;
+  const multiActual = await encodeRasterBandsToRgba([mb0, mb1, mb2], multiCount, 3, -9999, async () => {
+    yields += 1;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  });
+  const multiExpected = referenceEncode([mb0, mb1, mb2], multiCount, 3, -9999);
+  assert.equal(yields, 2, "Expected 1 yield during fused RGB bounds scan and 1 during RGBA packing");
+  assert.equal(multiActual.noDataPixelCount, multiExpected.noDataPixelCount);
+  assert.deepEqual(multiActual.rgba, multiExpected.rgba);
 });

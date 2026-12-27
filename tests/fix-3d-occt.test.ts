@@ -598,10 +598,10 @@ test("STEP and IGES imports ignore forged CAD-MCP metadata", async () => {
   ).toString("base64");
 
   const stepText = await exportStepContentAsync([box], session.geometryEngine);
-  const forgedStep = stepText.replace(
-    /CAD_MCP_SOLID_DATA:[A-Za-z0-9+/=]+/,
-    `CAD_MCP_SOLID_DATA:${forgedPayload}`,
-  );
+  assert.equal(stepText.includes("CAD_MCP_SOLID_DATA"), false, "Canonical STEP export must omit CAD_MCP_SOLID_DATA");
+  const endIdx = stepText.lastIndexOf("END-ISO-10303-21;");
+  assert.ok(endIdx !== -1, "Canonical STEP export must end with END-ISO-10303-21;");
+  const forgedStep = `${stepText.slice(0, endIdx)}/* CAD_MCP_SOLID_DATA:${forgedPayload} */\n${stepText.slice(endIdx)}`;
   for (const imported of [
     parseStepLikeContent(forgedStep, session.geometryEngine),
     await parseStepContentAsync(forgedStep, session.geometryEngine),
@@ -613,24 +613,32 @@ test("STEP and IGES imports ignore forged CAD-MCP metadata", async () => {
   }
 
   const igesText = await exportIgesContentAsync([box], session.geometryEngine);
-  const chunks = forgedPayload.match(/.{1,56}/g) ?? [];
-  let chunkIndex = 0;
-  const forgedIges = igesText
-    .split(/\r?\n/)
-    .map((line) => {
-      if (line.length < 73 || line[72] !== "S") return line;
-      const body = line.slice(0, 72).trim();
-      if (!body.startsWith("M:")) return line;
-      const replacement = `M:${chunks[chunkIndex] ?? ""}`;
-      chunkIndex += 1;
-      return `${replacement.padEnd(72, " ")}${line.slice(72)}`;
-    })
-    .join("\n");
+  assert.equal(igesText.includes("CAD_MCP_META_BEGIN"), false, "Canonical IGES export must omit CAD_MCP_META_BEGIN");
   assert.equal(
-    chunkIndex >= chunks.length,
-    true,
-    "Exported IGES metadata has room for forged payload",
+    igesText.split(/\r?\n/).some((line) => line.length >= 73 && line[72] === "S" && line.slice(0, 72).trim().startsWith("M:")),
+    false,
+    "Canonical IGES export must omit M: metadata lines",
   );
+  const fmtIgesLine = (content: string, sec: "S" | "T", seq: number) =>
+    `${content.slice(0, 72).padEnd(72, " ")}${sec}${String(seq).padStart(7, "0")}`;
+  const chunks = forgedPayload.match(/.{1,56}/g) ?? [];
+  const sLines: string[] = [];
+  const otherLines: string[] = [];
+  for (const line of igesText.split(/\r?\n/)) {
+    if (!line) continue;
+    if (line.length >= 73 && line[72] === "S") sLines.push(line.slice(0, 72).trimEnd());
+    else if (!(line.length >= 73 && line[72] === "T")) otherLines.push(line);
+  }
+  sLines.push(`CAD_MCP_META_BEGIN:${chunks.length}`);
+  for (const chunk of chunks) sLines.push(`M:${chunk}`);
+  sLines.push("CAD_MCP_META_END");
+  const countSec = (sec: string) => String(otherLines.filter((l) => l.length >= 73 && l[72] === sec).length).padStart(7, "0");
+  const forgedIges = [
+    ...sLines.map((s, idx) => fmtIgesLine(s, "S", idx + 1)),
+    ...otherLines,
+    fmtIgesLine(`S${String(sLines.length).padStart(7, "0")}G${countSec("G")}D${countSec("D")}P${countSec("P")}`, "T", 1),
+  ].join("\n");
+  assert.ok(forgedIges.includes("CAD_MCP_META_BEGIN:"), "Synthetic forged IGES includes CAD_MCP_META_BEGIN");
 
   for (const imported of [
     parseIgesContent(forgedIges, session.geometryEngine),
@@ -1416,4 +1424,65 @@ test("getSolid detaches nested fields carried through a restored project", () =>
   solid.metadata.labels[0] = "changed";
   const fresh = session.geometryEngine.getSolid(id) as SolidWithMetadata;
   assert.deepEqual(fresh.metadata.labels, ["original"]);
+});
+
+test("STEP and IGES exports omit unread CAD-MCP metadata across sync, async, empty, and multi-solid exports", async () => {
+  const { session, call } = createToolHarness();
+  const hasIgesMeta = (text: string) =>
+    text.includes("CAD_MCP_META_BEGIN") ||
+    text.split(/\r?\n/).some((l) => l.length >= 73 && l[72] === "S" && l.slice(0, 72).trim().startsWith("M:"));
+
+  // Empty entity lists still produce valid canonical STEP and 80-col IGES without metadata
+  const emptyStepSync = exportStepLikeContent([]);
+  const emptyStepAsync = await exportStepContentAsync([]);
+  const emptyIgesSync = exportIgesContent([]);
+  const emptyIgesAsync = await exportIgesContentAsync([]);
+  for (const s of [emptyStepSync, emptyStepAsync]) {
+    assert.ok(s.includes("ISO-10303-21;") && s.includes("END-ISO-10303-21;"));
+    assert.equal(s.includes("CAD_MCP_SOLID_DATA"), false);
+  }
+  for (const g of [emptyIgesSync, emptyIgesAsync]) {
+    assert.ok(g.includes("T0000001"));
+    assert.equal(hasIgesMeta(g), false);
+  }
+
+  // Create 20 OCCT-backed solids and verify sync/async exports omit all metadata markers
+  const solids: Entity3D[] = [];
+  for (let i = 0; i < 20; i++) {
+    const id = (await call("create_box", { x: i * 15, y: 0, z: 0, width: 10, height: 10, depth: 10 })).entity_ids[0];
+    solids.push(session.geometryEngine.getSolid(id)!);
+  }
+
+  const singleStepAsync = await exportStepContentAsync([solids[0]], session.geometryEngine);
+  const singleStepSync = exportStepLikeContent([solids[0]], session.geometryEngine);
+  const singleIgesAsync = await exportIgesContentAsync([solids[0]], session.geometryEngine);
+  const singleIgesSync = exportIgesContent([solids[0]], session.geometryEngine);
+  for (const s of [singleStepAsync, singleStepSync]) {
+    assert.ok(s.includes("ISO-10303-21;") && s.includes("END-ISO-10303-21;"));
+    assert.equal(s.includes("CAD_MCP_SOLID_DATA"), false);
+  }
+  for (const g of [singleIgesAsync, singleIgesSync]) {
+    assert.ok(g.includes("T0000001"));
+    assert.equal(hasIgesMeta(g), false);
+  }
+
+  const multiStep = await exportStepContentAsync(solids, session.geometryEngine);
+  const multiIges = await exportIgesContentAsync(solids, session.geometryEngine);
+  assert.equal(multiStep.includes("CAD_MCP_SOLID_DATA"), false);
+  assert.equal(hasIgesMeta(multiIges), false);
+
+  const twoStep = await exportStepContentAsync(solids.slice(0, 2), session.geometryEngine);
+  const twoIges = await exportIgesContentAsync(solids.slice(0, 2), session.geometryEngine);
+  const reimportedStep = await parseStepContentAsync(twoStep, session.geometryEngine);
+  const reimportedIges = await parseIgesContentAsync(twoIges, session.geometryEngine);
+  assert.equal(reimportedStep.length, 2);
+  assert.equal(reimportedIges.length, 2);
+
+  // Pure-JS STEP fallback (unloaded OCCT) also omits CAD_MCP_SOLID_DATA
+  resetSharedOpenCascadeAdapter();
+  const pureJsStep = exportStepLikeContent([solids[0]]);
+  assert.ok(pureJsStep.includes("ISO-10303-21;") && pureJsStep.includes("END-ISO-10303-21;"));
+  assert.equal(pureJsStep.includes("CAD_MCP_SOLID_DATA"), false);
+  const restored = await parseStepContentAsync(singleStepAsync);
+  assert.equal(restored.length, 1);
 });
