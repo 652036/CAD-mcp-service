@@ -5,6 +5,11 @@ import { is3dEntity } from "../utils/entityKinds.js";
 import { ensureLayerForCreate as ensureSceneLayer, fastClone, snapZero } from "../utils/common.js";
 import { isOcctWasmFatalError, OpenCascadeAdapter, type OpenCascadeModule, type OpenCascadeStatus } from "./OpenCascadeAdapter.js";
 import {
+  getSharedOcctWorkerHost,
+  type OcctEntitySnapshot,
+  type OcctWorkerHost,
+} from "./OcctWorkerHost.js";
+import {
   getBoundingBox3D, getStoredOcctMetrics, type BoundingBox3D, type SolidEdgeInfo,
   type SolidFaceInfo, type SolidGeometryMetrics, type SolidMeshData, type SolidTopologyData,
 } from "../utils/solidMetrics.js";
@@ -18,15 +23,15 @@ type Profile2DSummary = { area: number; perimeter: number; centroid: [number, nu
 type RawFace = SolidFaceInfo & { face: unknown };
 type RawEdge = SolidEdgeInfo & { edge: unknown; degenerated: boolean };
 
-const snap = (n: number) => (Number.isFinite(n) ? snapZero(n, 1e-11) : 0);
+export const snap = (n: number) => (Number.isFinite(n) ? snapZero(n, 1e-11) : 0);
 const cleanVec3 = (v: Vec3): Vec3 => [snap(v[0]), snap(v[1]), snap(v[2])];
 const cross3 = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const normalize3 = (v: Vec3): Vec3 => {
   const len = Math.hypot(v[0], v[1], v[2]);
   return len <= 1e-12 ? [0, 0, 1] : [snap(v[0] / len), snap(v[1] / len), snap(v[2] / len)];
 };
-const assertOcctDone = (op: OcctAny, msg: string) => { if (typeof op.IsDone === "function" && !op.IsDone()) throw new Error(msg); };
-const getProfileZ = (entity: Entity) => {
+export const assertOcctDone = (op: OcctAny, msg: string) => { if (typeof op.IsDone === "function" && !op.IsDone()) throw new Error(msg); };
+export const getProfileZ = (entity: Entity) => {
   const z = entity.properties?.z ?? entity.properties?.elevation;
   return typeof z === "number" && Number.isFinite(z) ? z : 0;
 };
@@ -110,7 +115,7 @@ function buildPolygonWireOcct(oc: OcctAny, points3d: Vec3[], close: boolean): un
 }
 
 /** Unified plane-parameterized profile wire builder (XY at z or arbitrary 3D PlaneFrame). */
-function buildProfileWireOcct(oc: OcctAny, entity: Entity, zOrPlane?: number | PlaneFrame): unknown {
+export function buildProfileWireOcct(oc: OcctAny, entity: Entity, zOrPlane?: number | PlaneFrame): unknown {
   const c = entity.coords ?? [], onPlane = typeof zOrPlane === "object";
   const z = onPlane ? 0 : (zOrPlane ?? getProfileZ(entity));
   const origin: Vec3 = onPlane ? zOrPlane.origin : [0, 0, z];
@@ -141,7 +146,7 @@ function buildProfileWireOcct(oc: OcctAny, entity: Entity, zOrPlane?: number | P
   }), true);
 }
 
-function buildPathWireOcct(oc: OcctAny, pathEntity: Entity): { wire: unknown; startPoint: Vec3; startTangent: Vec3 } {
+export function buildPathWireOcct(oc: OcctAny, pathEntity: Entity): { wire: unknown; startPoint: Vec3; startTangent: Vec3 } {
   const z = getProfileZ(pathEntity), c = pathEntity.coords ?? [];
   const fromPts = (pts: Vec3[], close: boolean) => ({
     wire: buildPolygonWireOcct(oc, pts, close),
@@ -182,7 +187,7 @@ function buildPathWireOcct(oc: OcctAny, pathEntity: Entity): { wire: unknown; st
   }
 }
 
-function makeTransformOcct(oc: OcctAny, transform: Transform3D): unknown {
+export function makeTransformOcct(oc: OcctAny, transform: Transform3D): unknown {
   const [rx, ry, rz] = transform.rotation, [tx, ty, tz] = transform.position;
   const combined = new oc.gp_Trsf_1(), trT = new oc.gp_Trsf_1();
   trT.SetTranslation_1(new oc.gp_Vec_4(tx, ty, tz));
@@ -252,7 +257,7 @@ export function createOcctShapeDeduplicator(oc?: OcctAny) {
   };
 }
 
-function extractShapeTopologyOcct(oc: OcctAny, shape: unknown, entityType?: string) {
+export function extractShapeTopologyOcct(oc: OcctAny, shape: unknown, entityType?: string) {
   const rawFaces: RawFace[] = [], seenFaces = createOcctShapeDeduplicator(oc), st = oc.GeomAbs_SurfaceType;
   const surfNames: Array<[unknown, string]> = [
     [st?.GeomAbs_Plane, "plane"], [st?.GeomAbs_Cylinder, "cylinder"], [st?.GeomAbs_Cone, "cone"],
@@ -400,10 +405,10 @@ export function buildStandalonePrimitiveShapeOcct(oc: OcctAny, entity: { type: s
   return undefined;
 }
 
-const makeOcctPrism = (oc: OcctAny, profile: Entity, height: number) =>
+export const makeOcctPrism = (oc: OcctAny, profile: Entity, height: number) =>
   new oc.BRepPrimAPI_MakePrism_1(new oc.BRepBuilderAPI_MakeFace_15(buildProfileWireOcct(oc, profile), true).Face(), new oc.gp_Vec_4(0, 0, height), false, true).Shape();
 
-function makeOcctRevol(oc: OcctAny, profile: Entity, x1: number, y1: number, ux: number, uy: number, angle: number): unknown {
+export function makeOcctRevol(oc: OcctAny, profile: Entity, x1: number, y1: number, ux: number, uy: number, angle: number): unknown {
   const face = new oc.BRepBuilderAPI_MakeFace_15(buildProfileWireOcct(oc, profile), true).Face();
   const ax1 = new oc.gp_Ax1_2(new oc.gp_Pnt_3(x1, y1, 0), new oc.gp_Dir_4(ux, uy, 0));
   return angle >= Math.PI * 2 - 1e-7 ? new oc.BRepPrimAPI_MakeRevol_2(face, ax1, false).Shape() : new oc.BRepPrimAPI_MakeRevol_1(face, ax1, angle, false).Shape();
@@ -415,15 +420,77 @@ const FINGERPRINT_KEYS = [
 ] as const;
 const DIR_NORMALS: Record<string, Vec3> = { left: [-1, 0, 0], right: [1, 0, 0], front: [0, -1, 0], back: [0, 1, 0], bottom: [0, 0, -1], top: [0, 0, 1] };
 
-function getStoredBrep(entity: Entity3D): string | undefined {
+export function getStoredBrep(entity: Entity3D): string | undefined {
   const brep = entity.properties?.occtBrep;
   return typeof brep === "string" && brep !== "" ? brep : undefined;
 }
 
+export function computeEntityShapeFingerprint(entity: Entity3D, profile?: Entity): string {
+  const props = entity.properties ?? {};
+  const m = getStoredOcctMetrics(entity);
+  const picked: Record<string, unknown> = {
+    profileFingerprint: profile && { id: profile.id, type: profile.type, coords: profile.coords, closed: "closed" in profile ? profile.closed : undefined, z: profile.properties?.z, elevation: profile.properties?.elevation },
+    metricsSummary: m && { volume: m.volume, surfaceArea: m.surfaceArea, centroid: m.centroid, bbox: m.bbox, meshPosLen: m.mesh?.positions?.length, meshIdxLen: m.mesh?.indices?.length },
+  };
+  for (const k of FINGERPRINT_KEYS) picked[k] = props[k];
+  return JSON.stringify({ type: entity.type, coords: entity.coords, layer: entity.layer ?? "", props: picked });
+}
+
+export function resolveTargetFacesOcct(rawFaces: RawFace[], faceIds?: string[]): RawFace[] {
+  if (!faceIds?.length) return [];
+  const byId = new Map(rawFaces.map((f) => [f.id, f])), matched: RawFace[] = [];
+  for (const fid of faceIds) {
+    const exact = byId.get(fid);
+    if (exact) { if (!matched.includes(exact)) matched.push(exact); continue; }
+    const dir = DIR_NORMALS[fid];
+    if (dir) {
+      let best: RawFace | undefined, bestScore = -Infinity;
+      for (const f of rawFaces) {
+        const dot = f.normal[0] * dir[0] + f.normal[1] * dir[1] + f.normal[2] * dir[2];
+        if (dot > 0.7) {
+          const score = dot * 1000 + f.center[0] * dir[0] + f.center[1] * dir[1] + f.center[2] * dir[2];
+          if (score > bestScore) { bestScore = score; best = f; }
+        }
+      }
+      if (best && !matched.includes(best)) { matched.push(best); continue; }
+    }
+    throw new Error(`Face not found on solid: ${fid}`);
+  }
+  return matched;
+}
+
+const WORKER_SHAPE_TOKEN = Symbol("occtWorkerCachedShape");
+interface WorkerCachedShapeToken {
+  readonly [WORKER_SHAPE_TOKEN]: true;
+  readonly entityId: string;
+}
+function createWorkerShapeToken(entityId: string): WorkerCachedShapeToken {
+  return { [WORKER_SHAPE_TOKEN]: true, entityId };
+}
+function isWorkerShapeToken(value: unknown): value is WorkerCachedShapeToken {
+  return typeof value === "object" && value !== null && WORKER_SHAPE_TOKEN in value;
+}
+
+export interface GeometryEngineOptions {
+  workerHost?: OcctWorkerHost;
+  disableWorker?: boolean;
+}
+
 export class GeometryEngine {
   private readonly occtAdapter = new OpenCascadeAdapter();
+  private readonly workerHost: OcctWorkerHost | null;
   private readonly shapeCache = new Map<string, { shape: unknown; brep?: string; fingerprint?: string }>();
-  constructor(private readonly sceneGraph: SceneGraph) {}
+  constructor(private readonly sceneGraph: SceneGraph, options?: GeometryEngineOptions) {
+    this.workerHost = options?.disableWorker === true ? null : (options?.workerHost ?? getSharedOcctWorkerHost());
+  }
+
+  isWorkerEnabled(): boolean {
+    return this.workerHost !== null && this.workerHost.isEnabled();
+  }
+
+  getWorkerHost(): OcctWorkerHost | null {
+    return this.workerHost;
+  }
 
   private getSolidRef(id: string): Entity3D | undefined {
     const e = this.sceneGraph.getEntityRef(id);
@@ -433,21 +500,41 @@ export class GeometryEngine {
   private computeEntityShapeFingerprint(entity: Entity3D): string {
     const props = entity.properties ?? {};
     const profile = typeof props.profileId === "string" ? this.sceneGraph.getEntityRef(props.profileId) : undefined;
-    const m = getStoredOcctMetrics(entity);
-    const picked: Record<string, unknown> = {
-      profileFingerprint: profile && { id: profile.id, type: profile.type, coords: profile.coords, closed: "closed" in profile ? profile.closed : undefined, z: profile.properties?.z, elevation: profile.properties?.elevation },
-      metricsSummary: m && { volume: m.volume, surfaceArea: m.surfaceArea, centroid: m.centroid, bbox: m.bbox, meshPosLen: m.mesh?.positions?.length, meshIdxLen: m.mesh?.indices?.length },
-    };
-    for (const k of FINGERPRINT_KEYS) picked[k] = props[k];
-    return JSON.stringify({ type: entity.type, coords: entity.coords, layer: entity.layer ?? "", props: picked });
+    return computeEntityShapeFingerprint(entity, profile);
   }
 
-  getBackendStatus(): Promise<OpenCascadeStatus> { return this.occtAdapter.getStatus(); }
-  getCachedBackendStatus(): OpenCascadeStatus { return this.occtAdapter.getCachedStatus(); }
+  createEntitySnapshot(entity: Entity3D): OcctEntitySnapshot {
+    const pid = entity.properties?.profileId;
+    const profile = typeof pid === "string" ? this.sceneGraph.getEntity(pid) : undefined;
+    return {
+      entity: fastClone(entity),
+      ...(profile ? { profile } : {}),
+      fingerprint: computeEntityShapeFingerprint(entity, profile),
+    };
+  }
+
+  getBackendStatus(): Promise<OpenCascadeStatus> {
+    if (this.isWorkerEnabled()) return this.workerHost!.call("getStatus", {});
+    return this.occtAdapter.getStatus();
+  }
+  getCachedBackendStatus(): OpenCascadeStatus {
+    if (this.isWorkerEnabled()) return this.workerHost!.getCachedStatus();
+    return this.occtAdapter.getCachedStatus();
+  }
   getLoadedOcctModule(): OpenCascadeModule | null { return this.occtAdapter.getLoadedModule(); }
-  invalidateShape(entityId: string): void { this.shapeCache.delete(entityId); }
-  clearShapeCache(): void { this.shapeCache.clear(); }
-  resetOcctRuntime(): void { this.shapeCache.clear(); this.occtAdapter.reset(); }
+  invalidateShape(entityId: string): void {
+    this.shapeCache.delete(entityId);
+    if (this.isWorkerEnabled()) this.workerHost!.notifyCacheInvalidation(entityId);
+  }
+  clearShapeCache(): void {
+    this.shapeCache.clear();
+    if (this.isWorkerEnabled()) this.workerHost!.notifyClearCache();
+  }
+  resetOcctRuntime(): void {
+    this.shapeCache.clear();
+    this.occtAdapter.reset();
+    if (this.workerHost) this.workerHost.reset();
+  }
   ensureLayerForCreate(layerName?: string): string { return ensureSceneLayer(this.sceneGraph, layerName); }
   listSolids(): Entity3D[] { return this.sceneGraph.listEntities().filter(is3dEntity); }
   measureBoundingBox(entity: Entity3D | Entity): BoundingBox3D { return getBoundingBox3D(entity); }
@@ -455,7 +542,27 @@ export class GeometryEngine {
     const solid = this.getSolidRef(id);
     return solid ? fastClone(solid) : undefined;
   }
-  async createSolidAsync(entity: NewEntity3D): Promise<string> { await this.ensureOcctModule(); return this.createSolid(entity); }
+  async createSolidAsync(entity: NewEntity3D): Promise<string> {
+    if (!this.isWorkerEnabled()) {
+      await this.ensureOcctModule();
+      return this.createSolid(entity);
+    }
+    const id = entity.id ?? randomUUID();
+    if (entity.properties?.occtMetrics) {
+      return this.sceneGraph.addEntity({ ...entity, id });
+    }
+    const draftEntity = { ...entity, id } as Entity3D;
+    const res = await this.workerHost!.call("createSolid", {
+      snapshot: this.createEntitySnapshot(draftEntity),
+      resultEntityId: id,
+    });
+    const nextEntity: NewEntity3D = res.metrics
+      ? { ...entity, id, properties: { ...(entity.properties ?? {}), occtMetrics: res.metrics } }
+      : { ...entity, id };
+    const storedId = this.sceneGraph.addEntity(nextEntity);
+    if (res.cached) this.registerShape(storedId, createWorkerShapeToken(storedId));
+    return storedId;
+  }
   async ensureOcctModule(): Promise<OpenCascadeModule | null> {
     return this.occtAdapter.getLoadedModule() ?? ((await this.occtAdapter.getStatus()).available ? this.occtAdapter.getLoadedModule() : null);
   }
@@ -492,6 +599,28 @@ export class GeometryEngine {
     const oc = (await this.ensureOcctModule()) as OcctAny | null;
     if (!oc) throw new Error(`OCCT backend is unavailable for ${operationName}`);
     try { return fn(oc); } catch (err) { if (isOcctWasmFatalError(err)) this.resetOcctRuntime(); throw err; }
+  }
+
+  private commitWorkerFeatureResult(
+    id: string,
+    occtBrep: string | undefined,
+    metrics: SolidGeometryMetrics,
+    operation: string,
+    layer: string | undefined,
+    extraProps: Record<string, unknown>,
+    opts?: { ensureLayer?: boolean },
+  ): string {
+    const { min, max } = metrics.bbox!;
+    const targetLayer = opts?.ensureLayer === false ? (layer ? this.ensureLayerForCreate(layer) : undefined) : this.ensureLayerForCreate(layer);
+    const storedId = this.sceneGraph.addEntity({
+      id,
+      type: "boolean_result",
+      coords: [snap(min[0]), snap(min[1]), snap(min[2]), snap(max[0] - min[0]), snap(max[1] - min[1]), snap(max[2] - min[2])],
+      layer: targetLayer,
+      properties: { operation, ...extraProps, ...(occtBrep ? { occtBrep } : {}), occtMetrics: metrics },
+    });
+    this.registerShape(storedId, createWorkerShapeToken(storedId));
+    return storedId;
   }
 
   private finalizeFeatureResult(
@@ -533,7 +662,10 @@ export class GeometryEngine {
 
   buildPrimitiveShapeOcct(oc: OcctAny, entity: Entity3D): unknown | undefined {
     const brep = getStoredBrep(entity);
-    if (entity.type === "boolean_result") return this.getCachedShape(entity.id, entity) ?? (brep ? deserializeOcctShapeFromBrep(oc, brep) : undefined);
+    if (entity.type === "boolean_result") {
+      const cached = this.getCachedShape(entity.id, entity);
+      return (cached && !isWorkerShapeToken(cached) ? cached : undefined) ?? (brep ? deserializeOcctShapeFromBrep(oc, brep) : undefined);
+    }
     if ((entity.type === "prism" || entity.type === "revolution") && brep) {
       const restored = deserializeOcctShapeFromBrep(oc, brep);
       if (restored) return restored;
@@ -562,7 +694,7 @@ export class GeometryEngine {
 
   getOrBuildShapeSync(oc: OcctAny, entity: Entity3D): unknown | undefined {
     const cached = this.getCachedShape(entity.id, entity);
-    if (cached) return cached;
+    if (cached && !isWorkerShapeToken(cached)) return cached;
     const built = this.buildPrimitiveShapeOcct(oc, entity);
     if (built) this.registerShape(entity.id, built, entity);
     return built;
@@ -600,6 +732,26 @@ export class GeometryEngine {
   async createPrismAsync(profileId: string, heightMm: number, layer?: string): Promise<string> {
     if (!Number.isFinite(heightMm) || heightMm <= 0) throw new Error("Prism height must be a positive number");
     const { profile, summary } = this.require2dProfile(profileId, "create_prism", "extruded");
+    if (this.isWorkerEnabled()) {
+      const resultId = randomUUID();
+      const res = await this.workerHost!.call("createPrism", {
+        profile: fastClone(profile),
+        heightMm,
+        resultEntityId: resultId,
+      });
+      const metrics = res.metrics;
+      const occtBrep = res.occtBrep;
+      const bbox = metrics?.bbox ?? { min: [summary.bbox.min[0], summary.bbox.min[1], 0] as Vec3, max: [summary.bbox.max[0], summary.bbox.max[1], heightMm] as Vec3 };
+      const id = this.sceneGraph.addEntity({
+        id: resultId,
+        type: "prism",
+        coords: [snap(bbox.min[0]), snap(bbox.min[1]), snap(bbox.max[0] - bbox.min[0]), snap(bbox.max[1] - bbox.min[1]), snap(heightMm)],
+        layer: this.ensureLayerForCreate(layer ?? profile.layer),
+        properties: { profileId, profileType: profile.type, profileArea: summary.area, profilePerimeter: summary.perimeter, ...(occtBrep ? { occtBrep } : {}), ...(metrics ? { occtMetrics: metrics } : {}) },
+      });
+      if (res.available) this.registerShape(id, createWorkerShapeToken(id));
+      return id;
+    }
     const oc = (await this.ensureOcctModule()) as OcctAny | null;
     let shape: unknown, occtBrep: string | undefined, metrics: SolidGeometryMetrics | undefined;
     if (oc) {
@@ -637,6 +789,32 @@ export class GeometryEngine {
     const maxRadius = Math.max(centroidRadius, ...summary.points.map(([px, py]) => Math.abs(signedDist(px, py))));
     const projs = summary.points.map(([px, py]) => (px - axisMm.x1) * ux + (py - axisMm.y1) * uy);
     const axialSpan = projs.length > 0 ? Math.max(...projs) - Math.min(...projs) : summary.bbox.max[1] - summary.bbox.min[1];
+
+    if (this.isWorkerEnabled()) {
+      const resultId = randomUUID();
+      const res = await this.workerHost!.call("createRevolution", {
+        profile: fastClone(profile),
+        x1: axisMm.x1,
+        y1: axisMm.y1,
+        ux,
+        uy,
+        angle: clampedAngle,
+        resultEntityId: resultId,
+      });
+      const id = this.sceneGraph.addEntity({
+        id: resultId,
+        type: "revolution",
+        coords: [snap(axisMm.x1), snap(axisMm.y1), snap(maxRadius), snap(axialSpan), snap(clampedAngle)],
+        layer: this.ensureLayerForCreate(layer ?? profile.layer),
+        properties: {
+          profileId, profileType: profile.type, axis: axisMm, angle: clampedAngle,
+          profileArea: summary.area, profilePerimeter: summary.perimeter, centroidRadius, perimeterCentroidRadius,
+          ...(res.occtBrep ? { occtBrep: res.occtBrep } : {}), ...(res.metrics ? { occtMetrics: res.metrics } : {}),
+        },
+      });
+      if (res.occtBrep || res.metrics) this.registerShape(id, createWorkerShapeToken(id));
+      return id;
+    }
 
     const oc = (await this.ensureOcctModule()) as OcctAny | null;
     let shape: unknown, occtBrep: string | undefined, metrics: SolidGeometryMetrics | undefined;
@@ -683,6 +861,37 @@ export class GeometryEngine {
     const entityA = this.getSolid(a), entityB = this.getSolid(b);
     if (!entityA || !entityB) throw new Error("Boolean operands must both be 3D solids");
     if (operation === "subtract" && a === b) throw new Error("Boolean operation result is empty");
+    if (this.isWorkerEnabled()) {
+      const snapA = this.createEntitySnapshot(entityA);
+      const snapB = this.createEntitySnapshot(entityB);
+      const runWorkerBoolean = async (perturbScale?: number): Promise<string> => {
+        const resultId = randomUUID();
+        const res = await this.workerHost!.call("booleanOp", {
+          operation,
+          entityA: snapA,
+          entityB: snapB,
+          perturbScale,
+          resultEntityId: resultId,
+        });
+        if (!res.available) return this.createBooleanResult(operation, a, b);
+        return this.commitWorkerFeatureResult(
+          resultId,
+          res.occtBrep,
+          res.metrics!,
+          operation,
+          entityA.layer,
+          { operands: [entityA.id, entityB.id], id: randomUUID() },
+          { ensureLayer: false },
+        );
+      };
+      try {
+        return await runWorkerBoolean();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg === "Boolean operation result is empty" || msg.includes("no exact OCCT B-Rep geometry")) throw err;
+        return await runWorkerBoolean(operation === "subtract" ? 1 + 1e-5 : 1 - 1e-5);
+      }
+    }
     const oc = (await this.ensureOcctModule()) as OcctAny | null;
     if (!oc) return this.createBooleanResult(operation, a, b);
     try {
@@ -722,32 +931,26 @@ export class GeometryEngine {
     });
   }
 
-  private resolveTargetFacesOcct(rawFaces: RawFace[], faceIds?: string[]): RawFace[] {
-    if (!faceIds?.length) return [];
-    const byId = new Map(rawFaces.map((f) => [f.id, f])), matched: RawFace[] = [];
-    for (const fid of faceIds) {
-      const exact = byId.get(fid);
-      if (exact) { if (!matched.includes(exact)) matched.push(exact); continue; }
-      const dir = DIR_NORMALS[fid];
-      if (dir) {
-        let best: RawFace | undefined, bestScore = -Infinity;
-        for (const f of rawFaces) {
-          const dot = f.normal[0] * dir[0] + f.normal[1] * dir[1] + f.normal[2] * dir[2];
-          if (dot > 0.7) {
-            const score = dot * 1000 + f.center[0] * dir[0] + f.center[1] * dir[1] + f.center[2] * dir[2];
-            if (score > bestScore) { bestScore = score; best = f; }
-          }
-        }
-        if (best && !matched.includes(best)) { matched.push(best); continue; }
-      }
-      throw new Error(`Face not found on solid: ${fid}`);
-    }
-    return matched;
-  }
-
   private async applyEdgeModifierAsync(kind: "fillet_3d" | "chamfer_3d", solidId: string, size: number, edgeIds?: string[]): Promise<string> {
     const param = kind === "fillet_3d" ? "radius" : "distance", verb = kind === "fillet_3d" ? "fillet" : "chamfer";
     if (!Number.isFinite(size) || size <= 0) throw new Error(`${kind} requires a positive ${param}`);
+    if (this.isWorkerEnabled()) {
+      const solid = this.getSolid(solidId);
+      if (!solid) throw new Error(`${kind} requires a valid 3D solid (not found or not 3D: ${solidId})`);
+      const resultId = randomUUID();
+      const res = await this.workerHost!.call("edgeModifier", {
+        kind,
+        solid: this.createEntitySnapshot(solid),
+        size,
+        edgeIds,
+        resultEntityId: resultId,
+      });
+      return this.commitWorkerFeatureResult(resultId, res.occtBrep, res.metrics, kind, solid.layer, {
+        sourceId: solidId,
+        edgeIds: res.edgeIds,
+        [param]: size,
+      });
+    }
     return this.runSolidFeature(kind, solidId, (oc, shape, solid) => {
       const selectable = extractShapeTopologyOcct(oc, shape, solid.type).rawEdges.filter((e) => !e.degenerated && e.length > 1e-6);
       if (!selectable.length || solid.type === "sphere" || solid.type === "torus") {
@@ -769,8 +972,24 @@ export class GeometryEngine {
 
   async shellSolidAsync(solidId: string, thickness: number, openFaces?: string[]): Promise<string> {
     if (!Number.isFinite(thickness) || thickness <= 0) throw new Error("shell requires a positive thickness");
+    if (this.isWorkerEnabled()) {
+      const solid = this.getSolid(solidId);
+      if (!solid) throw new Error(`shell requires a valid 3D solid (not found or not 3D: ${solidId})`);
+      const resultId = randomUUID();
+      const res = await this.workerHost!.call("shell", {
+        solid: this.createEntitySnapshot(solid),
+        thickness,
+        openFaces,
+        resultEntityId: resultId,
+      });
+      return this.commitWorkerFeatureResult(resultId, res.occtBrep, res.metrics, "shell", solid.layer, {
+        sourceId: solidId,
+        thickness,
+        openFaces: res.openFaces,
+      });
+    }
     return this.runSolidFeature("shell", solidId, (oc, shape, solid) => {
-      const matched = this.resolveTargetFacesOcct(extractShapeTopologyOcct(oc, shape, solid.type).rawFaces, openFaces);
+      const matched = resolveTargetFacesOcct(extractShapeTopologyOcct(oc, shape, solid.type).rawFaces, openFaces);
       const mode = oc.BRepOffset_Mode.BRepOffset_Skin, join = oc.GeomAbs_JoinType.GeomAbs_Arc;
       let resultShape: unknown;
       if (matched.length > 0) {
@@ -795,11 +1014,33 @@ export class GeometryEngine {
     if (!Number.isFinite(len) || len <= 1e-12) throw new Error("draft_angle direction vector must be non-zero");
     const dirVec: Vec3 = [raw[0] / len, raw[1] / len, raw[2] / len];
 
+    if (this.isWorkerEnabled()) {
+      const solid = this.getSolid(solidId);
+      if (!solid) throw new Error(`draft_angle requires a valid 3D solid (not found or not 3D: ${solidId})`);
+      const b = getBoundingBox3D(solid);
+      const neutralPt: Vec3 = [dirVec[0] < 0 ? b.max[0] : b.min[0], dirVec[1] < 0 ? b.max[1] : b.min[1], dirVec[2] < 0 ? b.max[2] : b.min[2]];
+      const resultId = randomUUID();
+      const res = await this.workerHost!.call("draftAngle", {
+        solid: this.createEntitySnapshot(solid),
+        angleDegrees,
+        faceIds,
+        dirVec,
+        neutralPt,
+        resultEntityId: resultId,
+      });
+      return this.commitWorkerFeatureResult(resultId, res.occtBrep, res.metrics, "draft_angle", solid.layer, {
+        sourceId: solidId,
+        faceIds: res.faceIds,
+        angle: angleDegrees,
+        direction: dirVec,
+      });
+    }
+
     return this.runSolidFeature("draft_angle", solidId, (oc, shape, solid) => {
       const { rawFaces } = extractShapeTopologyOcct(oc, shape, solid.type), b = getBoundingBox3D(solid);
       const neutralPt: Vec3 = [dirVec[0] < 0 ? b.max[0] : b.min[0], dirVec[1] < 0 ? b.max[1] : b.min[1], dirVec[2] < 0 ? b.max[2] : b.min[2]];
       const targets = faceIds?.length
-        ? this.resolveTargetFacesOcct(rawFaces, faceIds)
+        ? resolveTargetFacesOcct(rawFaces, faceIds)
         : rawFaces.filter((f) => Math.abs(f.normal[0] * dirVec[0] + f.normal[1] * dirVec[1] + f.normal[2] * dirVec[2]) < 0.5);
       if (!targets.length) throw new Error("draft_angle found no valid side faces perpendicular to pull direction");
       const ocDir = new oc.gp_Dir_4(...dirVec), neutralPlane = new oc.gp_Pln_3(new oc.gp_Pnt_3(...neutralPt), ocDir);
@@ -815,6 +1056,18 @@ export class GeometryEngine {
     if (!profileIds || profileIds.length < 2) throw new Error("loft requires at least 2 profile entity IDs");
     const profiles = profileIds.map((pid) => this.require2dProfile(pid, "loft", "lofted").profile);
     for (const gid of guides ?? []) if (!this.sceneGraph.getEntity(gid)) throw new Error(`Guide entity not found: ${gid}`);
+    if (this.isWorkerEnabled()) {
+      const resultId = randomUUID();
+      const res = await this.workerHost!.call("loft", {
+        profiles: profiles.map((p) => fastClone(p)),
+        resultEntityId: resultId,
+      });
+      return this.commitWorkerFeatureResult(resultId, res.occtBrep, res.metrics, "loft", profiles[0].layer, {
+        profiles: [...profileIds],
+        guides: guides ? [...guides] : undefined,
+        ...(res.autoZSpacing !== undefined ? { autoZSpacing: res.autoZSpacing } : {}),
+      });
+    }
     return this.runWithOcctSafety("loft", (oc) => {
       const rawZs = profiles.map(getProfileZ), allSameZ = rawZs.every((z) => Math.abs(z - rawZs[0]) <= 1e-9), spacing = 10;
       const loft = new oc.BRepOffsetAPI_ThruSections(true, false, 1e-6);
@@ -830,6 +1083,18 @@ export class GeometryEngine {
     const pathEntity = this.sceneGraph.getEntity(pathId);
     if (!pathEntity) throw new Error(`Sweep path not found: ${pathId}`);
     if (is3dEntity(pathEntity)) throw new Error(`sweep requires a 2D curve path entity, got 3D "${pathEntity.type}"`);
+    if (this.isWorkerEnabled()) {
+      const resultId = randomUUID();
+      const res = await this.workerHost!.call("sweep", {
+        profile: fastClone(profile),
+        pathEntity: fastClone(pathEntity),
+        resultEntityId: resultId,
+      });
+      return this.commitWorkerFeatureResult(resultId, res.occtBrep, res.metrics, "sweep", profile.layer, {
+        profileId,
+        pathId,
+      });
+    }
     return this.runWithOcctSafety("sweep", (oc) => {
       const { wire: pathWire, startPoint, startTangent } = buildPathWireOcct(oc, pathEntity);
       const face = new oc.BRepBuilderAPI_MakeFace_15(buildProfileWireOcct(oc, profile, { origin: startPoint, normal: startTangent }), true).Face();
@@ -843,6 +1108,18 @@ export class GeometryEngine {
   async getTopologyAsync(solid: Entity3D): Promise<SolidTopologyData> {
     const stored = getStoredOcctMetrics(solid)?.topology;
     if (stored?.faces.length) return stored;
+    if (this.isWorkerEnabled()) {
+      try {
+        const topology = await this.workerHost!.call("getTopology", {
+          solid: this.createEntitySnapshot(solid),
+        });
+        if (topology?.faces.length) {
+          this.registerShape(solid.id, createWorkerShapeToken(solid.id), solid);
+          return topology;
+        }
+      } catch { /* fallback to analytical topology */ }
+      return buildAnalyticalTopology(solid);
+    }
     const loaded = await this.getOrBuildShapeAsync(solid);
     if (loaded) {
       const { topology } = extractShapeTopologyOcct(loaded.oc, loaded.shape, solid.type);
@@ -852,6 +1129,23 @@ export class GeometryEngine {
   }
 
   async measureMinimumDistanceAsync(entityA: Entity3D, entityB: Entity3D, transformA?: Transform3D, transformB?: Transform3D): Promise<number | null> {
+    if (this.isWorkerEnabled()) {
+      try {
+        const res = await this.workerHost!.call("measureMinimumDistance", {
+          entityA: this.createEntitySnapshot(entityA),
+          entityB: this.createEntitySnapshot(entityB),
+          transformA,
+          transformB,
+        });
+        if (res.cachedA) this.registerShape(entityA.id, createWorkerShapeToken(entityA.id), entityA);
+        if (res.cachedB) this.registerShape(entityB.id, createWorkerShapeToken(entityB.id), entityB);
+        return res.distance;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("Cannot compute exact minimum distance")) throw err;
+        return null;
+      }
+    }
     const oc = (await this.ensureOcctModule()) as OcctAny | null;
     if (!oc) return null;
     let shapeA = this.getOrBuildShapeSync(oc, entityA), shapeB = this.getOrBuildShapeSync(oc, entityB);

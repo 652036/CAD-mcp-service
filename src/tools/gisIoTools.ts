@@ -8,7 +8,7 @@ import { exportEntitiesToGeoJsonWithReport, parseGeoJsonToEntities } from "../pa
 import { exportEntitiesToShapefileZipWithReport, parseShapefileToEntities } from "../parsers/ShapefileParser.js";
 import type { CadSession } from "../session/index.js";
 import { decodeInlineTextBounded, readTextFileBounded } from "../utils/boundedRead.js";
-import { assertLayerUnlocked, capEntityIds, createLengthUnitSchema, ensureLayerForCreate, fastClone, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, capEntityIds, capSkippedIds, createLengthUnitSchema, ensureLayerForCreate, fastClone, toolError } from "../utils/common.js";
 import { transformBetweenLocalAndWorld } from "../utils/crs.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
@@ -216,7 +216,8 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
         ...capEntityIds(report.exportedIds),
         data: {
           ...payload,
-          exported_count: report.exportedIds.length, skipped_ids: report.skippedIds, skipped_count: report.skippedIds.length,
+          exported_count: report.exportedIds.length,
+          ...capSkippedIds(report.skippedIds),
         },
       };
     },
@@ -252,7 +253,7 @@ export function registerGisIoTools(server: McpServer, session: CadSession): void
         ...capEntityIds(exportedIds),
         data: {
           ...payload,
-          skipped_ids: skippedIds, skipped_count: skippedIds.length,
+          ...capSkippedIds(skippedIds),
         },
       };
     },

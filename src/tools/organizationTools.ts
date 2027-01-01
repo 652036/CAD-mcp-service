@@ -4,7 +4,7 @@ import type { BlockDefinitionWithTemplates } from "../core/OrganizationManager.j
 import type { SceneGraph } from "../core/SceneGraph.js";
 import type { Entity, Entity2D, NewEntity, NewEntity2D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { assertLayerUnlocked, capEntityIds, createPaginationSchema, createPoint3dSchema, createPointSchema, DEFAULT_LAYER, isUnsafePropertyKey, paginateItems, toolError } from "../utils/common.js";
+import { assertLayerUnlocked, capEntityIds, createPaginationSchema, createPoint3dSchema, createPointSchema, DEFAULT_ENTITY_IDS_LIMIT, DEFAULT_LAYER, isUnsafePropertyKey, paginateItems, toolError } from "../utils/common.js";
 import { is2dEntity } from "../utils/entityKinds.js";
 import { sanitizeEntitiesForMcp } from "../utils/mcpEntitySerializer.js";
 import { mcpJson, type ToolPayload } from "./mcpJson.js";
@@ -66,19 +66,27 @@ export function summarizeBlockDefinition(
   block: BlockDefinitionWithTemplates,
   includeTemplates = false,
 ): Record<string, unknown> {
-  const { entityTemplates, ...rest } = block;
-  const templateCount = entityTemplates?.length ?? block.entities.length;
-  if (includeTemplates) {
-    return {
-      ...rest,
-      ...(entityTemplates ? { entityTemplates: sanitizeEntitiesForMcp(entityTemplates) } : {}),
-      template_count: templateCount,
-    };
-  }
-  return {
+  const { entityTemplates, entities, ...rest } = block;
+  const entityCount = entities.length;
+  const entitiesTruncated = entityCount > DEFAULT_ENTITY_IDS_LIMIT;
+  const cappedEntities = entitiesTruncated ? entities.slice(0, DEFAULT_ENTITY_IDS_LIMIT) : [...entities];
+  const templateCount = entityTemplates?.length ?? entityCount;
+  const summary: Record<string, unknown> = {
     ...rest,
+    entities: cappedEntities,
+    entity_count: entityCount,
+    ...(entitiesTruncated ? { entities_truncated: true } : {}),
     template_count: templateCount,
   };
+  if (includeTemplates && entityTemplates) {
+    const templatesTruncated = entityTemplates.length > DEFAULT_ENTITY_IDS_LIMIT;
+    const cappedTemplates = templatesTruncated
+      ? entityTemplates.slice(0, DEFAULT_ENTITY_IDS_LIMIT)
+      : entityTemplates;
+    summary.entityTemplates = sanitizeEntitiesForMcp(cappedTemplates);
+    if (templatesTruncated) summary.entity_templates_truncated = true;
+  }
+  return summary;
 }
 
 export const ORGANIZATION_TOOL_NAMES = [
@@ -95,17 +103,21 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
   server.registerTool(
     "create_block",
     {
-      description: "Create or update a block definition from existing entity ids, storing deep-cloned geometry templates relative to base_point.",
+      description: "Create or update a block definition from existing entity ids, storing deep-cloned geometry templates relative to base_point. Omits entityTemplates by default; pass include_templates: true to embed template geometry.",
       inputSchema: {
         name: reqId("Unique block definition name."),
         entities: z.array(z.string().min(1)).min(1).describe("Entity IDs to include in the block definition."),
         base_point: createPoint3dSchema("Block insertion base point ({x, y, z?})."),
+        include_templates: z
+          .boolean()
+          .optional()
+          .describe("Include sanitized entityTemplates geometry array in the returned block summary (defaults to false; omit for compact summary with template_count)."),
       },
     },
-    async ({ name, entities, base_point }) => run(() => {
+    async ({ name, entities, base_point, include_templates }) => run(() => {
       const entityTemplates = resolveEntities(sceneGraph, entities);
       const block = org.createBlock({ name, entities: [...entities], entityTemplates, basePoint: base_point });
-      return { success: true, data: { block: summarizeBlockDefinition(block, true) } };
+      return { success: true, data: { block: summarizeBlockDefinition(block, include_templates === true) } };
     }),
   );
 
@@ -213,7 +225,7 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
   server.registerTool(
     "edit_block",
     {
-      description: "Inspect or edit an existing block definition (entities, base_point, and/or attributes).",
+      description: "Inspect or edit an existing block definition (entities, base_point, and/or attributes). Omits entityTemplates by default; pass include_templates: true to embed template geometry.",
       inputSchema: {
         block_name: reqId("Name of the block definition to inspect or edit."),
         entities: z.array(z.string().min(1)).min(1).optional().describe("Optional replacement entity IDs for the block."),
@@ -223,9 +235,13 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
           prompt: z.string().min(1).describe("User prompt label for the attribute."),
           default_value: z.string().describe("Default string value for the attribute."),
         })).optional().describe("Optional replacement attribute definitions."),
+        include_templates: z
+          .boolean()
+          .optional()
+          .describe("Include sanitized entityTemplates geometry array in the returned block summary (defaults to false; omit for compact summary with template_count)."),
       },
     },
-    async ({ block_name, entities, base_point, attributes }) => run(() => {
+    async ({ block_name, entities, base_point, attributes, include_templates }) => run(() => {
       const existing = org.getBlock(block_name);
       if (!existing) return { success: false, error: `Block not found: ${block_name}` };
       const entityTemplates = entities !== undefined ? resolveEntities(sceneGraph, entities) : undefined;
@@ -234,24 +250,28 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
       const block = hasEdits
         ? org.updateBlock(block_name, { entities, entityTemplates, basePoint: base_point, attributes: mappedAttrs })
         : existing;
-      return { success: true, data: { block: summarizeBlockDefinition(block, true) } };
+      return { success: true, data: { block: summarizeBlockDefinition(block, include_templates === true) } };
     }),
   );
 
   server.registerTool(
     "define_attribute",
     {
-      description: "Define or update an attribute (deduplicated by tag) on a block definition.",
+      description: "Define or update an attribute (deduplicated by tag) on a block definition. Omits entityTemplates by default; pass include_templates: true to embed template geometry.",
       inputSchema: {
         block_name: reqId("Name of the target block definition."),
         tag: reqId("Attribute tag identifier."),
         prompt: reqId("User prompt label for the attribute."),
         default_value: z.string().describe("Default string value for the attribute."),
+        include_templates: z
+          .boolean()
+          .optional()
+          .describe("Include sanitized entityTemplates geometry array in the returned block summary (defaults to false; omit for compact summary with template_count)."),
       },
     },
-    async ({ block_name, tag, prompt, default_value }) => run(() => ({
+    async ({ block_name, tag, prompt, default_value, include_templates }) => run(() => ({
       success: true,
-      data: { block: summarizeBlockDefinition(org.defineAttribute(block_name, tag, prompt, default_value), true) },
+      data: { block: summarizeBlockDefinition(org.defineAttribute(block_name, tag, prompt, default_value), include_templates === true) },
     })),
   );
 
@@ -266,7 +286,14 @@ export function registerOrganizationTools(server: McpServer, session: CadSession
     },
     async ({ entity_ids, name }) => run(() => {
       resolveEntities(sceneGraph, entity_ids);
-      return { success: true, data: { group: org.createGroup(Array.from(new Set(entity_ids)), name) } };
+      const group = org.createGroup(Array.from(new Set(entity_ids)), name);
+      const { entityIds, ...groupSummary } = group;
+      const capped = capEntityIds(entityIds);
+      return {
+        success: true,
+        ...capped,
+        data: { group: { ...(capped.entity_ids_truncated ? groupSummary : group), entity_count: entityIds.length } },
+      };
     }),
   );
 

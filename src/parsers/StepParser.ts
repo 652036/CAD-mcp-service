@@ -1,17 +1,21 @@
 import type { Entity, Entity3D, NewEntity3D } from "../core/types.js";
 import { getLoadedOcctModuleSync, getSharedOpenCascadeAdapter } from "../core/OpenCascadeAdapter.js";
 import {
+  getSharedOcctWorkerHost,
+  isOcctWorkerDisabled,
+  type OcctExportEntitySnapshot,
+  type OcctWorkerHost,
+} from "../core/OcctWorkerHost.js";
+import {
   buildStandalonePrimitiveShapeOcct, computeOcctMetricsForShape, deserializeOcctShapeFromBrep,
   serializeOcctShapeToBrep, withOcctTempFile, type GeometryEngine,
 } from "../core/GeometryEngine.js";
 import { is3dEntity } from "../utils/entityKinds.js";
-import { getStoredOcctMetrics } from "../utils/solidMetrics.js";
-import { snapZero } from "../utils/common.js";
+import { fastClone, snapZero } from "../utils/common.js";
 import { tessellateEntity3D, type CadEntityLike } from "./StlParser.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type OcctAny = Record<string, any>;
-type SerializedSolidRecord = Record<string, unknown> & { type: Entity3D["type"]; coords: number[]; layer?: string };
 
 const snap = (n: number) => (Number.isFinite(n) ? snapZero(n, 1e-11) : 0);
 const fmtStepNum = (n: number) => { const v = snap(n); return Number.isInteger(v) ? `${v}.` : Number(v.toFixed(6)).toString(); };
@@ -19,29 +23,6 @@ const isOcctRetDone = (oc: OcctAny, status: unknown) => {
   const done = oc.IFSelect_ReturnStatus?.IFSelect_RetDone;
   return status === done || (done?.value !== undefined && (status as { value?: unknown })?.value === done.value);
 };
-
-const PROP_STR_KEYS = ["operation", "occtBrep", "profileType"] as const;
-const PROP_NUM_KEYS = ["profileArea", "profilePerimeter", "angle", "centroidRadius"] as const;
-
-function serializeEntityRecord(entity: CadEntityLike): SerializedSolidRecord {
-  const rec: SerializedSolidRecord = { type: entity.type as Entity3D["type"], coords: [...entity.coords] };
-  if (entity.layer) rec.layer = entity.layer;
-  const p = entity.properties;
-  if (p) {
-    for (const k of PROP_STR_KEYS) if (typeof p[k] === "string" && (k !== "occtBrep" || (p[k] as string).length > 0)) rec[k] = p[k];
-    for (const k of PROP_NUM_KEYS) if (typeof p[k] === "number" && Number.isFinite(p[k])) rec[k] = p[k];
-    if (p.axis && typeof p.axis === "object") rec.axis = p.axis;
-  }
-  const m = getStoredOcctMetrics(entity as Entity);
-  if (m) {
-    if (typeof m.volume === "number" && Number.isFinite(m.volume)) rec.volume = m.volume;
-    if (typeof m.surfaceArea === "number" && Number.isFinite(m.surfaceArea)) rec.surfaceArea = m.surfaceArea;
-    if (m.centroid) rec.centroid = m.centroid;
-    if (m.bbox) rec.bbox = m.bbox;
-    if (m.mesh && m.mesh.positions.length <= 24000) rec.mesh = { positions: m.mesh.positions, indices: m.mesh.indices };
-  }
-  return rec;
-}
 
 const resolveOcctSync = (ge?: GeometryEngine) => (ge?.getLoadedOcctModule() ?? getLoadedOcctModuleSync()) as OcctAny | null;
 async function resolveOcctAsync(ge?: GeometryEngine): Promise<OcctAny | null> {
@@ -65,14 +46,19 @@ function resolveShapeForExport(oc: OcctAny, entity: CadEntityLike, ge?: Geometry
   } catch { return null; }
 }
 
-function occtWriteExchange(format: "step" | "iges", oc: OcctAny, solids: CadEntityLike[], ge?: GeometryEngine): string | null {
+export function occtWriteExchangeWithShapes<T extends { entity: CadEntityLike }>(
+  format: "step" | "iges",
+  oc: OcctAny,
+  solids: T[],
+  resolveShape: (item: T) => unknown | null,
+): string | null {
   if (!solids.length) return null;
   const shapes: unknown[] = [];
-  for (const solid of solids) {
-    const shape = resolveShapeForExport(oc, solid, ge);
+  for (const item of solids) {
+    const shape = resolveShape(item);
     if (!shape) {
       if (format === "iges") {
-        throw new Error(`Cannot export solid "${solid.id ?? solid.type}" (${solid.type}) to IGES: unable to construct exact OCCT B-Rep geometry (refusing to substitute a bounding-box wireframe)`);
+        throw new Error(`Cannot export solid "${item.entity.id ?? item.entity.type}" (${item.entity.type}) to IGES: unable to construct exact OCCT B-Rep geometry (refusing to substitute a bounding-box wireframe)`);
       }
       return null;
     }
@@ -98,6 +84,19 @@ function occtWriteExchange(format: "step" | "iges", oc: OcctAny, solids: CadEnti
     if (format === "iges") throw err;
     return null;
   }
+}
+
+function occtWriteExchange(format: "step" | "iges", oc: OcctAny, solids: CadEntityLike[], ge?: GeometryEngine): string | null {
+  return occtWriteExchangeWithShapes(
+    format,
+    oc,
+    solids.map((entity) => ({ entity })),
+    (item) => resolveShapeForExport(oc, item.entity, ge),
+  );
+}
+
+export function occtReadExchangeWithShapes(format: "step" | "iges", oc: OcctAny, text: string): NewEntity3D[] | null {
+  return occtReadExchange(format, oc, text);
 }
 
 function occtReadExchange(format: "step" | "iges", oc: OcctAny, text: string): NewEntity3D[] | null {
@@ -143,7 +142,7 @@ function occtReadExchange(format: "step" | "iges", oc: OcctAny, text: string): N
 }
 
 // ============================================================================
-// Pure-JS ISO-10303-21 STEP Export / Import & Lossless Metadata Round-Trip
+// Pure-JS ISO-10303-21 STEP Export / Import
 // ============================================================================
 
 function generatePureIsoStepContent(solids: CadEntityLike[]): string {
@@ -280,10 +279,7 @@ const occtUnavailableErr = (label: string, hint: string, isAsync: boolean, detai
 
 function finalizeStepExport(entities: CadEntityLike[], oc: OcctAny | null, ge?: GeometryEngine): string {
   const solids = entities.filter((e) => is3dEntity(e as Entity));
-  const body = (oc && solids.length ? occtWriteExchange("step", oc, solids, ge) : null) ?? generatePureIsoStepContent(solids);
-  const comment = `/* CAD_MCP_SOLID_DATA:${Buffer.from(JSON.stringify(solids.map(serializeEntityRecord)), "utf8").toString("base64")} */`;
-  const idx = body.lastIndexOf("END-ISO-10303-21;");
-  return idx !== -1 ? `${body.slice(0, idx)}${comment}\n${body.slice(idx)}` : `${body}\n${comment}`;
+  return (oc && solids.length ? occtWriteExchange("step", oc, solids, ge) : null) ?? generatePureIsoStepContent(solids);
 }
 
 function finishIsoStepParse(trimmed: string, oc: OcctAny | null, isAsync: boolean): NewEntity3D[] {
@@ -304,8 +300,32 @@ function parseNonIsoStep(trimmed: string): NewEntity3D[] {
   throw new Error("Invalid STEP content: expected ISO-10303-21 STEP file or valid solid declarations");
 }
 
+function resolveWorkerHostForStepParser(ge?: GeometryEngine): OcctWorkerHost | null {
+  if (ge) return ge.isWorkerEnabled() ? ge.getWorkerHost() : null;
+  if (isOcctWorkerDisabled()) return null;
+  const host = getSharedOcctWorkerHost();
+  return host.isEnabled() ? host : null;
+}
+
+function buildExportSnapshots(solids: CadEntityLike[], ge?: GeometryEngine): OcctExportEntitySnapshot[] {
+  return solids.map((solid) => {
+    if (ge && solid.id && is3dEntity(solid as Entity)) {
+      const snap = ge.createEntitySnapshot(solid as Entity3D);
+      return { entity: snap.entity, profile: snap.profile, fingerprint: snap.fingerprint };
+    }
+    return { entity: fastClone(solid) };
+  });
+}
+
 export const exportStepLikeContent = (entities: CadEntityLike[], ge?: GeometryEngine) => finalizeStepExport(entities, resolveOcctSync(ge), ge);
-export const exportStepContentAsync = async (entities: CadEntityLike[], ge?: GeometryEngine) => finalizeStepExport(entities, await resolveOcctAsync(ge), ge);
+export async function exportStepContentAsync(entities: CadEntityLike[], ge?: GeometryEngine): Promise<string> {
+  const host = resolveWorkerHostForStepParser(ge);
+  if (!host) return finalizeStepExport(entities, await resolveOcctAsync(ge), ge);
+  const solids = entities.filter((e) => is3dEntity(e as Entity));
+  if (!solids.length) return generatePureIsoStepContent(solids);
+  const res = await host.call("exportExchange", { format: "step", solids: buildExportSnapshots(solids, ge) });
+  return res.content ?? generatePureIsoStepContent(solids);
+}
 export function parseStepLikeContent(content: string, ge?: GeometryEngine): NewEntity3D[] {
   const t = content.trim();
   if (!t) return [];
@@ -314,7 +334,16 @@ export function parseStepLikeContent(content: string, ge?: GeometryEngine): NewE
 export async function parseStepContentAsync(content: string, ge?: GeometryEngine): Promise<NewEntity3D[]> {
   const t = content.trim();
   if (!t) return [];
-  return !t.includes("ISO-10303-21") ? parseNonIsoStep(t) : finishIsoStepParse(t, await resolveOcctAsync(ge), true);
+  if (!t.includes("ISO-10303-21")) return parseNonIsoStep(t);
+  const host = resolveWorkerHostForStepParser(ge);
+  if (!host) return finishIsoStepParse(t, await resolveOcctAsync(ge), true);
+  const canonical = withoutStepComments(t);
+  const res = await host.call("importExchange", { format: "step", content: canonical });
+  if (res.solids?.length) return res.solids;
+  const isoSolids = parseIsoStepPureJs(canonical);
+  if (isoSolids.length) return isoSolids;
+  if (!res.available) throw occtUnavailableErr("import external ISO-10303-21 STEP file", "parseStepContentAsync", true, "refusing to approximate CARTESIAN_POINT records as a bounding box");
+  throw new Error("ISO-10303-21 STEP file contained no importable 3D solid geometry");
 }
 
 // ============================================================================
@@ -345,29 +374,11 @@ function buildEmptyIges80Col(): string {
   ].join("\n");
 }
 
-function injectIgesMetadata(raw: string, solids: CadEntityLike[]): string {
-  const sLines: string[] = [], other: string[] = [];
-  for (const l of raw.split(/\r?\n/)) {
-    if (!l) continue;
-    if (l.length >= 73 && l[72] === "S") sLines.push(l.slice(0, 72).trimEnd());
-    else if (!(l.length >= 73 && l[72] === "T")) other.push(l);
-  }
-  const b64 = Buffer.from(JSON.stringify(solids.map(serializeEntityRecord)), "utf8").toString("base64");
-  sLines.push(`CAD_MCP_META_BEGIN:${Math.max(1, Math.ceil(b64.length / 56))}`);
-  for (let i = 0; i < b64.length; i += 56) sLines.push(`M:${b64.slice(i, i + 56)}`);
-  sLines.push("CAD_MCP_META_END");
-  const cnt = (sec: string) => String(other.filter((l) => l[72] === sec).length).padStart(7, "0");
-  return [
-    ...sLines.map((s, idx) => fmtIges(s, "S", idx + 1)), ...other,
-    fmtIges(`S${String(sLines.length).padStart(7, "0")}G${cnt("G")}D${cnt("D")}P${cnt("P")}`, "T", 1),
-  ].join("\n");
-}
-
 function finishIgesExport(entities: CadEntityLike[], oc: OcctAny | null, isAsync: boolean, ge?: GeometryEngine): string {
   const solids = entities.filter((e) => is3dEntity(e as Entity));
   if (!solids.length) return buildEmptyIges80Col();
   if (!oc) throw occtUnavailableErr("export IGES", "exportIgesContentAsync", isAsync, "refusing to substitute bounding-box wireframes");
-  return injectIgesMetadata(occtWriteExchange("iges", oc, solids, ge)!, solids);
+  return occtWriteExchange("iges", oc, solids, ge)!;
 }
 
 function finishIgesImport(content: string, oc: OcctAny | null, isAsync: boolean): NewEntity3D[] {
@@ -382,8 +393,24 @@ function finishIgesImport(content: string, oc: OcctAny | null, isAsync: boolean)
 }
 
 export const exportIgesContent = (entities: CadEntityLike[], ge?: GeometryEngine) => finishIgesExport(entities, resolveOcctSync(ge), false, ge);
-export const exportIgesContentAsync = async (entities: CadEntityLike[], ge?: GeometryEngine) => finishIgesExport(entities, await resolveOcctAsync(ge), true, ge);
+export async function exportIgesContentAsync(entities: CadEntityLike[], ge?: GeometryEngine): Promise<string> {
+  const host = resolveWorkerHostForStepParser(ge);
+  if (!host) return finishIgesExport(entities, await resolveOcctAsync(ge), true, ge);
+  const solids = entities.filter((e) => is3dEntity(e as Entity));
+  if (!solids.length) return buildEmptyIges80Col();
+  const res = await host.call("exportExchange", { format: "iges", solids: buildExportSnapshots(solids, ge) });
+  if (!res.available) throw occtUnavailableErr("export IGES", "exportIgesContentAsync", true, "refusing to substitute bounding-box wireframes");
+  return res.content!;
+}
 export const parseIgesContent = (content: string, ge?: GeometryEngine): NewEntity3D[] =>
   finishIgesImport(content, resolveOcctSync(ge), false);
-export const parseIgesContentAsync = async (content: string, ge?: GeometryEngine): Promise<NewEntity3D[]> =>
-  finishIgesImport(content, await resolveOcctAsync(ge), true);
+export async function parseIgesContentAsync(content: string, ge?: GeometryEngine): Promise<NewEntity3D[]> {
+  const host = resolveWorkerHostForStepParser(ge);
+  if (!host) return finishIgesImport(content, await resolveOcctAsync(ge), true);
+  if (!content.trim()) return [];
+  if (!isValidIgesFormat(content)) throw new Error("Invalid IGES content: missing required 80-column Global (G) and Terminate (T) sections");
+  const res = await host.call("importExchange", { format: "iges", content });
+  if (!res.available) throw occtUnavailableErr("import external IGES file", "parseIgesContentAsync", true, "refusing to approximate IGES records as a bounding box");
+  if (res.solids?.length) return res.solids;
+  throw new Error("IGES file contained no importable 3D geometry");
+}

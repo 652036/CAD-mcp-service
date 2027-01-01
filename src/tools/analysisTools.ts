@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Entity, Entity3D } from "../core/types.js";
 import type { CadSession } from "../session/index.js";
-import { createPoint3dSchema, createPointSchema, toolError } from "../utils/common.js";
+import { createPaginationSchema, createPoint3dSchema, createPointSchema, paginateItems, toolError } from "../utils/common.js";
 import { is3dEntity } from "../utils/entityKinds.js";
 import { getBoundingBox3D, getCentroid, getInertiaTensorSI, getSurfaceArea, getVolume, projectInertiaTensor } from "../utils/solidMetrics.js";
 import { listAssemblyCollisionsAsync, measureExactTargetDistanceAsync, resolveAnalysisTarget } from "../utils/assemblyAnalysis.js";
@@ -218,14 +218,26 @@ export function registerAnalysisTools(server: McpServer, session: CadSession): v
 
   reg(
     "check_interference",
-    "Check component interference in an assembly using exact Sphere/OBB SAT and OCCT BRepExtrema.",
+    "Check component interference in an assembly using exact Sphere/OBB SAT and OCCT BRepExtrema. Supports pagination via limit and offset (default 200, max 1000).",
     {
       assembly_id: reqId("Assembly ID to check for component interference."),
       tolerance: z.number().optional().describe("Optional clearance tolerance in millimetres (default 0)."),
+      ...createPaginationSchema(),
     },
     async (args) => {
       const collisions = await listAssemblyCollisionsAsync(session, args.assembly_id, args.tolerance ?? 0);
-      return { success: true, data: { collisions, count: collisions.length } };
+      const page = paginateItems(collisions, { limit: args.limit, offset: args.offset });
+      return {
+        success: true,
+        data: {
+          collisions: page.items,
+          count: page.count,
+          total_count: page.total_count,
+          offset: page.offset,
+          limit: page.limit,
+          has_more: page.has_more,
+        },
+      };
     },
   );
 

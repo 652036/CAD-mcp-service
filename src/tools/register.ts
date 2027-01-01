@@ -13,6 +13,7 @@ import { decodeInlineTextBounded, readTextFileBounded } from "../utils/boundedRe
 import {
   capEntityIds,
   capNotFoundIds,
+  capSkippedIds,
   DEFAULT_ENTITY_IDS_LIMIT,
   createLengthUnitSchema,
   createPaginationSchema,
@@ -873,6 +874,7 @@ export function registerTools(rawServer: McpServer, session: CadSession): void {
       const entities = includeHidden ? all : filterVisibleEntities(sceneGraph, all);
       const layers = sceneGraph.listLayers().map(({ name, color, visible }) => ({ name, color, visible }));
       const { dxf, ...meta } = exportDxfSelection(entities, entity_ids, { layers, includeHidden });
+      const cappedSkipped = capSkippedIds(meta.skipped_entities);
       const payload = buildTextExportPayload(dxf, {
         textField: "dxf",
         base64Field: "dxf_base64",
@@ -890,6 +892,14 @@ export function registerTools(rawServer: McpServer, session: CadSession): void {
         warnings: meta.skipped_entities.length ? ["Some entities were not exported; see data.skipped_entities."] : undefined,
         data: {
           ...meta,
+          skipped_entities: cappedSkipped.skipped_ids,
+          skipped_count: cappedSkipped.skipped_count,
+          ...(cappedSkipped.skipped_ids_truncated
+            ? {
+                skipped_entities_truncated: true,
+                skipped_entities_total: cappedSkipped.skipped_ids_total,
+              }
+            : {}),
           ...payload,
         },
       });
