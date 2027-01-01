@@ -18,7 +18,7 @@ import {
   readFileBounded,
   readTextFileBounded,
 } from "../utils/boundedRead.js";
-import { capEntityIds, DEFAULT_LAYER, ensureLayerForCreate, getLayerColorMap, toolError, unescapeXml } from "../utils/common.js";
+import { capEntityIds, capSkippedIds, DEFAULT_LAYER, ensureLayerForCreate, getLayerColorMap, toolError, unescapeXml } from "../utils/common.js";
 import { is3dEntity } from "../utils/entityKinds.js";
 import { resolveSafeWritePath } from "../utils/pathConfinement.js";
 import { resolveAllowedReadPath } from "../utils/pathGuard.js";
@@ -815,12 +815,20 @@ export function registerIoTools(server: McpServer, session: CadSession): void {
         await mkdir(path.dirname(safePath), { recursive: true });
         await writeFile(safePath, dwgBytes);
       }
+      const cappedSkipped = capSkippedIds(skipped_entities);
       return mcpJson({
         success: true, warnings: skipped_entities.length ? ["Some entities were not exported; see data.skipped_entities."] : undefined,
         data: {
           ...payload,
           entity_count,
-          skipped_entities,
+          skipped_entities: cappedSkipped.skipped_ids,
+          skipped_count: cappedSkipped.skipped_count,
+          ...(cappedSkipped.skipped_ids_truncated
+            ? {
+                skipped_entities_truncated: true,
+                skipped_entities_total: cappedSkipped.skipped_ids_total,
+              }
+            : {}),
         },
       });
     });

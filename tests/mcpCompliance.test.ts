@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,7 +8,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createCadMcpServer } from "../src/server/CadMcpServer.js";
 import { REGISTERED_TOOL_NAMES, TOOL_ANNOTATIONS, type RegisteredToolName } from "../src/tools/register.js";
 import { DEFAULT_RESOURCE_ENTITY_LIMIT } from "../src/resources/register.js";
-import { DEFAULT_ENTITY_IDS_LIMIT } from "../src/utils/common.js";
+import { DEFAULT_ENTITY_IDS_LIMIT, capSkippedIds } from "../src/utils/common.js";
 
 async function withConnectedClient<T>(fn: (client: Client) => Promise<T>): Promise<T> {
   const server = await createCadMcpServer();
@@ -505,10 +505,18 @@ test("3D STL and OCCT entities are sanitized at MCP boundaries (< 5 KB) while pr
       assert.ok(Buffer.byteLength(domainText, "utf8") < 5_000, "cad://domain/sampling_points response too large");
       assertSanitizedStlEntity((JSON.parse(domainText) as Array<Record<string, unknown>>)[0], "cad://domain/sampling_points");
 
-      // Check summarizeBlockDefinition with include_templates: true on a 3D STL block
-      const blkCreate = await callRaw("create_block", { name: "blk_3d_stl", entities: [stlId], base_point: { x: 0, y: 0, z: 0 } });
+      // Check summarizeBlockDefinition default (omits entityTemplates) and include_templates: true on a 3D STL block
+      const blkCreateDefault = await callRaw("create_block", { name: "blk_3d_stl_default", entities: [stlId], base_point: { x: 0, y: 0, z: 0 } });
+      assert.equal(blkCreateDefault.json.success, true);
+      assert.ok(blkCreateDefault.bytes < 5_000, "create_block should not echo the full STL mesh");
+      const createdBlockDefault = (blkCreateDefault.json.data as Record<string, unknown>).block as Record<string, unknown>;
+      assert.equal("entityTemplates" in createdBlockDefault, false, "create_block must omit entityTemplates by default");
+      assert.equal(createdBlockDefault.template_count, 1);
+      assert.equal(createdBlockDefault.entity_count, 1);
+
+      const blkCreate = await callRaw("create_block", { name: "blk_3d_stl", entities: [stlId], base_point: { x: 0, y: 0, z: 0 }, include_templates: true });
       assert.equal(blkCreate.json.success, true);
-      assert.ok(blkCreate.bytes < 5_000, "create_block should not echo the full STL mesh");
+      assert.ok(blkCreate.bytes < 5_000, "create_block(include_templates=true) should not echo the full STL mesh");
       const createdBlock = (blkCreate.json.data as Record<string, unknown>).block as Record<string, unknown>;
       assertSanitizedStlEntity((createdBlock.entityTemplates as Array<Record<string, unknown>>)[0], "create_block.entityTemplates");
       const blkList = await callRaw("list_blocks", { limit: 1, include_templates: true });
@@ -746,4 +754,228 @@ test("Bulk array, styling, block, group, and grid tools cap entity_ids at 200 wi
     assert.equal(gridData.line_count, 202);
     assert.equal(gridData.label_count, 202);
   });
+});
+
+test("Topology, interference, block/group, and exporter responses are paginated and bounded", async () => {
+  // Unit check for shared capSkippedIds helper
+  const smallSkipped = capSkippedIds(["a", "b"]);
+  assert.deepEqual(smallSkipped.skipped_ids, ["a", "b"]);
+  assert.equal(smallSkipped.skipped_count, 2);
+  assert.equal("skipped_ids_truncated" in smallSkipped, false);
+
+  const largeSkippedInput = Array.from({ length: 250 }, (_, i) => `id_${i}`);
+  const largeSkipped = capSkippedIds(largeSkippedInput);
+  assert.equal(largeSkipped.skipped_ids.length, DEFAULT_ENTITY_IDS_LIMIT);
+  assert.equal(largeSkipped.skipped_count, 250);
+  assert.equal(largeSkipped.skipped_ids_truncated, true);
+  assert.equal(largeSkipped.skipped_ids_total, 250);
+
+  const tmpDir = await realpath(await mkdtemp(path.join(os.tmpdir(), "cad-mcp-bounds-")));
+  const prevWorkspaceRoot = process.env.CAD_MCP_WORKSPACE_ROOT;
+  process.env.CAD_MCP_WORKSPACE_ROOT = tmpDir;
+
+  try {
+    await withConnectedClient(async (client) => {
+      const callJson = async (name: string, args: Record<string, unknown> = {}) => {
+        const res = await client.callTool({ name, arguments: args });
+        return JSON.parse((res.content as Array<{ type: string; text: string }>)[0].text) as Record<string, unknown>;
+      };
+
+      // 1. Topology pagination & get_face_normal error capping
+      const boxRes = await callJson("create_box", { width: 20, height: 20, depth: 20 });
+      assert.equal(boxRes.success, true);
+      const boxId = (boxRes.entity_ids as string[])[0];
+
+      const edgePage = await callJson("get_edge_list", { solid_id: boxId, limit: 5, offset: 2 });
+      assert.equal(edgePage.success, true);
+      const edgeData = edgePage.data as Record<string, unknown>;
+      assert.equal(edgeData.count, 5);
+      assert.ok((edgeData.total_count as number) >= 12);
+      assert.equal(edgeData.offset, 2);
+      assert.equal(edgeData.limit, 5);
+      assert.equal(edgeData.has_more, true);
+      assert.equal((edgeData.edges as unknown[]).length, 5);
+      assert.equal("edge_details" in edgeData, false, "get_edge_list must not duplicate edge_details");
+
+      const facePage = await callJson("get_face_list", { solid_id: boxId, limit: 2, offset: 0 });
+      assert.equal(facePage.success, true);
+      const faceData = facePage.data as Record<string, unknown>;
+      assert.equal(faceData.count, 2);
+      assert.ok((faceData.total_count as number) >= 6);
+      assert.equal(faceData.has_more, true);
+      assert.equal((faceData.faces as unknown[]).length, 2);
+      assert.equal("face_details" in faceData, false, "get_face_list must not duplicate face_details");
+
+      const vertPage = await callJson("get_vertex_list", { solid_id: boxId, limit: 3, offset: 0 });
+      assert.equal(vertPage.success, true);
+      const vertData = vertPage.data as Record<string, unknown>;
+      assert.equal(vertData.count, 3);
+      assert.ok((vertData.total_count as number) >= 8);
+      assert.equal(vertData.has_more, true);
+      assert.equal((vertData.vertices as unknown[]).length, 3);
+
+      const topoPage = await callJson("get_topology", { solid_id: boxId, limit: 4, offset: 0 });
+      assert.equal(topoPage.success, true);
+      const topoData = topoPage.data as Record<string, unknown>;
+      assert.equal((topoData.faces as unknown[]).length, 4);
+      assert.equal((topoData.edges as unknown[]).length, 4);
+      assert.equal((topoData.vertices as unknown[]).length, 4);
+      assert.ok((topoData.face_count as number) >= 6);
+      assert.ok((topoData.edge_count as number) >= 12);
+      assert.ok((topoData.vertex_count as number) >= 8);
+      assert.equal(topoData.has_more, true);
+
+      const badFace = await callJson("get_face_normal", { solid_id: boxId, face_id: "nonexistent_face" });
+      assert.equal(badFace.success, false);
+      assert.match(String(badFace.error), /Valid faces \(6\)/i);
+
+      // 2. check_interference pagination (5 overlapping boxes in an assembly -> 10 collisions)
+      const asmRes = await callJson("create_assembly", { name: "interference_asm" });
+      assert.equal(asmRes.success, true);
+      const assemblyId = ((asmRes.data as Record<string, unknown>).assembly as { id: string }).id;
+      const overlapIds: string[] = [boxId];
+      for (let i = 1; i < 5; i++) {
+        const b = await callJson("create_box", { x: i * 2, y: 0, z: 0, width: 20, height: 20, depth: 20 });
+        overlapIds.push((b.entity_ids as string[])[0]);
+      }
+      for (let i = 0; i < overlapIds.length; i++) {
+        const compRes = await callJson("add_component", {
+          assembly_id: assemblyId,
+          file_path_or_id: overlapIds[i],
+          position: [0, 0, 0],
+        });
+        assert.equal(compRes.success, true);
+      }
+      const interferencePage = await callJson("check_interference", { assembly_id: assemblyId, limit: 3, offset: 2 });
+      assert.equal(interferencePage.success, true);
+      const intData = interferencePage.data as Record<string, unknown>;
+      assert.equal(intData.count, 3);
+      assert.equal(intData.total_count, 10);
+      assert.equal(intData.offset, 2);
+      assert.equal(intData.limit, 3);
+      assert.equal(intData.has_more, true);
+      assert.equal((intData.collisions as unknown[]).length, 3);
+
+      // 3. Block & group payload caps + cad://blocks/library
+      const seedLine = await callJson("create_line", { x1: 0, y1: 0, x2: 10, y2: 0 });
+      const seedLineId = (seedLine.entity_ids as string[])[0];
+      await callJson("array_rectangular", {
+        entity_ids: [seedLineId],
+        rows: 16,
+        cols: 16,
+        dx: 2,
+        dy: 2,
+      });
+      const entitiesPage = await callJson("list_entities", { type: "line", limit: 250, offset: 0 });
+      const lineIds = ((entitiesPage.data as Record<string, unknown>).entities as Array<{ id: string }>).map((e) => e.id);
+      assert.equal(lineIds.length, 250);
+
+      const blkCreate = await callJson("create_block", {
+        name: "capped_block_250",
+        entities: lineIds,
+        base_point: { x: 0, y: 0 },
+      });
+      assert.equal(blkCreate.success, true);
+      const blkObj = (blkCreate.data as Record<string, unknown>).block as Record<string, unknown>;
+      assert.equal((blkObj.entities as string[]).length, DEFAULT_ENTITY_IDS_LIMIT);
+      assert.equal(blkObj.entity_count, 250);
+      assert.equal(blkObj.entities_truncated, true);
+      assert.equal("entityTemplates" in blkObj, false);
+
+      const blkEdit = await callJson("edit_block", { block_name: "capped_block_250", entities: lineIds });
+      assert.equal(blkEdit.success, true);
+      const blkEditObj = (blkEdit.data as Record<string, unknown>).block as Record<string, unknown>;
+      assert.equal((blkEditObj.entities as string[]).length, DEFAULT_ENTITY_IDS_LIMIT);
+      assert.equal("entityTemplates" in blkEditObj, false);
+
+      const blkAttr = await callJson("define_attribute", {
+        block_name: "capped_block_250",
+        tag: "PART_NO",
+        prompt: "Part number",
+        default_value: "P-001",
+      });
+      assert.equal(blkAttr.success, true);
+      const blkAttrObj = (blkAttr.data as Record<string, unknown>).block as Record<string, unknown>;
+      assert.equal("entityTemplates" in blkAttrObj, false);
+
+      const blocksResource = await client.readResource({ uri: "cad://blocks/library" });
+      const blocksPayload = JSON.parse((blocksResource.contents[0] as { text: string }).text) as {
+        blocks: Array<Record<string, unknown>>;
+      };
+      const libBlock = blocksPayload.blocks.find((b) => b.name === "capped_block_250")!;
+      assert.ok(libBlock);
+      assert.equal((libBlock.entities as string[]).length, DEFAULT_ENTITY_IDS_LIMIT);
+      assert.equal(libBlock.entity_count, 250);
+      assert.equal(libBlock.entities_truncated, true);
+
+      const grpBig = await callJson("create_group", { entity_ids: lineIds, name: "capped_group_250" });
+      assert.equal(grpBig.success, true);
+      assert.equal((grpBig.entity_ids as string[]).length, DEFAULT_ENTITY_IDS_LIMIT);
+      assert.equal(grpBig.entity_ids_truncated, true);
+      assert.equal(grpBig.entity_ids_total, 250);
+      const grpBigObj = (grpBig.data as Record<string, unknown>).group as Record<string, unknown>;
+      assert.equal(grpBigObj.entity_count, 250);
+      assert.equal("entityIds" in grpBigObj, false);
+
+      // 4. Exporter skipped-ID caps (export_dxf, export_geojson, export_shapefile)
+      // Create 205 boxes (skipped by 2D-only exporters)
+      const boxIdsForSkip: string[] = [...overlapIds];
+      while (boxIdsForSkip.length < 205) {
+        const b = await callJson("create_box", { x: boxIdsForSkip.length * 25, y: 100, z: 0, width: 5, height: 5, depth: 5 });
+        boxIdsForSkip.push((b.entity_ids as string[])[0]);
+      }
+
+      const dxfRes = await callJson("export_dxf", {
+        path: path.join(tmpDir, "skipped_cap.dxf"),
+        entity_ids: [seedLineId, ...boxIdsForSkip],
+      });
+      assert.equal(dxfRes.success, true);
+      const dxfData = dxfRes.data as Record<string, unknown>;
+      assert.equal((dxfData.skipped_entities as unknown[]).length, DEFAULT_ENTITY_IDS_LIMIT);
+      assert.equal(dxfData.skipped_count, 205);
+      assert.equal(dxfData.skipped_entities_truncated, true);
+      assert.equal(dxfData.skipped_entities_total, 205);
+
+      // Create 205 2D circle entities (skipped by GeoJSON/Shapefile exporters)
+      const seedCircle = await callJson("create_circle", { cx: 0, cy: 0, radius: 5 });
+      assert.equal(seedCircle.success, true);
+      const seedCircleId = (seedCircle.entity_ids as string[])[0];
+      await callJson("array_rectangular", {
+        entity_ids: [seedCircleId],
+        rows: 15,
+        cols: 15,
+        dx: 12,
+        dy: 12,
+      });
+      const circlesPage = await callJson("list_entities", { filter: { type: "circle" }, limit: 205, offset: 0 });
+      const circleIdsForSkip = ((circlesPage.data as Record<string, unknown>).entities as Array<{ id: string }>).map((e) => e.id);
+      assert.equal(circleIdsForSkip.length, 205);
+
+      const geoRes = await callJson("export_geojson", {
+        path: path.join(tmpDir, "skipped_cap.geojson"),
+        entity_ids: [seedLineId, ...circleIdsForSkip],
+      });
+      assert.equal(geoRes.success, true);
+      const geoData = geoRes.data as Record<string, unknown>;
+      assert.equal((geoData.skipped_ids as unknown[]).length, DEFAULT_ENTITY_IDS_LIMIT);
+      assert.equal(geoData.skipped_count, 205);
+      assert.equal(geoData.skipped_ids_truncated, true);
+      assert.equal(geoData.skipped_ids_total, 205);
+
+      const shpRes = await callJson("export_shapefile", {
+        path: path.join(tmpDir, "skipped_cap.shp"),
+        entity_ids: [seedLineId, ...circleIdsForSkip],
+      });
+      assert.equal(shpRes.success, true);
+      const shpData = shpRes.data as Record<string, unknown>;
+      assert.equal((shpData.skipped_ids as unknown[]).length, DEFAULT_ENTITY_IDS_LIMIT);
+      assert.equal(shpData.skipped_count, 205);
+      assert.equal(shpData.skipped_ids_truncated, true);
+      assert.equal(shpData.skipped_ids_total, 205);
+    });
+  } finally {
+    if (prevWorkspaceRoot === undefined) delete process.env.CAD_MCP_WORKSPACE_ROOT;
+    else process.env.CAD_MCP_WORKSPACE_ROOT = prevWorkspaceRoot;
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

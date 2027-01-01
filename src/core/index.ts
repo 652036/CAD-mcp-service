@@ -10,6 +10,13 @@ export { AssemblyManager } from "./AssemblyManager.js";
 export { DrawingManager } from "./DrawingManager.js";
 export { OpenCascadeAdapter, type OpenCascadeStatus } from "./OpenCascadeAdapter.js";
 export {
+  OcctWorkerHost,
+  getSharedOcctWorkerHost,
+  shutdownSharedOcctWorkerHost,
+  isOcctWorkerDisabled,
+  type OcctWorkerHostOptions,
+} from "./OcctWorkerHost.js";
+export {
   RasterStore,
   type RasterLayerMetadata,
   type AttachRasterInput,

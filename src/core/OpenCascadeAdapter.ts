@@ -10,6 +10,10 @@ type CommonJsWrapper = (
 type OpenCascadeFactory = new (options?: {
   locateFile?: (file: string, prefix?: string) => string;
   wasmBinary?: Uint8Array;
+  instantiateWasm?: (
+    imports: WebAssembly.Imports,
+    receiveInstance: (instance: WebAssembly.Instance, module?: WebAssembly.Module) => void,
+  ) => Record<string, unknown>;
   print?: (text: string) => void;
   printErr?: (text: string) => void;
 }) => Promise<OpenCascadeModule>;
@@ -35,6 +39,15 @@ let sharedInitPromise: Promise<OpenCascadeStatus> | null = null;
 let sharedModule: OpenCascadeModule | null = null;
 let sharedCachedStatus: OpenCascadeStatus | null = null;
 let sharedAdapterInstance: OpenCascadeAdapter | null = null;
+let sharedCompiledWasmPath: string | null = null;
+let sharedCompiledWasmModule: WebAssembly.Module | null = null;
+let sharedCompiledWasmModulePromise: Promise<WebAssembly.Module> | null = null;
+
+export const getCachedCompiledOcctWasmModule = (): WebAssembly.Module | null => sharedCompiledWasmModule;
+export function setCachedCompiledOcctWasmModule(mod: WebAssembly.Module): void {
+  sharedCompiledWasmModule = mod;
+  sharedCompiledWasmModulePromise = Promise.resolve(mod);
+}
 
 export const getSharedOpenCascadeAdapter = (): OpenCascadeAdapter => (sharedAdapterInstance ??= new OpenCascadeAdapter());
 export const getLoadedOcctModuleSync = (): OpenCascadeModule | null => sharedModule;
@@ -134,7 +147,11 @@ export class OpenCascadeAdapter {
     const wasmPath = path.join(distDir, "opencascade.wasm.wasm");
 
     let patched = (await (this.deps.readTextFile?.(bundlePath) ?? readFile(bundlePath, "utf8")))
-      .replace(/export default opencascade;\s*$/m, "module.exports = opencascade;");
+      .replace(/export default opencascade;\s*$/m, "module.exports = opencascade;")
+      .replace(
+        'process["on"]("uncaughtException",function(ex){if(!(ex instanceof ExitStatus)){throw ex}});process["on"]("unhandledRejection",abort);',
+        "",
+      );
     // opencascade.js@1.1.1 (Emscripten 1.39) calls ___cxa_can_catch without defining it.
     if (patched.includes("___cxa_can_catch") && !/(?:function|var)\s+___cxa_can_catch\b/.test(patched)) {
       patched = CXA_POLYFILL + patched;
@@ -144,10 +161,37 @@ export class OpenCascadeAdapter {
     const mod = { exports: {} as unknown };
     evaluate(patched, bundlePath)(mod.exports, this.require, mod, bundlePath, path.dirname(bundlePath));
     if (typeof mod.exports !== "function") throw new Error("Legacy OpenCascade bundle did not evaluate to a factory");
+    const locateFile = (file: string) => (file.endsWith(".wasm") ? wasmPath : path.join(distDir, file));
+    if (this.useSharedCache && !this.deps.readBinaryFile) {
+      let compiledModule = sharedCompiledWasmModule;
+      if (!compiledModule) {
+        if (sharedCompiledWasmPath !== wasmPath || !sharedCompiledWasmModulePromise) {
+          sharedCompiledWasmPath = wasmPath;
+          sharedCompiledWasmModulePromise = readFile(wasmPath)
+            .then((bin) => WebAssembly.compile(bin))
+            .then((compiled) => {
+              sharedCompiledWasmModule = compiled;
+              return compiled;
+            });
+        }
+        compiledModule = await sharedCompiledWasmModulePromise;
+      }
+      return new (mod.exports as OpenCascadeFactory)({
+        print: () => undefined,
+        printErr: () => undefined,
+        locateFile,
+        instantiateWasm: (imports, receiveInstance) => {
+          void WebAssembly.instantiate(compiledModule, imports).then((instance) => {
+            receiveInstance(instance, compiledModule);
+          });
+          return {};
+        },
+      });
+    }
     const wasmBinary = await (this.deps.readBinaryFile?.(wasmPath) ?? readFile(wasmPath));
     return new (mod.exports as OpenCascadeFactory)({
       wasmBinary, print: () => undefined, printErr: () => undefined,
-      locateFile: (file) => (file.endsWith(".wasm") ? wasmPath : path.join(distDir, file)),
+      locateFile,
     });
   }
 

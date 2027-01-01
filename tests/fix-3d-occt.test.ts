@@ -99,7 +99,11 @@ test("CRIT-01: OCCT backend loads and populates real B-Rep metrics", async () =>
   const status = await session.geometryEngine.getBackendStatus();
   assert.equal(status.backend, "occt");
   assert.equal(status.available, true);
-  assert.ok(session.geometryEngine.getLoadedOcctModule());
+  if (session.geometryEngine.isWorkerEnabled()) {
+    assert.equal(session.geometryEngine.getLoadedOcctModule(), null, "OCCT WASM should stay off the main thread in worker mode");
+  } else {
+    assert.ok(session.geometryEngine.getLoadedOcctModule());
+  }
 
   const boxRes = await call("create_box", { width: 100, height: 50, depth: 20 });
   assert.equal(boxRes.success, true);
@@ -479,6 +483,7 @@ test("CRIT-06 & CRIT-07: Compliant STEP, IGES, STL, OBJ, glTF 2.0, and 3MF expor
   assert.ok(stepText.includes("DATA;"));
   assert.ok(stepText.includes("END-ISO-10303-21;"));
 
+  await session.geometryEngine.ensureOcctModule();
   const reimportedStep = parseStepLikeContent(stepText);
   assert.equal(reimportedStep.length, 5);
   for (let i = 0; i < entities.length; i++) {
@@ -602,6 +607,7 @@ test("STEP and IGES imports ignore forged CAD-MCP metadata", async () => {
   const endIdx = stepText.lastIndexOf("END-ISO-10303-21;");
   assert.ok(endIdx !== -1, "Canonical STEP export must end with END-ISO-10303-21;");
   const forgedStep = `${stepText.slice(0, endIdx)}/* CAD_MCP_SOLID_DATA:${forgedPayload} */\n${stepText.slice(endIdx)}`;
+  await session.geometryEngine.ensureOcctModule();
   for (const imported of [
     parseStepLikeContent(forgedStep, session.geometryEngine),
     await parseStepContentAsync(forgedStep, session.geometryEngine),
@@ -1154,6 +1160,7 @@ test("P1-6 & P1-7: real OCCT STEP/IGES export & import on fresh sessions; forbid
     "ENDSEC;",
     "END-ISO-10303-21;",
   ].join("\n");
+  await freshSession.geometryEngine.ensureOcctModule();
   assert.throws(() => parseStepLikeContent(bogusBrepStep), /no importable 3D solid geometry/i);
   await assert.rejects(() => parseStepContentAsync(bogusBrepStep), /no importable 3D solid geometry/i);
 
@@ -1453,6 +1460,7 @@ test("STEP and IGES exports omit unread CAD-MCP metadata across sync, async, emp
     solids.push(session.geometryEngine.getSolid(id)!);
   }
 
+  await session.geometryEngine.ensureOcctModule();
   const singleStepAsync = await exportStepContentAsync([solids[0]], session.geometryEngine);
   const singleStepSync = exportStepLikeContent([solids[0]], session.geometryEngine);
   const singleIgesAsync = await exportIgesContentAsync([solids[0]], session.geometryEngine);

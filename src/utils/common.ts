@@ -71,6 +71,26 @@ export function capNotFoundIds(
   };
 }
 
+export function capSkippedIds<T = string>(
+  skipped: readonly T[],
+  limit = DEFAULT_ENTITY_IDS_LIMIT,
+): {
+  skipped_ids: T[];
+  skipped_count: number;
+  skipped_ids_truncated?: true;
+  skipped_ids_total?: number;
+} {
+  if (skipped.length <= limit) {
+    return { skipped_ids: [...skipped], skipped_count: skipped.length };
+  }
+  return {
+    skipped_ids: skipped.slice(0, limit),
+    skipped_count: skipped.length,
+    skipped_ids_truncated: true,
+    skipped_ids_total: skipped.length,
+  };
+}
+
 export function formatUnknownEntityIdsWarning(
   notFound: readonly string[],
   limit = DEFAULT_ENTITY_IDS_LIMIT,
